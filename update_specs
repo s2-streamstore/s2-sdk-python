@@ -10,7 +10,16 @@ uv run python -m grpc_tools.protoc \
   ../../../s2-specs/s2/v1/s2.proto
 
 # Fix import paths
-find . -name '*.py' | xargs -I{} sed -i '' 's/from s2\.\(v[0-9][a-z0-9]*\) import s2_pb2/from s2_sdk._generated.s2.\1 import s2_pb2/' {}
+uv run python -c '
+import pathlib, re
+
+pattern = re.compile(r"from s2\.(v[0-9][a-z0-9]*) import s2_pb2")
+for path in pathlib.Path(".").rglob("*.py"):
+    text = path.read_text()
+    updated = pattern.sub(r"from s2_sdk._generated.s2.\1 import s2_pb2", text)
+    if updated != text:
+        path.write_text(updated)
+'
 cd ../../..
 
 # Fix generated code quality
