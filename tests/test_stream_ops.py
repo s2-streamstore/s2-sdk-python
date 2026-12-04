@@ -535,18 +535,33 @@ class TestStreamOperations:
 
         assert exc_info.value.tail.seq_num == 5
 
-    async def test_read_empty_stream_errors(self, stream: S2Stream):
-        with pytest.raises(ReadUnwrittenError) as exc_info:
-            await stream.read(start=SeqNum(0))
-        assert exc_info.value.tail.seq_num == 0
-        assert exc_info.value.tail.timestamp == 0
+    async def test_read_empty_stream_at_tail(self, stream: S2Stream):
+        # Older servers return 416 when starting at the tail without wait;
+        # newer servers return 200 with an empty batch and tail.
+        try:
+            batch = await stream.read(start=SeqNum(0))
+        except ReadUnwrittenError as exc:
+            assert exc.tail.seq_num == 0
+            assert exc.tail.timestamp == 0
+        else:
+            assert batch.records == []
+            assert batch.tail is not None
+            assert batch.tail.seq_num == 0
+            assert batch.tail.timestamp == 0
 
-    async def test_read_beyond_tail_with_clamp_to_tail_errors(self, stream: S2Stream):
+    async def test_read_beyond_tail_with_clamp_to_tail(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"lorem")]))
 
-        with pytest.raises(ReadUnwrittenError) as exc_info:
-            await stream.read(start=SeqNum(10), clamp_to_tail=True)
-        assert exc_info.value.tail.seq_num == 1
+        # Older servers return 416 when clamping to the tail without wait;
+        # newer servers return 200 with an empty batch and tail.
+        try:
+            batch = await stream.read(start=SeqNum(10), clamp_to_tail=True)
+        except ReadUnwrittenError as exc:
+            assert exc.tail.seq_num == 1
+        else:
+            assert batch.records == []
+            assert batch.tail is not None
+            assert batch.tail.seq_num == 1
 
     async def test_read_beyond_tail_with_clamp_to_tail_and_wait_returns_empty(
         self, stream: S2Stream
@@ -830,8 +845,11 @@ class TestAutoCreateStreamConfig:
                 ticket = await producer.submit(Record(body=b"auto-created"))
                 await ticket
         elif operation == "read":
-            with pytest.raises(ReadUnwrittenError):
-                await stream.read(start=SeqNum(0), stream_config=config)
+            # Older servers return 416 when starting at the tail without wait;
+            # newer servers return 200 with an empty batch and tail.
+            with suppress(ReadUnwrittenError):
+                batch = await stream.read(start=SeqNum(0), stream_config=config)
+                assert batch.records == []
         elif operation == "read_session":
             # Older servers return 416 when starting at the tail without wait;
             # newer servers emit a tail heartbeat and end cleanly with no batches.
