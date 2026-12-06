@@ -396,8 +396,15 @@ class TestStreamOperations:
 
     async def test_read_count_zero_returns_empty(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"data")]))
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=0))
-        assert batch.records == []
+        # Older servers return 200 with empty records for count=0;
+        # newer servers reject explicit count=0 with 422 invalid.
+        try:
+            batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=0))
+        except S2ServerError as exc:
+            assert exc.status_code == 422
+            assert exc.code == "invalid"
+        else:
+            assert batch.records == []
 
     async def test_read_bytes_limit_partial(self, stream: S2Stream):
         await stream.append(
@@ -424,8 +431,15 @@ class TestStreamOperations:
 
     async def test_read_bytes_zero_returns_empty(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"data")]))
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=0))
-        assert batch.records == []
+        # Older servers return 200 with empty records for bytes=0;
+        # newer servers reject explicit bytes=0 with 422 invalid.
+        try:
+            batch = await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=0))
+        except S2ServerError as exc:
+            assert exc.status_code == 422
+            assert exc.code == "invalid"
+        else:
+            assert batch.records == []
 
     async def test_read_count_over_max_clamps(self, stream: S2Stream):
         for batch_start in range(0, 1000, 100):
