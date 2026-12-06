@@ -394,17 +394,12 @@ class TestStreamOperations:
         batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=100))
         assert len(batch.records) == 3
 
-    async def test_read_count_zero_returns_empty(self, stream: S2Stream):
+    async def test_read_count_zero_rejected(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"data")]))
-        # Older servers return 200 with empty records for count=0;
-        # newer servers reject explicit count=0 with 422 invalid.
-        try:
-            batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=0))
-        except S2ServerError as exc:
-            assert exc.status_code == 422
-            assert exc.code == "invalid"
-        else:
-            assert batch.records == []
+        with pytest.raises(S2ServerError) as exc_info:
+            await stream.read(start=SeqNum(0), limit=ReadLimit(count=0))
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.code == "invalid"
 
     async def test_read_bytes_limit_partial(self, stream: S2Stream):
         await stream.append(
@@ -429,17 +424,12 @@ class TestStreamOperations:
         batch = await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=100000))
         assert len(batch.records) == 3
 
-    async def test_read_bytes_zero_returns_empty(self, stream: S2Stream):
+    async def test_read_bytes_zero_rejected(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"data")]))
-        # Older servers return 200 with empty records for bytes=0;
-        # newer servers reject explicit bytes=0 with 422 invalid.
-        try:
-            batch = await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=0))
-        except S2ServerError as exc:
-            assert exc.status_code == 422
-            assert exc.code == "invalid"
-        else:
-            assert batch.records == []
+        with pytest.raises(S2ServerError) as exc_info:
+            await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=0))
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.code == "invalid"
 
     async def test_read_count_over_max_clamps(self, stream: S2Stream):
         for batch_start in range(0, 1000, 100):
@@ -550,32 +540,19 @@ class TestStreamOperations:
         assert exc_info.value.tail.seq_num == 5
 
     async def test_read_empty_stream_at_tail(self, stream: S2Stream):
-        # Older servers return 416 when starting at the tail without wait;
-        # newer servers return 200 with an empty batch and tail.
-        try:
-            batch = await stream.read(start=SeqNum(0))
-        except ReadUnwrittenError as exc:
-            assert exc.tail.seq_num == 0
-            assert exc.tail.timestamp == 0
-        else:
-            assert batch.records == []
-            assert batch.tail is not None
-            assert batch.tail.seq_num == 0
-            assert batch.tail.timestamp == 0
+        batch = await stream.read(start=SeqNum(0))
+        assert batch.records == []
+        assert batch.tail is not None
+        assert batch.tail.seq_num == 0
+        assert batch.tail.timestamp == 0
 
     async def test_read_beyond_tail_with_clamp_to_tail(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"lorem")]))
 
-        # Older servers return 416 when clamping to the tail without wait;
-        # newer servers return 200 with an empty batch and tail.
-        try:
-            batch = await stream.read(start=SeqNum(10), clamp_to_tail=True)
-        except ReadUnwrittenError as exc:
-            assert exc.tail.seq_num == 1
-        else:
-            assert batch.records == []
-            assert batch.tail is not None
-            assert batch.tail.seq_num == 1
+        batch = await stream.read(start=SeqNum(10), clamp_to_tail=True)
+        assert batch.records == []
+        assert batch.tail is not None
+        assert batch.tail.seq_num == 1
 
     async def test_read_beyond_tail_with_clamp_to_tail_and_wait_returns_empty(
         self, stream: S2Stream
@@ -859,22 +836,18 @@ class TestAutoCreateStreamConfig:
                 ticket = await producer.submit(Record(body=b"auto-created"))
                 await ticket
         elif operation == "read":
-            # Older servers return 416 when starting at the tail without wait;
-            # newer servers return 200 with an empty batch and tail.
-            with suppress(ReadUnwrittenError):
-                batch = await stream.read(start=SeqNum(0), stream_config=config)
-                assert batch.records == []
+            batch = await stream.read(start=SeqNum(0), stream_config=config)
+            assert batch.records == []
+            assert batch.tail is not None
+            assert batch.tail.seq_num == 0
         elif operation == "read_session":
-            # Older servers return 416 when starting at the tail without wait;
-            # newer servers emit a tail heartbeat and end cleanly with no batches.
-            with suppress(ReadUnwrittenError):
-                async with stream.read_session(
-                    start=SeqNum(0),
-                    limit=ReadLimit(count=1),
-                    stream_config=config,
-                ) as session:
-                    async for batch in session:
-                        raise AssertionError(f"unexpected batch: {batch}")
+            async with stream.read_session(
+                start=SeqNum(0),
+                limit=ReadLimit(count=1),
+                stream_config=config,
+            ) as session:
+                async for batch in session:
+                    raise AssertionError(f"unexpected batch: {batch}")
         else:
             raise AssertionError(f"unsupported operation: {operation}")
 
