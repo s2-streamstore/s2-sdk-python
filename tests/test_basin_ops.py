@@ -6,8 +6,8 @@ from s2_sdk import (
     S2,
     EnsureStatus,
     S2Basin,
-    S2ServerError,
     S2Stream,
+    ServerError,
     StreamConfig,
     Timestamping,
     TimestampingMode,
@@ -348,17 +348,17 @@ class TestBasinOperations:
         assert after.storage_class == before.storage_class
 
     async def test_delete_nonexistent_stream_errors(self, shared_basin: S2Basin):
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await shared_basin.delete_stream("nonexistent-stream-xyz")
 
     async def test_get_stream_config_nonexistent_errors(self, shared_basin: S2Basin):
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await shared_basin.get_stream_config("nonexistent-stream-xyz")
 
     async def test_create_stream_duplicate_name_errors(
         self, shared_basin: S2Basin, stream: S2Stream
     ):
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await shared_basin.create_stream(name=stream.name)
 
     async def test_list_streams_with_start_after(
@@ -494,7 +494,7 @@ class TestBasinOperations:
         self, shared_basin: S2Basin, stream_name: str
     ):
         config = StreamConfig(retention_policy=0)
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await shared_basin.create_stream(name=stream_name, config=config)
 
     async def test_reconfigure_stream_storage_class_express(
@@ -506,7 +506,7 @@ class TestBasinOperations:
                 stream_name, config=StreamConfig(storage_class="express")
             )
             assert updated.storage_class == "express"
-        except S2ServerError:
+        except ServerError:
             pass  # Free tier may not support Express
         finally:
             try:
@@ -563,7 +563,7 @@ class TestBasinOperations:
     ):
         await shared_basin.create_stream(name=stream_name)
         try:
-            with pytest.raises(S2ServerError):
+            with pytest.raises(ServerError):
                 await shared_basin.reconfigure_stream(
                     stream_name, config=StreamConfig(retention_policy=0)
                 )
@@ -571,7 +571,7 @@ class TestBasinOperations:
             await shared_basin.delete_stream(stream_name)
 
     async def test_reconfigure_stream_nonexistent_errors(self, shared_basin: S2Basin):
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await shared_basin.reconfigure_stream(
                 "nonexistent-stream-xyz",
                 config=StreamConfig(storage_class="standard"),
@@ -585,7 +585,7 @@ class TestBasinOperations:
         # Second delete should be idempotent (no error or stream_not_found)
         try:
             await shared_basin.delete_stream(stream_name)
-        except S2ServerError:
+        except ServerError:
             pass  # stream_not_found is acceptable
 
     async def test_get_stream_config_for_deleting_stream_errors(
@@ -594,5 +594,5 @@ class TestBasinOperations:
         await shared_basin.create_stream(name=stream_name)
         await shared_basin.delete_stream(stream_name)
 
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await shared_basin.get_stream_config(stream_name)

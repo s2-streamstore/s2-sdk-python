@@ -10,7 +10,7 @@ import pytest
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 import s2_sdk._s2s._append_session as append_session
 from s2_sdk._client import HttpClient
-from s2_sdk._exceptions import AppendIndefiniteFailureError, S2ServerError
+from s2_sdk._exceptions import IndefiniteAppendError, ServerError
 from s2_sdk._s2s._protocol import Message
 from s2_sdk._types import AppendInput, Compression, Record, Retry
 
@@ -110,8 +110,8 @@ async def test_terminal_definite_error_preserves_prior_uncertainty(
     first_code: str, first_status: int, want_wrapped: bool
 ) -> None:
     errors = [
-        S2ServerError(code=first_code, message=first_code, status_code=first_status),
-        S2ServerError(code="rate_limited", message="rate_limited", status_code=429),
+        ServerError(first_status, first_code, first_code),
+        ServerError(429, "rate_limited", "rate_limited"),
     ]
     final = errors[-1]
 
@@ -153,7 +153,7 @@ async def test_terminal_definite_error_preserves_prior_uncertainty(
     while isinstance(err, BaseExceptionGroup):
         err = err.exceptions[0]
     if want_wrapped:
-        assert isinstance(err, AppendIndefiniteFailureError)
+        assert isinstance(err, IndefiniteAppendError)
         assert err.final_attempt_error is final
     else:
         assert err is final
@@ -192,9 +192,7 @@ async def test_input_dequeued_by_cancelled_attempt_is_not_lost(ticks: int) -> No
                 with suppress(asyncio.CancelledError):
                     await send_task
                 await content.aclose()
-                raise S2ServerError(
-                    code="rate_limited", message="rate_limited", status_code=429
-                )
+                raise ServerError(429, "rate_limited", "rate_limited")
             sent.extend([chunk async for chunk in content])
             yield _Response((_ack(0), _ack(1)))
 

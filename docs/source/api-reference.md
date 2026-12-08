@@ -187,19 +187,39 @@
 .. autoclass:: S2Error()
     :members:
 
-.. autoclass:: S2ClientError()
+.. autoclass:: ValidationError()
     :members:
     :show-inheritance:
 
-.. autoclass:: S2ServerError()
+.. autoclass:: ConnectError()
     :members:
     :show-inheritance:
 
-.. autoclass:: AppendConditionError()
+.. autoclass:: ConnectionLostError()
     :members:
     :show-inheritance:
 
-.. autoclass:: FencingTokenMismatchError()
+.. autoclass:: TimeoutError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: ProtocolError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: ClientClosedError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: SessionClosedError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: AbortedError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: ServerError()
     :members:
     :show-inheritance:
 
@@ -207,11 +227,15 @@
     :members:
     :show-inheritance:
 
+.. autoclass:: FencingTokenMismatchError()
+    :members:
+    :show-inheritance:
+
 .. autoclass:: ReadUnwrittenError()
     :members:
     :show-inheritance:
 
-.. autoclass:: AppendIndefiniteFailureError()
+.. autoclass:: IndefiniteAppendError()
     :members:
     :show-inheritance:
 ```

@@ -1,4 +1,5 @@
 import asyncio
+import builtins
 import logging
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator
@@ -9,7 +10,7 @@ from typing import Any, Literal, NamedTuple
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk._client import HttpClient
-from s2_sdk._exceptions import ReadTimeoutError, S2ClientError
+from s2_sdk._exceptions import ProtocolError, TimeoutError, server_error
 from s2_sdk._frame_signal import FrameSignal
 from s2_sdk._mappers import (
     append_ack_from_proto,
@@ -30,7 +31,6 @@ from s2_sdk._s2s._protocol import (
     Message,
     frame_message,
     maybe_compress,
-    parse_error_info,
     read_messages,
 )
 from s2_sdk._types import (
@@ -248,7 +248,7 @@ async def _run_attempt(
     ) as response:
         if response.status_code != 200:
             body = await response.aread()
-            raise parse_error_info(body, response.status_code)
+            raise server_error(response.status_code, body)
 
         prev_ack_end: int | None = None
         resend_remaining = len(resend_inputs)
@@ -266,8 +266,8 @@ async def _run_attempt(
                     read_ack = await read_ack_coro
             except StopAsyncIteration:
                 break
-            except asyncio.TimeoutError:
-                raise ReadTimeoutError("Append session ack timeout") from None
+            except builtins.TimeoutError:
+                raise TimeoutError("Append session ack timeout") from None
 
             ack, reconnect_advised = read_ack
             if reconnect_advised and not reconnect_advice_seen:
@@ -279,17 +279,17 @@ async def _run_attempt(
             if attempt.value > 0:
                 attempt.value = 0
             if ack.end.seq_num < ack.start.seq_num:
-                raise S2ClientError("Invalid ack: end < start")
+                raise ProtocolError("Invalid ack: end < start")
             if prev_ack_end is not None and ack.end.seq_num <= prev_ack_end:
-                raise S2ClientError("Invalid ack: not monotonically increasing")
+                raise ProtocolError("Invalid ack: not monotonically increasing")
             prev_ack_end = ack.end.seq_num
 
             if not inflight_inputs:
-                raise S2ClientError("Invalid ack: no inflight append")
+                raise ProtocolError("Invalid ack: no inflight append")
             num_records_sent = inflight_inputs.popleft().num_records
             num_records_ackd = ack.end.seq_num - ack.start.seq_num
             if num_records_sent != num_records_ackd:
-                raise S2ClientError(
+                raise ProtocolError(
                     "Number of records sent doesn't match the number of acknowledgements received"
                 )
             await ack_queue.put(append_ack_from_proto(ack))
@@ -304,14 +304,14 @@ async def _run_attempt(
                     frame_signal.reset()
 
         if inflight_inputs:
-            raise S2ClientError(
+            raise ProtocolError(
                 f"Append session response stream closed with {len(inflight_inputs)} "
                 "unacknowledged batches"
             )
         if advised_reconnect.is_set():
             return _AttemptOutcome.RECONNECT_ADVISED
         if not session_state.inputs_exhausted:
-            raise S2ClientError(
+            raise ProtocolError(
                 "Append session response stream closed before the input source was exhausted"
             )
         return _AttemptOutcome.COMPLETE
@@ -340,8 +340,8 @@ async def _read_ack(
                         else:
                             message = await messages.__anext__()
                         return parse_ack(message)
-                except TimeoutError:
-                    raise ReadTimeoutError("Append session ack timeout") from None
+                except builtins.TimeoutError:
+                    raise TimeoutError("Append session ack timeout") from None
 
             if next_msg_task is None:
                 next_msg_task = asyncio.ensure_future(messages.__anext__())

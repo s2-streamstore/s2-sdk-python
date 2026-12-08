@@ -22,10 +22,10 @@ from s2_sdk import (
     ReadUnwrittenError,
     Record,
     S2Basin,
-    S2ServerError,
     S2Stream,
     SeqNum,
     SeqNumMismatchError,
+    ServerError,
     StreamConfig,
     TailOffset,
     Timestamp,
@@ -55,7 +55,7 @@ class TestStreamOperations:
 
     async def test_check_tail_nonexistent_stream_errors(self, shared_basin: S2Basin):
         nonexistent = shared_basin.stream("nonexistent-stream-xyz")
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await nonexistent.check_tail()
         assert exc_info.value.code == "stream_not_found"
 
@@ -143,7 +143,7 @@ class TestStreamOperations:
             await stream.append(
                 AppendInput(records=[Record(body=b"wrong")], match_seq_num=999)
             )
-        assert exc_info.value.expected_seq_num == 1
+        assert exc_info.value.assignable_seq_num == 1
 
     async def test_append_with_timestamp(self, stream: S2Stream):
         timestamp_0 = now_ms()
@@ -187,7 +187,7 @@ class TestStreamOperations:
         await shared_basin.create_stream(name=stream_name, config=config)
         try:
             stream = shared_basin.stream(stream_name)
-            with pytest.raises(S2ServerError) as exc_info:
+            with pytest.raises(ServerError) as exc_info:
                 await stream.append(AppendInput(records=[Record(body=b"lorem")]))
             assert exc_info.value.code == "invalid"
         finally:
@@ -240,7 +240,7 @@ class TestStreamOperations:
             await stream.append(
                 AppendInput(records=[Record(body=b"data")], fencing_token="wrong-token")
             )
-        assert exc_info.value.expected_fencing_token == "correct-token"
+        assert exc_info.value.current_fencing_token == "correct-token"
 
     async def test_fence_set_and_clear(self, stream: S2Stream):
         await stream.append(AppendInput(records=[CommandRecord.fence("fence-1")]))
@@ -279,7 +279,7 @@ class TestStreamOperations:
 
     async def test_append_invalid_command_header_errors(self, stream: S2Stream):
         record = Record(body=b"lorem", headers=[(b"", b"not-a-command")])
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await stream.append(AppendInput(records=[record]))
         assert exc_info.value.code == "invalid"
 
@@ -287,13 +287,13 @@ class TestStreamOperations:
         self, stream: S2Stream
     ):
         record = Record(body=b"lorem", headers=[(b"", b"fence"), (b"extra", b"value")])
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await stream.append(AppendInput(records=[record]))
         assert exc_info.value.code == "invalid"
 
     async def test_append_nonexistent_stream_errors(self, shared_basin: S2Basin):
         nonexistent = shared_basin.stream("nonexistent-stream-xyz")
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await nonexistent.append(AppendInput(records=[Record(body=b"data")]))
         assert exc_info.value.code == "stream_not_found"
 
@@ -396,9 +396,9 @@ class TestStreamOperations:
 
     async def test_read_count_zero_rejected(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"data")]))
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await stream.read(start=SeqNum(0), limit=ReadLimit(count=0))
-        assert exc_info.value.status_code == 422
+        assert exc_info.value.status == 422
         assert exc_info.value.code == "invalid"
 
     async def test_read_bytes_limit_partial(self, stream: S2Stream):
@@ -426,9 +426,9 @@ class TestStreamOperations:
 
     async def test_read_bytes_zero_rejected(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"data")]))
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=0))
-        assert exc_info.value.status_code == 422
+        assert exc_info.value.status == 422
         assert exc_info.value.code == "invalid"
 
     async def test_read_count_over_max_clamps(self, stream: S2Stream):
@@ -578,12 +578,12 @@ class TestStreamOperations:
             )
         )
 
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await stream.read(start=Timestamp(base + 2), until_timestamp=base + 2)
 
     async def test_read_nonexistent_stream_errors(self, shared_basin: S2Basin):
         nonexistent = shared_basin.stream("nonexistent-stream-xyz")
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await nonexistent.read(start=SeqNum(0))
         assert exc_info.value.code == "stream_not_found"
 
@@ -614,7 +614,7 @@ class TestStreamOperations:
                     AppendInput(records=[Record(body=b"wrong")], match_seq_num=999)
                 )
                 await ticket
-        assert exc_info.value.expected_seq_num == 1
+        assert exc_info.value.assignable_seq_num == 1
 
     async def test_append_session_mismatched_fencing_token_errors(
         self, stream: S2Stream
@@ -627,14 +627,14 @@ class TestStreamOperations:
                     AppendInput(records=[Record(body=b"data")], fencing_token="wrong")
                 )
                 await ticket
-        assert exc_info.value.expected_fencing_token == "correct"
+        assert exc_info.value.current_fencing_token == "correct"
 
     async def test_append_session_nonexistent_stream_errors(
         self, shared_basin: S2Basin
     ):
         nonexistent = shared_basin.stream("nonexistent-stream-xyz")
 
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             async with nonexistent.append_session() as session:
                 ticket = await session.submit(
                     AppendInput(records=[Record(body=b"data")])
@@ -728,7 +728,7 @@ class TestStreamOperations:
     async def test_producer_nonexistent_stream_errors(self, shared_basin: S2Basin):
         nonexistent = shared_basin.stream("nonexistent-stream-xyz")
 
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             async with nonexistent.producer() as p:
                 ticket = await p.submit(Record(body=b"data"))
                 await ticket
@@ -1099,13 +1099,13 @@ class TestEncryption:
                 await basin.create_stream(stream_name)
                 try:
                     stream = basin.stream(stream_name)
-                    with pytest.raises(S2ServerError) as append_exc:
+                    with pytest.raises(ServerError) as append_exc:
                         await stream.append(
                             AppendInput(records=[Record(body=b"hello")])
                         )
                     assert append_exc.value.code == "bad_header"
                     assert cipher.value in str(append_exc.value)
-                    with pytest.raises(S2ServerError) as read_exc:
+                    with pytest.raises(ServerError) as read_exc:
                         await stream.read(start=SeqNum(0))
                     assert read_exc.value.code == "bad_header"
                     assert cipher.value in str(read_exc.value)
@@ -1139,7 +1139,7 @@ class TestEncryption:
 
                     await writer.append(AppendInput(records=[Record(body=b"secret")]))
 
-                    with pytest.raises(S2ServerError) as exc_info:
+                    with pytest.raises(ServerError) as exc_info:
                         await reader.read(start=SeqNum(0))
                     assert exc_info.value.code == "decryption_failed"
                 finally:

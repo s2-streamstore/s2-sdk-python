@@ -7,12 +7,10 @@ from dataclasses import dataclass
 from typing import Callable
 
 from s2_sdk._exceptions import (
-    AppendIndefiniteFailureError,
-    ConnectionRetiredError,
-    S2ServerError,
-    ServerDrainingError,
-    TransportError,
-    UnprocessedRequestError,
+    ConnectionLostError,
+    IndefiniteAppendError,
+    S2Error,
+    ServerError,
 )
 from s2_sdk._frame_signal import FrameSignal
 from s2_sdk._types import AppendRetryPolicy
@@ -151,19 +149,17 @@ def is_safe_to_retry_session(
 
 
 def requires_reconnect(e: Exception) -> bool:
-    return isinstance(e, (ConnectionRetiredError, ServerDrainingError))
+    if isinstance(e, ConnectionLostError):
+        return e._retired
+    return isinstance(e, ServerError) and e._is_server_draining()
 
 
 def http_retry_on(e: Exception) -> bool:
-    if isinstance(e, S2ServerError):
-        return e._is_retryable()
-    return isinstance(e, TransportError)
+    return isinstance(e, S2Error) and e.is_retryable
 
 
 def has_no_side_effects(e: Exception) -> bool:
-    if isinstance(e, S2ServerError):
-        return e._has_no_side_effects()
-    return isinstance(e, UnprocessedRequestError)
+    return isinstance(e, S2Error) and e.has_no_side_effects
 
 
 def with_prior_uncertainty(e: Exception, prior_uncertainty: bool) -> Exception:
@@ -171,8 +167,8 @@ def with_prior_uncertainty(e: Exception, prior_uncertainty: bool) -> Exception:
 
     Already indefinite errors are returned unchanged.
     """
-    if prior_uncertainty and has_no_side_effects(e):
-        return AppendIndefiniteFailureError(e)
+    if prior_uncertainty and isinstance(e, S2Error) and e.has_no_side_effects:
+        return IndefiniteAppendError(e)
     return e
 
 

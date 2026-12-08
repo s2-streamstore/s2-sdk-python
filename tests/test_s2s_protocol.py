@@ -1,5 +1,6 @@
 import pytest
 
+from s2_sdk import ProtocolError
 from s2_sdk._s2s._protocol import (
     Message,
     deframe_message,
@@ -75,7 +76,7 @@ class TestMessageFraming:
         assert msg.terminal is False
 
     def test_message_too_short(self):
-        with pytest.raises(ValueError, match="Message too short"):
+        with pytest.raises(ProtocolError):
             deframe_message(b"\x00\x00")
 
 

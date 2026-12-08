@@ -9,7 +9,7 @@ import pytest
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 import s2_sdk._s2s._read_session as s2s_read_session
-from s2_sdk import S2ClientError
+from s2_sdk import ProtocolError, SessionClosedError
 from s2_sdk._client import HttpClient
 from s2_sdk._read_session import (
     ReadSession,
@@ -169,7 +169,7 @@ async def test_caught_up_resolves_after_session_retry():
 async def test_caught_up_fails_when_session_ends():
     session = ReadSession(_events())
 
-    with pytest.raises(S2ClientError, match="ReadSession is closed"):
+    with pytest.raises(SessionClosedError):
         await session.caught_up()
     with pytest.raises(StopAsyncIteration):
         await anext(session)
@@ -257,9 +257,9 @@ async def test_read_error_fails_caught_up_and_iteration():
     session = ReadSession(failing_read_events())
     caught_up = session.caught_up()
 
-    with pytest.raises(S2ClientError, match="read failed") as caught_up_error:
+    with pytest.raises(ProtocolError, match="read failed") as caught_up_error:
         await caught_up
-    with pytest.raises(S2ClientError, match="read failed") as read_error:
+    with pytest.raises(ProtocolError, match="read failed") as read_error:
         await anext(session)
 
     assert read_error.value is caught_up_error.value

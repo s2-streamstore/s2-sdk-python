@@ -1,4 +1,5 @@
 import asyncio
+import builtins
 import logging
 import math
 import time
@@ -7,7 +8,7 @@ from typing import Any
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk._client import HttpClient
-from s2_sdk._exceptions import ReadTimeoutError, S2ClientError
+from s2_sdk._exceptions import ProtocolError, TimeoutError, server_error
 from s2_sdk._mappers import (
     read_batch_from_proto,
     read_limit_params,
@@ -28,7 +29,7 @@ from s2_sdk._retrier import (
     requires_reconnect,
 )
 from s2_sdk._s2s import _stream_records_path
-from s2_sdk._s2s._protocol import parse_error_info, read_messages
+from s2_sdk._s2s._protocol import read_messages
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
@@ -90,7 +91,7 @@ async def run_read_session(
             ) as response:
                 if response.status_code != 200:
                     body = await response.aread()
-                    raise parse_error_info(body, response.status_code)
+                    raise server_error(response.status_code, body)
 
                 messages = read_messages(response.aiter_bytes())
                 reconnect_advice_seen = False
@@ -101,8 +102,8 @@ async def run_read_session(
                         )
                     except StopAsyncIteration:
                         break
-                    except asyncio.TimeoutError:
-                        raise ReadTimeoutError("Read session heartbeat timeout")
+                    except builtins.TimeoutError:
+                        raise TimeoutError("Read session heartbeat timeout")
 
                     if attempt.value > 0:
                         attempt.value = 0
@@ -148,7 +149,7 @@ async def run_read_session(
                     elif batch.tail is not None:
                         yield _ReadSessionHeartbeat(batch.tail)
                     else:
-                        raise S2ClientError(
+                        raise ProtocolError(
                             "Read session received an empty batch without a tail"
                         )
 

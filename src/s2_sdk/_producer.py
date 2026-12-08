@@ -10,7 +10,7 @@ from s2_sdk._append_session import AppendSession, BatchSubmitTicket
 from s2_sdk._batching import BatchAccumulator
 from s2_sdk._client import HttpClient
 from s2_sdk._exceptions import (
-    S2ClientError,
+    SessionClosedError,
     fallible,
     normalize_exception,
     retrieve_task_exception_if_present,
@@ -109,7 +109,7 @@ class Producer:
         Waits when backpressure limits are reached.
         """
         if self._closed:
-            raise S2ClientError("Producer is closed")
+            raise SessionClosedError("Producer is closed")
         if self._error is not None:
             raise self._error
 
@@ -138,7 +138,7 @@ class Producer:
     async def flush(self) -> None:
         """Wait for all submitted records to be appended."""
         if self._closed:
-            raise S2ClientError("Producer is closed")
+            raise SessionClosedError("Producer is closed")
         if self._error is not None:
             raise self._error
 
