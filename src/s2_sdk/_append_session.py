@@ -89,7 +89,7 @@ class AppendSession:
         """
         self._check_ready()
         batch_bytes = metered_bytes(inp.records)
-        validate_append_input(len(inp.records), batch_bytes)
+        validate_append_input(inp, batch_bytes)
 
         await self._permits.acquire(batch_bytes)
         # Re-check after potentially waiting on backpressure.

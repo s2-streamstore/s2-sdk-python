@@ -114,41 +114,9 @@ dates::D4::metrics timestamp lower boundary
 dates::D4::metrics timestamp negative sub-second floors below zero
 dates::D4::metrics timestamp upper boundary
 dates::D4::metrics timestamp upper boundary with sub-second precision
-endpoints::C1::access token with NUL byte
-endpoints::C1::access token with newline
-endpoints::C1::empty access token
-endpoints::C1::from_env with both endpoints
-endpoints::C1::from_env with empty account endpoint and unset basin endpoint
-endpoints::C1::from_env with empty endpoint variables
-endpoints::C1::from_env with empty token
-endpoints::C1::from_env with one endpoint and one empty endpoint
-endpoints::C1::from_env with only the account endpoint
-endpoints::C1::from_env with only the basin endpoint
-endpoints::C1::from_env without a token
-endpoints::C1::from_env without endpoints
-endpoints::C3::account endpoint alone
-endpoints::C3::basin endpoint alone
-endpoints::C3::bracketed IPv6
-endpoints::C3::empty DNS label
-endpoints::C3::invalid IPv4 address
-endpoints::C3::malformed bracketed IPv6
-endpoints::C3::percent-encoded host
-endpoints::C3::placeholder with an IP address
-endpoints::C3::placeholder with bracketed IPv6
-endpoints::C3::placeholder with malformed bracketed IPv6
-endpoints::C3::placeholder with trailing-dot IPv4
-endpoints::C3::placeholder without its dot
-endpoints::C3::port zero
-endpoints::C3::trailing characters after bracketed IPv6
 keys::C4::empty bytes
 keys::C4::empty text
 keys::C4::surrounding whitespace
-numbers::A2d::append.match_seq_num=-1
-numbers::A2d::append.match_seq_num=-Infinity
-numbers::A2d::append.match_seq_num=1.5
-numbers::A2d::append.match_seq_num=18446744073709551616
-numbers::A2d::append.match_seq_num=Infinity
-numbers::A2d::append.match_seq_num=NaN
 numbers::A2d::batching.match_seq_num=-1
 numbers::A2d::batching.match_seq_num=-Infinity
 numbers::A2d::batching.match_seq_num=0
@@ -159,13 +127,6 @@ numbers::A2d::batching.match_seq_num=9007199254740991
 numbers::A2d::batching.match_seq_num=9007199254740992
 numbers::A2d::batching.match_seq_num=Infinity
 numbers::A2d::batching.match_seq_num=NaN
-numbers::A2d::record.timestamp=-1
-numbers::A2d::record.timestamp=-Infinity
-numbers::A2d::record.timestamp=1.5
-numbers::A2d::record.timestamp=18446744073709551616
-numbers::A2d::record.timestamp=Infinity
-numbers::A2d::record.timestamp=NaN
-numbers::A2e::append.match_seq_num=18446744073709551615
 numbers::C2::batching.linger=-1
 numbers::C2::batching.linger=0
 numbers::C2::batching.linger=500
@@ -177,97 +138,10 @@ numbers::C2::batching.max_batch_records=0
 numbers::C2::batching.max_batch_records=1
 numbers::C2::batching.max_batch_records=1000
 numbers::C2::batching.max_batch_records=1001
-numbers::C2::client.connection_timeout=-1
-numbers::C2::client.connection_timeout=0
-numbers::C2::client.max_base_delay=-1
-numbers::C2::client.min_base_delay=-1
-numbers::C2::client.request_timeout=-1
-numbers::C2::client.request_timeout=0
 numbers::C2::producer.max_unacked_bytes=1048576
 numbers::C2::producer.max_unacked_bytes=2097151
 numbers::D5::batching.max_batch_bytes=NaN
 numbers::D5::batching.max_batch_records=NaN
-numbers::D5::client.max_attempts=1.5
-numbers::D5::client.max_attempts=Infinity
-numbers::D5::client.max_attempts=NaN
-numbers::D5::producer.max_unacked_bytes=Infinity
-numbers::D5::producer.max_unacked_bytes=NaN
-numbers::D5::read.start.seq_num=-1
-numbers::D5::read.start.seq_num=-Infinity
-numbers::D5::read.start.seq_num=1.5
-numbers::D5::read.start.seq_num=18446744073709551616
-numbers::D5::read.start.seq_num=Infinity
-numbers::D5::read.start.seq_num=NaN
-numbers::D5::read.start.tail_offset=-1
-numbers::D5::read.start.tail_offset=-Infinity
-numbers::D5::read.start.tail_offset=1.5
-numbers::D5::read.start.tail_offset=18446744073709551616
-numbers::D5::read.start.tail_offset=Infinity
-numbers::D5::read.start.tail_offset=NaN
-numbers::D5::read.start.timestamp=-1
-numbers::D5::read.start.timestamp=-Infinity
-numbers::D5::read.start.timestamp=1.5
-numbers::D5::read.start.timestamp=18446744073709551616
-numbers::D5::read.start.timestamp=Infinity
-numbers::D5::read.start.timestamp=NaN
-numbers::D5::read.stop.bytes=-1
-numbers::D5::read.stop.bytes=-Infinity
-numbers::D5::read.stop.bytes=1.5
-numbers::D5::read.stop.bytes=18446744073709551616
-numbers::D5::read.stop.bytes=Infinity
-numbers::D5::read.stop.bytes=NaN
-numbers::D5::read.stop.count=-1
-numbers::D5::read.stop.count=-Infinity
-numbers::D5::read.stop.count=1.5
-numbers::D5::read.stop.count=18446744073709551616
-numbers::D5::read.stop.count=Infinity
-numbers::D5::read.stop.count=NaN
-numbers::D5::read.stop.until=-1
-numbers::D5::read.stop.until=-Infinity
-numbers::D5::read.stop.until=1.5
-numbers::D5::read.stop.until=18446744073709551616
-numbers::D5::read.stop.until=Infinity
-numbers::D5::read.stop.until=NaN
-numbers::D5::read.stop.wait=-1000
-numbers::D5::read.stop.wait=1500
-numbers::D5::read.stop.wait=4294967296000
-numbers::D5::read.stop.wait=500
-numbers::D5::read.stop.wait=Infinity
-numbers::D5::read.stop.wait=NaN
-numbers::D5::read_session.stop.bytes=-1
-numbers::D5::read_session.stop.bytes=-Infinity
-numbers::D5::read_session.stop.bytes=1.5
-numbers::D5::read_session.stop.bytes=18446744073709551616
-numbers::D5::read_session.stop.bytes=Infinity
-numbers::D5::read_session.stop.bytes=NaN
-numbers::D5::read_session.stop.count=-1
-numbers::D5::read_session.stop.count=-Infinity
-numbers::D5::read_session.stop.count=1.5
-numbers::D5::read_session.stop.count=18446744073709551616
-numbers::D5::read_session.stop.count=Infinity
-numbers::D5::read_session.stop.count=NaN
-numbers::D5::session.max_unacked_bytes=Infinity
-numbers::D5::session.max_unacked_bytes=NaN
-numbers::D5::stream_config.delete_on_empty.min_age=-1000
-numbers::D5::stream_config.delete_on_empty.min_age=1500
-numbers::D5::stream_config.delete_on_empty.min_age=500
-numbers::D5::stream_config.delete_on_empty.min_age=Infinity
-numbers::D5::stream_config.delete_on_empty.min_age=NaN
-numbers::D5::stream_config.retention_age=-1000
-numbers::D5::stream_config.retention_age=1500
-numbers::D5::stream_config.retention_age=500
-numbers::D5::stream_config.retention_age=Infinity
-numbers::D5::stream_config.retention_age=NaN
-numbers::D5::trim.seq_num=-1
-numbers::D5::trim.seq_num=-Infinity
-numbers::D5::trim.seq_num=1.5
-numbers::D5::trim.seq_num=18446744073709551616
-numbers::D5::trim.seq_num=Infinity
-numbers::D5::trim.seq_num=NaN
-numbers::R2::read.stop.bytes=0
-numbers::R2::read.stop.count=0
-numbers::R2::read_session.stop.bytes=0
-numbers::R2::read_session.stop.count=0
 read_state::D4::heartbeat tail above 2^53 - 1 fails with ProtocolError if unrepresentable
 read_state::D4::record timestamp above 2^53 - 1 fails with ProtocolError if unrepresentable
 read_state::R10a::reconnect resumes at next_seq_num with remaining count, bytes, and until
@@ -355,20 +229,5 @@ read_state::T6b::retryable server_draining mid-session preserves caught-up state
 records::A2c::fencing token of 36 bytes
 records::A2c::fencing token of 37 ASCII bytes
 records::A2c::fencing token over 36 bytes
-records::A2e::batch match_seq_num overflow past 2^64 - 1 (1 record)
-records::A2e::batch match_seq_num overflow past 2^64 - 1 (2 records)
 records::D2::fence UTF-8 token with timestamp
 records::D2::trim small seq_num with timestamp
-retry_after::T3::above 2^31 - 1 ms (JS setTimeout wrap)
-retry_after::T3::exceeds IEEE-754 double and Python 4300-digit int limit
-retry_after::T3::just above 60 s cap
-retry_after::T3::leading plus sign
-retry_after::T3::negative
-retry_after::T3::non-ASCII digits
-retry_after::T3::non-ASCII whitespace
-retry_after::T3::repeated headers
-retry_after::T3::repeated identical headers
-retry_after::T3::trailing newline
-retry_after::T3::u64 max
-retry_after::T3::u64 overflow
-retry_after::T3::underscore separator

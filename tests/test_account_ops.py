@@ -361,9 +361,8 @@ class TestAccountOperations:
         assert config.create_stream_on_append is False
         assert config.create_stream_on_read is False
 
-    async def test_delete_nonexistent_basin_errors(self, s2: S2):
-        with pytest.raises(ServerError):
-            await s2.delete_basin("nonexistent-basin-xyz")
+    async def test_delete_nonexistent_basin_succeeds(self, s2: S2):
+        await s2.delete_basin("nonexistent-basin-xyz")
 
     async def test_list_basins_with_prefix_and_start_after(
         self, s2: S2, basin_names: list[str]

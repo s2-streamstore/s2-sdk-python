@@ -95,7 +95,7 @@ class TestRetrierAppendUncertainty:
     async def _run(self, responses: list[Exception | str]):
         it = iter(responses)
 
-        async def f():
+        async def f(attempt: int):
             r = next(it)
             if isinstance(r, Exception):
                 raise r

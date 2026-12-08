@@ -80,10 +80,9 @@ class HttpClient:
         origin = _origin(base_url)
         self._scheme = origin.scheme
         default_port = 443 if origin.scheme == "https" else 80
+        host = f"[{origin.host}]" if ":" in origin.host else origin.host
         self._authority = (
-            origin.host
-            if origin.port == default_port
-            else f"{origin.host}:{origin.port}"
+            host if origin.port == default_port else f"{host}:{origin.port}"
         )
         self._headers = headers
         self._compression = compression
@@ -97,13 +96,14 @@ class HttpClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         content: bytes | None = None,
+        attempt: int = 1,
     ) -> Response:
         pc, state = await self._pool.checkout(self._base_url)
         conn = pc._conn
         stream_id: int | None = None
         try:
             url_path = _build_path(path, params)
-            h2_headers = self._build_headers(method, url_path, headers)
+            h2_headers = self._build_headers(method, url_path, headers, attempt)
 
             # Build body
             body: bytes | None = None
@@ -171,8 +171,7 @@ class HttpClient:
 
             response = Response(status_code, resp_body, resp_headers)
             if not 200 <= status_code < 300:
-                retry_after_ms = _header_value(resp_headers, "retry-after-ms")
-                _raise_response_error(response, retry_after_ms=retry_after_ms)
+                _raise_response_error(response)
         except S2Error as e:
             if isinstance(e, ServerError) and e._is_server_draining():
                 pc.retire()
@@ -203,6 +202,7 @@ class HttpClient:
         headers: dict[str, str] | None = None,
         content: Any = None,
         frame_signal: Any = None,
+        attempt: int = 1,
     ) -> AsyncGenerator[StreamingResponse, None]:
         pc, state = await self._pool.checkout(self._base_url)
         conn = pc._conn
@@ -210,7 +210,7 @@ class HttpClient:
         send_task: asyncio.Task[None] | None = None
         try:
             url_path = _build_path(path, params)
-            h2_headers = self._build_headers(method, url_path, headers)
+            h2_headers = self._build_headers(method, url_path, headers, attempt)
 
             has_body = content is not None
             stream_id = await conn.send_headers(
@@ -256,6 +256,7 @@ class HttpClient:
                 stream_state=state,
                 ack=_ack_stream_data,
                 retire_connection=pc.retire,
+                headers=resp_headers,
             )
             yield response
         except S2Error as e:
@@ -289,6 +290,7 @@ class HttpClient:
         method: str,
         url_path: str,
         extra_headers: dict[str, str] | None = None,
+        attempt: int = 1,
     ) -> list[tuple[str, str]]:
         headers = [
             (":method", method),
@@ -296,6 +298,7 @@ class HttpClient:
             (":scheme", self._scheme),
             (":authority", self._authority),
             ("user-agent", _USER_AGENT),
+            ("s2-attempt", str(attempt)),
         ]
         if self._compression != Compression.NONE:
             headers.append(
@@ -519,6 +522,7 @@ class StreamingResponse:
         "_buf",
         "_ack",
         "_retire_connection",
+        "headers",
     )
 
     def __init__(
@@ -529,14 +533,22 @@ class StreamingResponse:
         stream_state: Any,
         ack: Callable[[int], Any] | None = None,
         retire_connection: Callable[[], None] | None = None,
+        headers: Iterable[tuple[str, str]] = (),
     ) -> None:
         self.status_code = status_code
+        self.headers = tuple(headers)
         self._data_queue = data_queue
         self._ended = ended
         self._stream_state = stream_state
         self._buf = bytearray()
         self._ack = ack
         self._retire_connection = retire_connection
+
+    async def raise_error(self) -> Never:
+        """Raise the ``ServerError`` of a non-2xx response."""
+        error = server_error(self.status_code, await self.aread())
+        error._retry_after = _parse_retry_after_ms(self.headers)
+        raise error
 
     def retire_connection(self) -> None:
         if self._retire_connection is not None:
@@ -1086,22 +1098,28 @@ def _queue_item_parts(item: tuple[bytes, int] | bytes) -> tuple[bytes, int]:
     return item, len(item)
 
 
-def _parse_retry_after_ms(raw: str | None) -> float | None:
-    if raw is None:
-        return None
-    try:
-        return int(raw) / 1000.0
-    except (ValueError, TypeError):
-        return None
+_MAX_RETRY_AFTER_MS = 60_000
 
 
-def _raise_response_error(
-    response: Response,
-    *,
-    retry_after_ms: str | None = None,
-) -> Never:
+def _parse_retry_after_ms(headers: Iterable[tuple[str, str]]) -> float | None:
+    """Delay in seconds asked for by a single, all-digit ``retry-after-ms`` header,
+    capped at 60 s. Anything else, including a repeated header, is ignored."""
+    values = [v for k, v in headers if k == "retry-after-ms"]
+    if len(values) != 1:
+        return None
+    digits = values[0].strip(" \t")
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return None
+    digits = digits.lstrip("0")
+    # Comparing lengths first keeps an arbitrarily long value from being parsed.
+    if len(digits) > len(str(_MAX_RETRY_AFTER_MS)):
+        return _MAX_RETRY_AFTER_MS / 1000.0
+    return min(int(digits or "0"), _MAX_RETRY_AFTER_MS) / 1000.0
+
+
+def _raise_response_error(response: Response) -> Never:
     error = server_error(response.status_code, response.content)
-    error._retry_after = _parse_retry_after_ms(retry_after_ms)
+    error._retry_after = _parse_retry_after_ms(response.headers)
     raise error
 
 

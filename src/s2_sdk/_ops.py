@@ -1,6 +1,7 @@
 import base64
+import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from datetime import datetime
 from typing import Any, Self
 from urllib.parse import quote
@@ -9,7 +10,7 @@ import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk import _types as types
 from s2_sdk._append_session import AppendSession
 from s2_sdk._client import ConnectionPool, HttpClient
-from s2_sdk._exceptions import ServerError, fallible, read_only
+from s2_sdk._exceptions import ServerError, ValidationError, fallible, read_only
 from s2_sdk._mappers import (
     access_token_info_from_json,
     access_token_info_to_json,
@@ -26,8 +27,7 @@ from s2_sdk._mappers import (
     network_policy_info_from_json,
     network_policy_to_json,
     read_batch_from_proto,
-    read_limit_params,
-    read_start_params,
+    read_params,
     stream_config_from_json,
     stream_config_header,
     stream_config_to_json,
@@ -37,7 +37,12 @@ from s2_sdk._mappers import (
 )
 from s2_sdk._producer import Producer
 from s2_sdk._read_session import ReadSession
-from s2_sdk._retrier import Retrier, http_retry_on, is_safe_to_retry_unary
+from s2_sdk._retrier import (
+    Retrier,
+    definite_retry_on,
+    http_retry_on,
+    is_safe_to_retry_unary,
+)
 from s2_sdk._s2s._read_session import run_read_session
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
@@ -50,6 +55,7 @@ from s2_sdk._types import (
     metered_bytes,
 )
 from s2_sdk._validators import (
+    validate_access_token,
     validate_access_token_id,
     validate_append_input,
     validate_basin,
@@ -59,6 +65,7 @@ from s2_sdk._validators import (
     validate_max_unacked,
     validate_retry,
     validate_stream,
+    validate_timeout,
 )
 
 
@@ -99,6 +106,7 @@ class S2:
         "_request_timeout",
         "_retry",
         "_retrier",
+        "_definite_retrier",
     )
 
     @fallible
@@ -117,7 +125,9 @@ class S2:
             timeout = Timeout()
         if retry is None:
             retry = Retry()
-        validate_retry(retry.max_attempts)
+        validate_access_token(access_token)
+        validate_timeout(timeout)
+        validate_retry(retry)
         self._endpoints = endpoints
         self._retry = retry
         self._compression = compression
@@ -139,6 +149,39 @@ class S2:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+        )
+        self._definite_retrier = Retrier(
+            should_retry_on=definite_retry_on,
+            max_retries=retry._max_retries(),
+            min_base_delay=retry.min_base_delay.total_seconds(),
+            max_base_delay=retry.max_base_delay.total_seconds(),
+        )
+
+    @classmethod
+    @fallible
+    def from_env(
+        cls,
+        *,
+        timeout: Timeout | None = None,
+        retry: Retry | None = None,
+        compression: Compression = Compression.NONE,
+    ) -> Self:
+        """Construct a client from the environment.
+
+        Reads the access token from ``S2_ACCESS_TOKEN``, and the endpoints from
+        ``S2_ACCOUNT_ENDPOINT`` and ``S2_BASIN_ENDPOINT``. The endpoint variables
+        must be set together; when neither is set, the public cloud endpoints
+        are used. An empty endpoint variable counts as unset.
+        """
+        access_token = os.getenv("S2_ACCESS_TOKEN")
+        if access_token is None:
+            raise ValidationError("S2_ACCESS_TOKEN is not set")
+        return cls(
+            access_token,
+            endpoints=Endpoints._from_env(),
+            timeout=timeout,
+            retry=retry,
+            compression=compression,
         )
 
     async def __aenter__(self) -> Self:
@@ -395,21 +438,20 @@ class S2:
         return location_info_from_json(response.json())
 
     @fallible
-    async def delete_basin(self, name: str, *, ignore_not_found: bool = False) -> None:
-        """Delete a basin.
+    async def delete_basin(self, name: str) -> None:
+        """Delete a basin. Succeeds if the basin does not exist.
 
         Args:
             name: Name of the basin to delete.
-            ignore_not_found: If ``True``, do not raise on 404.
 
         Note:
             Basin deletion is asynchronous and may take several minutes to complete.
         """
-        await _maybe_not_found(
+        await _ensure_deleted(
             self._retrier(
                 self._account_client.unary_request, "DELETE", f"/v1/basins/{name}"
             ),
-            ignore=ignore_not_found,
+            "basin_not_found",
         )
 
     @read_only
@@ -485,7 +527,7 @@ class S2:
         json = access_token_info_to_json(
             id, scope, auto_prefix_streams, expires_at, network_policy
         )
-        response = await self._retrier(
+        response = await self._definite_retrier(
             self._account_client.unary_request,
             "POST",
             "/v1/access-tokens",
@@ -571,8 +613,11 @@ class S2:
         Args:
             id: Identifier of the token to revoke.
         """
-        await self._retrier(
-            self._account_client.unary_request, "DELETE", _access_token_path(id)
+        await _ensure_deleted(
+            self._retrier(
+                self._account_client.unary_request, "DELETE", _access_token_path(id)
+            ),
+            "access_token_not_found",
         )
 
     @read_only
@@ -667,7 +712,7 @@ class S2:
         Returns:
             Information about the created policy.
         """
-        response = await self._retrier(
+        response = await self._definite_retrier(
             self._account_client.unary_request,
             "POST",
             "/v1/network-policies",
@@ -695,8 +740,11 @@ class S2:
         Args:
             id: Slug, or full ``<slug>.<nonce>`` reference.
         """
-        await self._retrier(
-            self._account_client.unary_request, "DELETE", _network_policy_path(id)
+        await _ensure_deleted(
+            self._retrier(
+                self._account_client.unary_request, "DELETE", _network_policy_path(id)
+            ),
+            "network_policy_not_found",
         )
 
     @read_only
@@ -1034,19 +1082,18 @@ class S2Basin:
             start_after = page.items[-1].name
 
     @fallible
-    async def delete_stream(self, name: str, *, ignore_not_found: bool = False) -> None:
-        """Delete a stream.
+    async def delete_stream(self, name: str) -> None:
+        """Delete a stream. Succeeds if the stream does not exist.
 
         Args:
             name: Name of the stream to delete.
-            ignore_not_found: If ``True``, do not raise on 404.
 
         Note:
             Stream deletion is asynchronous and may take several minutes to complete.
         """
-        await _maybe_not_found(
+        await _ensure_deleted(
             self._retrier(self._client.unary_request, "DELETE", _stream_path(name)),
-            ignore=ignore_not_found,
+            "stream_not_found",
         )
 
     @read_only
@@ -1182,7 +1229,7 @@ class S2Stream:
         Returns:
             Acknowledgement with assigned sequence numbers and tail position.
         """
-        validate_append_input(len(inp.records), metered_bytes(inp.records))
+        validate_append_input(inp, metered_bytes(inp.records))
         proto = append_input_to_proto(inp)
         body = proto.SerializeToString()
 
@@ -1340,15 +1387,7 @@ class S2Stream:
             tail position. Records can be empty only if ``limit``,
             ``until_timestamp``, or ``wait`` were provided.
         """
-        params: dict[str, Any] = {}
-        params.update(read_start_params(start))
-        params.update(read_limit_params(limit))
-        if until_timestamp is not None:
-            params["until"] = until_timestamp
-        if clamp_to_tail:
-            params["clamp"] = "true"
-        if wait is not None:
-            params["wait"] = wait
+        params = read_params(start, limit, until_timestamp, clamp_to_tail, wait)
 
         response = await self._retrier(
             self._client.unary_request,
@@ -1410,6 +1449,8 @@ class S2Stream:
             ``wait`` makes a bounded session wait up to that many seconds for
             new records before ending.
         """
+        # Reject invalid options here rather than when the session first connects.
+        read_params(start, limit, until_timestamp, clamp_to_tail, wait)
         return ReadSession(
             run_read_session(
                 self._client,
@@ -1463,10 +1504,12 @@ def _metrics_params(
     return params
 
 
-async def _maybe_not_found(coro, *, ignore: bool) -> None:
+async def _ensure_deleted(coro: Awaitable[Any], not_found_code: str) -> None:
+    """Deleting something already gone succeeds, but only on the resource's own
+    not-found code: any other 404 (a missing parent, a proxy) is a real failure."""
     try:
         await coro
     except ServerError as e:
-        if ignore and e.status == 404:
+        if e.status == 404 and e.code == not_found_code:
             return
         raise

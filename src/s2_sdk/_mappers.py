@@ -4,7 +4,9 @@ from datetime import datetime
 from typing import Any, Literal
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
+from s2_sdk._exceptions import ValidationError
 from s2_sdk._types import (
+    _U32_MAX,
     AccessTokenInfo,
     AccessTokenScope,
     Accumulation,
@@ -45,6 +47,7 @@ from s2_sdk._types import (
     Timestamping,
     TimestampingMode,
     Unknown,
+    _check_int,
 )
 
 _ReadStart = SeqNum | Timestamp | TailOffset
@@ -128,6 +131,7 @@ def stream_config_to_json(config: StreamConfig | None) -> dict[str, Any] | None:
             ts["uncapped"] = config.timestamping.uncapped
         result["timestamping"] = ts
     if config.delete_on_empty_min_age is not None:
+        _check_int("delete_on_empty_min_age", config.delete_on_empty_min_age)
         result["delete_on_empty"] = {"min_age_secs": config.delete_on_empty_min_age}
     return result
 
@@ -173,6 +177,7 @@ def _retention_policy_to_json(
         return {"infinite": {}}
     if isinstance(rp, Unknown):
         return rp.kind
+    _check_int("retention_policy", rp)
     return {"age": rp}
 
 
@@ -512,13 +517,14 @@ def sequenced_record_from_proto(sr: pb.SequencedRecord) -> SequencedRecord:
 
 def read_start_params(start: _ReadStart) -> dict[str, Any]:
     if isinstance(start, SeqNum):
+        _check_int("start seq_num", start.value)
         return {"seq_num": start.value}
     elif isinstance(start, Timestamp):
+        _check_int("start timestamp", start.value)
         return {"timestamp": start.value}
     elif isinstance(start, TailOffset):
+        _check_int("start tail_offset", start.value)
         return {"tail_offset": start.value}
-    from s2_sdk._exceptions import ValidationError
-
     raise ValidationError("start doesn't match any of the expected types")
 
 
@@ -526,7 +532,30 @@ def read_limit_params(limit: ReadLimit | None) -> dict[str, Any]:
     params: dict[str, Any] = {}
     if limit:
         if limit.count is not None:
+            _check_int("limit.count", limit.count, lo=1)
             params["count"] = limit.count
         if limit.bytes is not None:
+            _check_int("limit.bytes", limit.bytes, lo=1)
             params["bytes"] = limit.bytes
+    return params
+
+
+def read_params(
+    start: _ReadStart,
+    limit: ReadLimit | None,
+    until_timestamp: int | None,
+    clamp_to_tail: bool,
+    wait: int | None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {}
+    params.update(read_start_params(start))
+    params.update(read_limit_params(limit))
+    if until_timestamp is not None:
+        _check_int("until_timestamp", until_timestamp)
+        params["until"] = until_timestamp
+    if clamp_to_tail:
+        params["clamp"] = "true"
+    if wait is not None:
+        _check_int("wait", wait, hi=_U32_MAX)
+        params["wait"] = wait
     return params

@@ -10,7 +10,7 @@ from typing import Any, Literal, NamedTuple
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk._client import HttpClient
-from s2_sdk._exceptions import ProtocolError, TimeoutError, server_error
+from s2_sdk._exceptions import ProtocolError, TimeoutError
 from s2_sdk._frame_signal import FrameSignal
 from s2_sdk._mappers import (
     append_ack_from_proto,
@@ -168,6 +168,9 @@ async def run_append_session(
                         min_base_delay=min_base_delay,
                         max_base_delay=max_base_delay,
                     )
+                    retry_after = getattr(e, "_retry_after", None)
+                    if retry_after is not None:
+                        backoff = max(backoff, retry_after)
                     logger.debug(
                         "retrying append session: error=%s backoff=%.3fs retries_remaining=%d",
                         e,
@@ -245,10 +248,10 @@ async def _run_attempt(
             advised_reconnect,
         ),
         frame_signal=frame_signal,
+        attempt=attempt.value + 1,
     ) as response:
         if response.status_code != 200:
-            body = await response.aread()
-            raise server_error(response.status_code, body)
+            await response.raise_error()
 
         prev_ack_end: int | None = None
         resend_remaining = len(resend_inputs)
