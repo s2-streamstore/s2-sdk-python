@@ -49,7 +49,7 @@ class _ErrorCodeInfo(NamedTuple):
     no_side_effects: bool
 
 
-# Error codes documented at https://s2.dev/docs/api/error-codes.
+# Copy of s2-specs/s2/v1/error-codes.json; tests/conformance checks they match.
 _ERROR_CODES: dict[str, _ErrorCodeInfo] = {
     "access_token_not_found": _ErrorCodeInfo(404, False, True),
     "authn": _ErrorCodeInfo(401, False, True),
@@ -65,6 +65,9 @@ _ERROR_CODES: dict[str, _ErrorCodeInfo] = {
     "decryption_failed": _ErrorCodeInfo(400, False, True),
     "hot_server": _ErrorCodeInfo(502, True, True),
     "invalid": _ErrorCodeInfo(422, False, True),
+    "network_policy_denied": _ErrorCodeInfo(403, False, True),
+    "network_policy_in_use": _ErrorCodeInfo(409, False, True),
+    "network_policy_not_found": _ErrorCodeInfo(404, False, True),
     "not_implemented": _ErrorCodeInfo(501, False, True),
     "other": _ErrorCodeInfo(500, True, False),
     "permission_denied": _ErrorCodeInfo(403, False, True),

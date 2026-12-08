@@ -20,6 +20,13 @@
 - [Documentation](https://s2-sdk.readthedocs.io/)
 - [GitHub](https://github.com/s2-streamstore/s2-sdk-python)
 
+## SDK specification
+
+This SDK targets revision 1 (draft) of the [S2 SDK specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
+Conformance is in progress: `uv run poe conformance-report` lists each rule with
+whether its tests pass, and `tests/conformance/known_gaps.txt` lists the shared
+vector cases not satisfied yet.
+
 ## Requirements
 
 Python >= 3.11
