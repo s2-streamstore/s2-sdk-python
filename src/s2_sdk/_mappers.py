@@ -517,9 +517,9 @@ def read_start_params(start: _ReadStart) -> dict[str, Any]:
         return {"timestamp": start.value}
     elif isinstance(start, TailOffset):
         return {"tail_offset": start.value}
-    from s2_sdk._exceptions import S2ClientError
+    from s2_sdk._exceptions import ValidationError
 
-    raise S2ClientError("start doesn't match any of the expected types")
+    raise ValidationError("start doesn't match any of the expected types")
 
 
 def read_limit_params(limit: ReadLimit | None) -> dict[str, Any]:

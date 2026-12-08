@@ -6,7 +6,7 @@ from typing import AsyncIterable, NamedTuple, Self
 
 from s2_sdk._client import HttpClient
 from s2_sdk._exceptions import (
-    S2ClientError,
+    SessionClosedError,
     fallible,
     normalize_exception,
     set_and_retrieve_future_exception,
@@ -106,7 +106,7 @@ class AppendSession:
 
     def _check_ready(self) -> None:
         if self._closed:
-            raise S2ClientError("AppendSession is closed")
+            raise SessionClosedError("AppendSession is closed")
         if self._error is not None:
             raise self._error
 

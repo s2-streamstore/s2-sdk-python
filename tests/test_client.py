@@ -16,14 +16,12 @@ from s2_sdk._client import (
     _StreamState,
 )
 from s2_sdk._exceptions import (
+    ClientClosedError,
     ConnectError,
-    ConnectionClosedError,
-    ConnectionRetiredError,
-    ProtocolError,
-    ReadTimeoutError,
-    S2ClientError,
-    S2ServerError,
-    UnprocessedRequestError,
+    ConnectionLostError,
+    ServerError,
+    TimeoutError,
+    ValidationError,
 )
 from s2_sdk._types import Compression
 
@@ -132,7 +130,7 @@ async def test_close_pool(pool: ConnectionPool):
 @pytest.mark.asyncio
 async def test_closed_pool_raises(pool: ConnectionPool):
     await pool.close()
-    with pytest.raises(S2ClientError, match="Pool is closed"):
+    with pytest.raises(ClientClosedError):
         await pool.checkout("https://example.com")
 
 
@@ -235,7 +233,7 @@ async def test_unary_request_timeout_acks_and_resets_stream():
         pool=pool, base_url="https://example.com", request_timeout=0.001
     )
 
-    with pytest.raises(ReadTimeoutError, match="Request timed out"):
+    with pytest.raises(TimeoutError, match="Request timed out"):
         await client.unary_request("GET", "/v1/test")
 
     conn.ack_all_data.assert_awaited_once_with(1, state)
@@ -594,7 +592,7 @@ async def test_close_fails_inflight_streams():
 
     await conn.close()
 
-    assert isinstance(state.error, ConnectionClosedError)
+    assert isinstance(state.error, ConnectionLostError)
     assert state.response_headers.done()
     assert state.window_updated.is_set()
     assert state.data_queue.get_nowait() is None
@@ -605,8 +603,8 @@ async def test_fail_stream_is_idempotent_for_queue_sentinel():
     conn = _connection()
     state = _StreamState()
 
-    conn._fail_stream(state, ConnectionClosedError("first"))
-    conn._fail_stream(state, ConnectionClosedError("second"))
+    conn._fail_stream(state, ConnectionLostError("first"))
+    conn._fail_stream(state, ConnectionLostError("second"))
 
     assert state.data_queue.qsize() == 1
     assert state.data_queue.get_nowait() is None
@@ -618,11 +616,11 @@ def test_raise_response_error_falls_back_to_text_for_non_json_special_status(
 ):
     response = Response(status_code, b"not-json")
 
-    with pytest.raises(S2ServerError) as exc_info:
+    with pytest.raises(ServerError) as exc_info:
         _raise_response_error(response)
 
-    assert exc_info.value.status_code == status_code
-    assert exc_info.value.code == "unknown"
+    assert exc_info.value.status == status_code
+    assert exc_info.value.code is None
     assert str(exc_info.value) == "not-json"
 
 
@@ -641,14 +639,14 @@ async def test_remote_settings_changed_wakes_waiters():
 def test_origin_rejects_path():
     from s2_sdk._client import _origin
 
-    with pytest.raises(S2ClientError, match="origin without path or query"):
+    with pytest.raises(ValidationError, match="origin without path or query"):
         _origin("https://example.com/api")
 
 
 def test_origin_invalid_port_is_client_error():
     from s2_sdk._client import _origin
 
-    with pytest.raises(S2ClientError, match="Invalid endpoint URL"):
+    with pytest.raises(ValidationError, match="Invalid endpoint URL"):
         _origin("https://example.com:99999")
 
 
@@ -663,7 +661,7 @@ async def test_connect_preface_flush_failure_is_connect_error():
         patch.object(
             Connection,
             "_flush",
-            new=AsyncMock(side_effect=ConnectionClosedError("Broken pipe")),
+            new=AsyncMock(side_effect=ConnectionLostError("Broken pipe")),
         ),
         pytest.raises(ConnectError),
     ):
@@ -675,12 +673,13 @@ async def test_send_headers_after_reserved_stream_failed_is_unprocessed():
     conn = _connection()
     conn._h2 = MagicMock()
     state = conn.reserve_stream()
-    cause = ConnectionClosedError("Connection closed by remote")
+    cause = ConnectionLostError("Connection closed by remote")
     conn._fail_stream(state, cause)
 
-    with pytest.raises(UnprocessedRequestError) as exc_info:
+    with pytest.raises(ConnectionLostError) as exc_info:
         await conn.send_headers(state, [(":method", "POST")])
 
+    assert exc_info.value.has_no_side_effects
     assert exc_info.value.__cause__ is cause
     conn._h2.send_headers.assert_not_called()
 
@@ -692,9 +691,10 @@ async def test_send_headers_after_send_side_died_is_unprocessed():
     conn._send_dead = True
     state = conn.reserve_stream()
 
-    with pytest.raises(UnprocessedRequestError):
+    with pytest.raises(ConnectionLostError) as exc_info:
         await conn.send_headers(state, [(":method", "POST")])
 
+    assert exc_info.value.has_no_side_effects
     conn._h2.send_headers.assert_not_called()
 
 
@@ -705,8 +705,10 @@ async def test_send_headers_after_retire_keeps_retired_error():
     state = conn.reserve_stream()
     conn.retire()
 
-    with pytest.raises(ConnectionRetiredError):
+    with pytest.raises(ConnectionLostError) as exc_info:
         await conn.send_headers(state, [(":method", "POST")])
+
+    assert exc_info.value._retired
 
 
 @pytest.mark.asyncio
@@ -724,20 +726,21 @@ async def test_goaway_fails_unprocessed_streams_as_unprocessed():
     conn._handle_event(event)
 
     assert processed.error is None
-    assert isinstance(unprocessed.error, UnprocessedRequestError)
-    assert isinstance(pending.error, UnprocessedRequestError)
+    for state in (unprocessed, pending):
+        assert isinstance(state.error, ConnectionLostError)
+        assert state.error.has_no_side_effects
 
 
 @pytest.mark.parametrize(
-    ("error_code", "error_type"),
+    ("error_code", "no_side_effects"),
     [
-        (h2.errors.ErrorCodes.REFUSED_STREAM, UnprocessedRequestError),
-        (h2.errors.ErrorCodes.CANCEL, ProtocolError),
+        (h2.errors.ErrorCodes.REFUSED_STREAM, True),
+        (h2.errors.ErrorCodes.CANCEL, False),
     ],
 )
 @pytest.mark.asyncio
 async def test_stream_reset_refused_stream_is_unprocessed(
-    error_code: h2.errors.ErrorCodes, error_type: type[Exception]
+    error_code: h2.errors.ErrorCodes, no_side_effects: bool
 ):
     conn = _connection()
     state = _StreamState()
@@ -745,7 +748,8 @@ async def test_stream_reset_refused_stream_is_unprocessed(
 
     conn._handle_event(h2.events.StreamReset(stream_id=1, error_code=error_code))
 
-    assert type(state.error) is error_type
+    assert isinstance(state.error, ConnectionLostError)
+    assert state.error.has_no_side_effects is no_side_effects
 
 
 @pytest.mark.asyncio
@@ -760,9 +764,9 @@ async def test_send_data_signals_write_before_flush():
         patch.object(
             Connection,
             "_flush",
-            new=AsyncMock(side_effect=ConnectionClosedError("Broken pipe")),
+            new=AsyncMock(side_effect=ConnectionLostError("Broken pipe")),
         ),
-        pytest.raises(ConnectionClosedError),
+        pytest.raises(ConnectionLostError),
     ):
         await conn.send_data(1, b"record", on_write=on_write)
 

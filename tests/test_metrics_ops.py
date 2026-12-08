@@ -13,9 +13,9 @@ from s2_sdk import (
     Label,
     MetricUnit,
     S2Basin,
-    S2ServerError,
     S2Stream,
     Scalar,
+    ServerError,
     StreamMetricSet,
     TimeseriesInterval,
 )
@@ -204,7 +204,7 @@ class TestMetricsOperations:
     async def test_account_metrics_invalid_time_ranges(self, s2: S2):
         now = int(time.time())
         # start > end is invalid
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await s2.account_metrics(
                 set=AccountMetricSet.ACTIVE_BASINS, start=now + 3600, end=now
             )
@@ -221,7 +221,7 @@ class TestMetricsOperations:
     async def test_basin_metrics_invalid_time_ranges(self, s2: S2, basin: S2Basin):
         now = int(time.time())
         # start > end is invalid
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await s2.basin_metrics(
                 basin.name, set=BasinMetricSet.STORAGE, start=now + 3600, end=now
             )
@@ -239,7 +239,7 @@ class TestMetricsOperations:
     ):
         now = int(time.time())
         # start > end is invalid
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await s2.stream_metrics(
                 shared_basin.name,
                 stream.name,

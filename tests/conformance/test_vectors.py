@@ -494,11 +494,23 @@ def _error_fields(e: BaseException, expect: dict[str, Any]) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("case", vector_params("errors"))
-def test_errors(case: dict[str, Any]) -> None:
+async def test_errors(case: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     expect = expected(case)
     response = Response(case["status"], case["body"].encode(), [])
-    with pytest.raises(Exception) as raised:
+
+    async def unary_request(self, *args, **kwargs):
         client_module._raise_response_error(response)
+
+    monkeypatch.setattr(HttpClient, "unary_request", unary_request)
+    stream = _client(retry=Retry(max_attempts=1)).basin("my-basin-1").stream("s")
+    with pytest.raises(Exception) as raised:
+        match case["call"]:
+            case "append":
+                await stream.append(AppendInput([Record(b"")]))
+            case "read":
+                await stream.read(start=SeqNum(0))
+            case call:
+                pytest.fail(f"runner does not know call {call!r}")
     assert _error_fields(raised.value, expect) == expect
 
 

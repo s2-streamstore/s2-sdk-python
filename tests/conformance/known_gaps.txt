@@ -127,76 +127,22 @@ endpoints::C1::from_env with only the basin endpoint
 endpoints::C1::from_env without a token
 endpoints::C1::from_env without endpoints
 endpoints::C3::account endpoint alone
-endpoints::C3::bare IPv6
 endpoints::C3::basin endpoint alone
 endpoints::C3::bracketed IPv6
-endpoints::C3::different schemes
-endpoints::C3::empty
 endpoints::C3::empty DNS label
-endpoints::C3::fragment
 endpoints::C3::invalid IPv4 address
 endpoints::C3::malformed bracketed IPv6
-endpoints::C3::path
 endpoints::C3::percent-encoded host
-endpoints::C3::placeholder in the path
 endpoints::C3::placeholder with an IP address
 endpoints::C3::placeholder with bracketed IPv6
 endpoints::C3::placeholder with malformed bracketed IPv6
 endpoints::C3::placeholder with trailing-dot IPv4
 endpoints::C3::placeholder without its dot
-endpoints::C3::port out of range
 endpoints::C3::port zero
-endpoints::C3::query
 endpoints::C3::trailing characters after bracketed IPv6
-endpoints::C3::unsupported scheme
-endpoints::C3::user info
-errors::C8::redirect
-errors::E2::412 JSON array body
-errors::E2::412 with an empty body
-errors::E2::412 without a typed body
-errors::E2::416 JSON array body
-errors::E2::416 nested JSON array tail
-errors::E2::503 JSON array body
-errors::E2::empty body
-errors::E2::empty body at a final status
-errors::E2::fencing token mismatch
-errors::E2::non-JSON body
-errors::E2::read unwritten
-errors::E2::read unwritten tail the language may not hold
-errors::E2::sequence number mismatch
-errors::E2::sequence number the language may not hold
-errors::E4a::definite and final
-errors::E4a::definite and retryable code
-errors::E4a::definite conflict
-errors::E4a::hot server
-errors::E4a::indefinite and retryable code
-errors::E4a::indefinite storage error
-errors::E4a::rate limited
-errors::E4b::code at the wrong status
-errors::E4b::retryable code at a non-retryable status
-errors::E4c::request timeout without a body
-errors::E4c::unknown code at a retryable status
-errors::E4c::unknown code at another status
-keys::C4::URL-safe alphabet
 keys::C4::empty bytes
 keys::C4::empty text
-keys::C4::interior newline
-keys::C4::interior space
-keys::C4::missing padding
-keys::C4::not base64
 keys::C4::surrounding whitespace
-keys::C4::whitespace only
-names::C9::''
-names::C9::'-abcdefgh'
-names::C9::'My-Basin'
-names::C9::'\xe1bcdefgh'
-names::C9::'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-names::C9::'abcdefg'
-names::C9::'abcdefgh-'
-names::C9::'evil.com#'
-names::C9::'my basin'
-names::C9::'my.basin1'
-names::C9::'my_basin1'
 numbers::A2d::append.match_seq_num=-1
 numbers::A2d::append.match_seq_num=-Infinity
 numbers::A2d::append.match_seq_num=1.5
@@ -233,23 +179,17 @@ numbers::C2::batching.max_batch_records=1000
 numbers::C2::batching.max_batch_records=1001
 numbers::C2::client.connection_timeout=-1
 numbers::C2::client.connection_timeout=0
-numbers::C2::client.max_attempts=-1
-numbers::C2::client.max_attempts=0
 numbers::C2::client.max_base_delay=-1
 numbers::C2::client.min_base_delay=-1
 numbers::C2::client.request_timeout=-1
 numbers::C2::client.request_timeout=0
-numbers::C2::producer.max_unacked_bytes=-1
 numbers::C2::producer.max_unacked_bytes=1048576
 numbers::C2::producer.max_unacked_bytes=2097151
-numbers::C2::session.max_unacked_bytes=-1
-numbers::C2::session.max_unacked_bytes=1048575
 numbers::D5::batching.max_batch_bytes=NaN
 numbers::D5::batching.max_batch_records=NaN
 numbers::D5::client.max_attempts=1.5
 numbers::D5::client.max_attempts=Infinity
 numbers::D5::client.max_attempts=NaN
-numbers::D5::producer.max_unacked_bytes=1.5
 numbers::D5::producer.max_unacked_bytes=Infinity
 numbers::D5::producer.max_unacked_bytes=NaN
 numbers::D5::read.start.seq_num=-1
@@ -306,7 +246,6 @@ numbers::D5::read_session.stop.count=1.5
 numbers::D5::read_session.stop.count=18446744073709551616
 numbers::D5::read_session.stop.count=Infinity
 numbers::D5::read_session.stop.count=NaN
-numbers::D5::session.max_unacked_bytes=1.5
 numbers::D5::session.max_unacked_bytes=Infinity
 numbers::D5::session.max_unacked_bytes=NaN
 numbers::D5::stream_config.delete_on_empty.min_age=-1000
@@ -413,10 +352,6 @@ read_state::R9d::abort while parked fails iteration with AbortedError
 read_state::T6a::reconnect-advised heartbeat preserves is_caught_up and resumes cursor across handover
 read_state::T6a::second reconnect-advised message during cooldown is ignored without handover
 read_state::T6b::retryable server_draining mid-session preserves caught-up state and resumes on replacement request
-records::A2a::record over 1 MiB
-records::A2b::1001 records
-records::A2b::batch over 1 MiB
-records::A2b::empty batch
 records::A2c::fencing token of 36 bytes
 records::A2c::fencing token of 37 ASCII bytes
 records::A2c::fencing token over 36 bytes
@@ -437,25 +372,3 @@ retry_after::T3::trailing newline
 retry_after::T3::u64 max
 retry_after::T3::u64 overflow
 retry_after::T3::underscore separator
-s2s-frames::C6::gzip message over the largest decompressed size
-s2s-frames::C6::gzip message that does not decode
-s2s-frames::C6::message over the largest length
-s2s-frames::C6::zstd message over the largest decompressed size
-s2s-frames::E2::terminal message with 1xx status
-s2s-frames::E2::terminal message with 2xx status
-s2s-frames::E2::terminal message with empty body
-s2s-frames::E2::terminal message with non-UTF-8 body
-s2s-frames::E2::terminal message with status 299
-s2s-frames::E2::terminal message with status 300
-s2s-frames::E2::terminal message with status 599
-s2s-frames::E2::terminal message with status over 599
-s2s-frames::E2::terminal message with zero status
-s2s-frames::F1::terminal message ignores non-terminal flag bits
-s2s-frames::T9::cut off after a whole message
-s2s-frames::T9::cut off inside a message
-s2s-frames::T9::cut off inside the length prefix
-s2s-frames::T9::terminal message
-s2s-frames::T9::terminal message with half a status
-s2s-frames::T9::terminal message without a status
-s2s-frames::T9::unknown compression
-s2s-frames::T9::zero length

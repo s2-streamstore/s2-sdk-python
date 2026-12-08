@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Generic, Iterable, Literal, TypeVar
 
-from s2_sdk._exceptions import S2ClientError, fallible
+from s2_sdk._exceptions import ValidationError, fallible
 
 T = TypeVar("T")
 
@@ -93,7 +93,9 @@ class Endpoints:
         account_scheme = _parse_scheme(account)
         basin_scheme = _parse_scheme(basin)
         if account_scheme != basin_scheme:
-            raise S2ClientError("Account and basin endpoints must have the same scheme")
+            raise ValidationError(
+                "Account and basin endpoints must have the same scheme"
+            )
         self._account = account
         self._basin = basin
         self._direct = "{basin}" not in basin
@@ -114,7 +116,7 @@ class Endpoints:
         basin = os.getenv("S2_BASIN_ENDPOINT")
         if account and basin:
             return cls(account=account, basin=basin)
-        raise S2ClientError(
+        raise ValidationError(
             "Both S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set"
         )
 
@@ -313,7 +315,7 @@ class CommandRecord:
         """
         encoded_token = token.encode()
         if len(encoded_token) > 36:
-            raise S2ClientError("UTF-8 byte count of fencing token exceeds 36 bytes")
+            raise ValidationError("UTF-8 byte count of fencing token exceeds 36 bytes")
         return Record(body=encoded_token, headers=[(bytes(), CommandRecord.FENCE)])
 
     @staticmethod

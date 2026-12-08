@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from typing import Self
 
 from s2_sdk._exceptions import (
-    S2ClientError,
+    S2Error,
+    SessionClosedError,
     normalize_exception,
     set_and_retrieve_future_exception,
 )
@@ -229,6 +230,8 @@ class ReadSession(AsyncIterator[ReadBatch]):
         self._error = error
         if self._error is not None:
             self._caught_up_tail = None
+        if isinstance(error, S2Error):
+            error._read_only = True
         caught_up_futs = tuple(self._caught_up_futs)
         self._caught_up_futs.clear()
         for caught_up_fut in caught_up_futs:
@@ -246,5 +249,5 @@ def _copy_position(position: StreamPosition) -> StreamPosition:
     return StreamPosition(position.seq_num, position.timestamp)
 
 
-def _session_closed_error() -> S2ClientError:
-    return S2ClientError("ReadSession is closed")
+def _session_closed_error() -> SessionClosedError:
+    return SessionClosedError("ReadSession is closed")

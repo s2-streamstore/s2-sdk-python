@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import json as json_lib
 import logging
 import ssl
@@ -20,20 +21,15 @@ import h2.settings
 
 from s2_sdk._compression import compress, decompress
 from s2_sdk._exceptions import (
-    UNKNOWN_CODE,
+    ClientClosedError,
     ConnectError,
-    ConnectionClosedError,
-    ConnectionRetiredError,
+    ConnectionLostError,
     ProtocolError,
-    ReadTimeoutError,
-    S2ClientError,
-    S2ServerError,
-    ServerDrainingError,
-    TransportError,
-    UnprocessedRequestError,
-    raise_for_412,
-    raise_for_416,
-    raise_for_503,
+    S2Error,
+    ServerError,
+    TimeoutError,
+    ValidationError,
+    server_error,
     set_and_retrieve_future_exception,
 )
 from s2_sdk._types import Compression
@@ -177,13 +173,12 @@ class HttpClient:
             if not 200 <= status_code < 300:
                 retry_after_ms = _header_value(resp_headers, "retry-after-ms")
                 _raise_response_error(response, retry_after_ms=retry_after_ms)
-        except ServerDrainingError:
-            pc.retire()
+        except S2Error as e:
+            if isinstance(e, ServerError) and e._is_server_draining():
+                pc.retire()
             raise
-        except TransportError:
-            raise
-        except asyncio.TimeoutError:
-            raise ReadTimeoutError("Request timed out")
+        except builtins.TimeoutError:
+            raise TimeoutError("Request timed out") from None
         finally:
             if stream_id is not None:
                 try:
@@ -263,13 +258,12 @@ class HttpClient:
                 retire_connection=pc.retire,
             )
             yield response
-        except ServerDrainingError:
-            pc.retire()
+        except S2Error as e:
+            if isinstance(e, ServerError) and e._is_server_draining():
+                pc.retire()
             raise
-        except TransportError:
-            raise
-        except asyncio.TimeoutError:
-            raise ReadTimeoutError("Streaming request timed out")
+        except builtins.TimeoutError:
+            raise TimeoutError("Streaming request timed out") from None
         finally:
             if send_task is not None and not send_task.done():
                 send_task.cancel()
@@ -339,7 +333,7 @@ class ConnectionPool:
 
     async def checkout(self, base_url: str) -> _Checkout:
         if self._closed:
-            raise S2ClientError("Pool is closed")
+            raise ClientClosedError("Client is closed")
 
         self._ensure_reaper()
 
@@ -354,7 +348,7 @@ class ConnectionPool:
 
         async with lock:
             if self._closed:
-                raise S2ClientError("Pool is closed")
+                raise ClientClosedError("Client is closed")
             checkout = self._try_checkout(base_url)
             if checkout is not None:
                 return checkout
@@ -384,7 +378,7 @@ class ConnectionPool:
                     conn._settings_received.wait(),
                     timeout=self._connect_timeout,
                 )
-            except asyncio.TimeoutError:
+            except builtins.TimeoutError:
                 pass  # Proceed with h2 defaults
 
             if conn._goaway_received:
@@ -403,7 +397,7 @@ class ConnectionPool:
                     "advertised zero concurrent streams"
                 )
             if self._closed:
-                raise S2ClientError("Pool is closed")
+                raise ClientClosedError("Client is closed")
 
             pc = _PooledConnection(conn)
             state = conn.reserve_stream()
@@ -715,7 +709,7 @@ class Connection:
                 ),
                 timeout=self._connect_timeout,
             )
-        except asyncio.TimeoutError:
+        except builtins.TimeoutError:
             raise ConnectError(f"Connection to {self._host}:{self._port} timed out")
         except OSError as e:
             raise ConnectError(str(e)) from e
@@ -744,7 +738,7 @@ class Connection:
         )
         try:
             await self._flush(force=True)
-        except ConnectionClosedError as e:
+        except ConnectionLostError as e:
             raise ConnectError(str(e)) from e
         self._recv_task = asyncio.get_running_loop().create_task(self._recv_loop())
 
@@ -757,7 +751,9 @@ class Connection:
         if self._retired:
             return
         self._retired = True
-        error = ConnectionRetiredError("Connection is retired")
+        error = ConnectionLostError(
+            "Connection is retired", unprocessed=True, retired=True
+        )
         for state in self._pending_streams.values():
             self._fail_stream(state, error)
 
@@ -769,17 +765,20 @@ class Connection:
     ) -> int:
         assert self._h2 is not None
         async with self._write_lock:
-            if isinstance(state.error, UnprocessedRequestError):
+            if isinstance(state.error, S2Error) and state.error.has_no_side_effects:
                 raise state.error
             if state.error is not None:
-                raise UnprocessedRequestError(
-                    f"Stream failed before the request was sent: {state.error}"
+                raise ConnectionLostError(
+                    f"Stream failed before the request was sent: {state.error}",
+                    unprocessed=True,
                 ) from state.error
             if self._send_dead:
-                raise UnprocessedRequestError("Connection is closed")
+                raise ConnectionLostError("Connection is closed", unprocessed=True)
             pending_state = self._pending_streams.pop(id(state), None)
             if pending_state is None:
-                raise UnprocessedRequestError("Stream reservation missing")
+                raise ConnectionLostError(
+                    "Stream reservation missing", unprocessed=True
+                )
             stream_id = self._h2.get_next_available_stream_id()
             self._streams[stream_id] = state
             try:
@@ -913,7 +912,7 @@ class Connection:
         if self._closed:
             return
         self._closed = True
-        self._fail_all_streams(ConnectionClosedError("Connection closed"))
+        self._fail_all_streams(ConnectionLostError("Connection closed"))
 
         if self._h2 is not None and self._writer is not None:
             try:
@@ -942,7 +941,7 @@ class Connection:
         assert self._h2 is not None
         assert self._writer is not None
         if self._send_dead:
-            raise ConnectionClosedError("Connection is closed")
+            raise ConnectionLostError("Connection is closed")
 
         try:
             data = self._h2.data_to_send()
@@ -957,7 +956,7 @@ class Connection:
             self._bytes_since_drain = 0
         except OSError as e:
             self._send_dead = True
-            raise ConnectionClosedError(str(e)) from e
+            raise ConnectionLostError(str(e)) from e
 
     async def _recv_loop(self) -> None:
         assert self._reader is not None
@@ -967,7 +966,7 @@ class Connection:
                 data = await self._reader.read(65535)
                 if not data:
                     self._fail_all_streams(
-                        ConnectionClosedError("Connection closed by remote")
+                        ConnectionLostError("Connection closed by remote")
                     )
                     return
 
@@ -981,7 +980,7 @@ class Connection:
                     await self._flush()
         except Exception as e:
             if not self._closed:
-                self._fail_all_streams(ConnectionClosedError(f"recv_loop error: {e}"))
+                self._fail_all_streams(ConnectionLostError(f"recv_loop error: {e}"))
         finally:
             self._recv_dead = True
 
@@ -1023,9 +1022,9 @@ class Connection:
                 message = f"Stream reset with error code {event.error_code}"
                 self._fail_stream(
                     state,
-                    UnprocessedRequestError(message)
+                    ConnectionLostError(message, unprocessed=True)
                     if event.error_code == h2.errors.ErrorCodes.REFUSED_STREAM
-                    else ProtocolError(message),
+                    else ConnectionLostError(message),
                 )
 
         elif isinstance(event, h2.events.ConnectionTerminated):
@@ -1036,14 +1035,14 @@ class Connection:
             )
             # Only fail streams the server never processed.
             if event.last_stream_id is not None:
-                unprocessed = UnprocessedRequestError(message)
+                unprocessed = ConnectionLostError(message, unprocessed=True)
                 for stream_id, state in self._streams.items():
                     if stream_id > event.last_stream_id:
                         self._fail_stream(state, unprocessed)
                 for state in self._pending_streams.values():
                     self._fail_stream(state, unprocessed)
             else:
-                self._fail_all_streams(ProtocolError(message))
+                self._fail_all_streams(ConnectionLostError(message))
 
         elif isinstance(event, h2.events.RemoteSettingsChanged):
             self._settings_received.set()
@@ -1101,33 +1100,9 @@ def _raise_response_error(
     *,
     retry_after_ms: str | None = None,
 ) -> Never:
-    status = response.status_code
-    retry_after = _parse_retry_after_ms(retry_after_ms)
-
-    body: Any | None
-    try:
-        body = response.json()
-    except Exception:
-        body = None
-
-    if isinstance(body, dict):
-        code = body.get("code", UNKNOWN_CODE)
-        message = body.get("message", response.text)
-    else:
-        code = UNKNOWN_CODE
-        message = response.text
-
-    try:
-        if status == 412 and isinstance(body, dict):
-            raise_for_412(body, code)
-        if status == 416 and isinstance(body, dict):
-            raise_for_416(body, code)
-        if status == 503:
-            raise_for_503(message, code)
-        raise S2ServerError(code, message, status)
-    except S2ServerError as error:
-        error._retry_after = retry_after
-        raise
+    error = server_error(response.status_code, response.content)
+    error._retry_after = _parse_retry_after_ms(retry_after_ms)
+    raise error
 
 
 class _Checkout(NamedTuple):
@@ -1146,18 +1121,18 @@ def _origin(base_url: str) -> _Origin:
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
-        raise S2ClientError(f"Unsupported URL scheme: {parsed.scheme!r}")
+        raise ValidationError(f"Unsupported URL scheme: {parsed.scheme!r}")
     if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        raise S2ClientError("Endpoint URL must be an origin without path or query")
+        raise ValidationError("Endpoint URL must be an origin without path or query")
     if parsed.username is not None or parsed.password is not None:
-        raise S2ClientError("Endpoint URL must not include userinfo")
+        raise ValidationError("Endpoint URL must not include userinfo")
     if parsed.hostname is None:
-        raise S2ClientError("Endpoint URL must include a host")
+        raise ValidationError("Endpoint URL must include a host")
     default_port = 443 if scheme == "https" else 80
     try:
         port = parsed.port if parsed.port is not None else default_port
     except ValueError as e:
-        raise S2ClientError(f"Invalid endpoint URL: {e}") from e
+        raise ValidationError(f"Invalid endpoint URL: {e}") from e
     return _Origin(scheme, parsed.hostname, port)
 
 
@@ -1172,7 +1147,7 @@ def _status_from_headers(headers: list[tuple[str, str]]) -> int:
     for name, value in headers:
         if name == ":status":
             return int(value)
-    raise TransportError("No :status header in response")
+    raise ProtocolError("No :status header in response")
 
 
 def _header_value(headers: list[tuple[str, str]], name: str) -> str | None:

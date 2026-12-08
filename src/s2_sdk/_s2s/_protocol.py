@@ -10,20 +10,12 @@ Flag byte: [T][CC][A][RRRR]
 Terminal body: [2 bytes: status code big-endian] [JSON error]
 """
 
-import json
 import struct
 from collections.abc import AsyncIterator
-from typing import NamedTuple
+from typing import NamedTuple, Never
 
 from s2_sdk._compression import compress, decompress
-from s2_sdk._exceptions import (
-    UNKNOWN_CODE,
-    S2ClientError,
-    S2ServerError,
-    raise_for_412,
-    raise_for_416,
-    raise_for_503,
-)
+from s2_sdk._exceptions import ConnectionLostError, ProtocolError, server_error
 from s2_sdk._types import Compression
 
 
@@ -45,6 +37,11 @@ _RECONNECT_ADVISED_BIT = 0b0001_0000
 
 # Length of the flag field in bytes
 _FLAG_LEN = 1
+
+# Largest message length (flag + body): 2.5 MiB
+MAX_MESSAGE_LEN = 5 * 1024 * 1024 // 2
+# Largest decompressed body
+_MAX_BODY_LEN = MAX_MESSAGE_LEN - _FLAG_LEN
 
 # Wire codes for compression in the flag byte
 _COMPRESSION_CODE = {
@@ -70,20 +67,23 @@ def frame_message(msg: Message) -> bytes:
 
 def deframe_message(data: bytes) -> Message:
     if len(data) < 4:
-        raise ValueError("Message too short")
+        raise ProtocolError("Session message is shorter than its header")
 
     msg_len = int.from_bytes(data[0:3], "big")  # flag + body
     flag = data[3]
 
     terminal = bool(flag & _TERMINAL_BIT)
     code = (flag & _COMPRESSION_MASK) >> _COMPRESSION_SHIFT
-    compression = _COMPRESSION_FROM_CODE.get(code, Compression.NONE)
+    # The other flag bits mean nothing on a terminal message.
+    compression = Compression.NONE if terminal else _COMPRESSION_FROM_CODE.get(code)
+    if compression is None:
+        raise ProtocolError(f"Session message has unknown compression {code}")
     reconnect_advised = not terminal and bool(flag & _RECONNECT_ADVISED_BIT)
 
     body_len = msg_len - _FLAG_LEN
     body = data[4 : 4 + body_len]
     if len(body) < body_len:
-        raise ValueError("Incomplete message body")
+        raise ProtocolError("Session message is shorter than its length prefix")
 
     return Message(body, terminal, compression, reconnect_advised)
 
@@ -91,18 +91,27 @@ def deframe_message(data: bytes) -> Message:
 async def read_messages(
     byte_stream: AsyncIterator[bytes],
 ) -> AsyncIterator[Message]:
+    """Yield a session's messages, decompressed.
+
+    Ends when the byte stream ends between messages. Raises the ``ServerError``
+    carried by a terminal message.
+    """
     buf = bytearray()
     while True:
         try:
             chunk = await byte_stream.__anext__()
         except StopAsyncIteration:
+            if buf:
+                raise ConnectionLostError("Session ended inside a message")
             return
 
         buf.extend(chunk)
 
         # Drain all complete messages from the buffer.
-        while len(buf) >= 4:
+        while len(buf) >= 3:
             msg_len = int.from_bytes(buf[:3], "big")
+            if not _FLAG_LEN <= msg_len <= MAX_MESSAGE_LEN:
+                raise ProtocolError(f"Session message has invalid length {msg_len}")
             frame_len = 3 + msg_len
             if len(buf) < frame_len:
                 break
@@ -112,11 +121,13 @@ async def read_messages(
 
             if message.terminal:
                 _handle_terminal(message.body)
-                return
 
             body = message.body
             if message.compression != Compression.NONE:
-                body = decompress(body, message.compression)
+                try:
+                    body = decompress(body, message.compression, _MAX_BODY_LEN)
+                except ValueError as e:
+                    raise ProtocolError(f"Session message: {e}") from e
 
             yield Message(
                 body,
@@ -132,69 +143,11 @@ def maybe_compress(body: bytes, compression: Compression) -> tuple[bytes, Compre
     return body, Compression.NONE
 
 
-def parse_error_info(body: bytes, status_code: int) -> S2ServerError:
-    try:
-        error = json.loads(body)
-        code = (
-            error.get("code", UNKNOWN_CODE) if isinstance(error, dict) else UNKNOWN_CODE
-        )
-    except Exception:
-        return S2ServerError(
-            UNKNOWN_CODE, body.decode("utf-8", errors="replace"), status_code
-        )
-
-    if isinstance(error, dict):
-        if status_code == 412:
-            raise_for_412(error, code)
-        if status_code == 416:
-            raise_for_416(error, code)
-        message = error.get("message", body.decode("utf-8", errors="replace"))
-    else:
-        message = body.decode("utf-8", errors="replace")
-
-    if status_code == 503:
-        raise_for_503(message, code)
-    return S2ServerError(code, message, status_code)
-
-
-def _handle_terminal(body: bytes) -> None:
-    """Handle a terminal message body.
-
-    Terminal messages carry an HTTP status code and JSON error information.
-    Always raises an exception — terminal messages are only sent on errors.
-    """
+def _handle_terminal(body: bytes) -> Never:
+    """Raise the error carried by a terminal message: a status and an error body."""
     if len(body) < 2:
-        raise S2ClientError("Session terminated")
-
-    status_code = int.from_bytes(body[0:2], "big")
-
-    error_json = body[2:]
-    if not error_json:
-        raise S2ServerError(
-            UNKNOWN_CODE,
-            f"Session terminated with status {status_code}",
-            status_code,
-        )
-
-    try:
-        error = json.loads(error_json)
-    except (json.JSONDecodeError, ValueError):
-        raise S2ServerError(
-            UNKNOWN_CODE,
-            error_json.decode("utf-8", errors="replace"),
-            status_code,
-        )
-
-    code = error.get("code", UNKNOWN_CODE) if isinstance(error, dict) else UNKNOWN_CODE
-
-    if isinstance(error, dict):
-        if status_code == 412:
-            raise_for_412(error, code)
-        if status_code == 416:
-            raise_for_416(error, code)
-        message = error.get("message", str(error))
-    else:
-        message = str(error)
-    if status_code == 503:
-        raise_for_503(message, code)
-    raise S2ServerError(code, message, status_code)
+        raise ProtocolError("Session terminal message has no status")
+    status = int.from_bytes(body[0:2], "big")
+    if not 300 <= status <= 599:
+        raise ProtocolError(f"Session terminal message has invalid status {status}")
+    raise server_error(status, body[2:])

@@ -9,7 +9,7 @@ import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk import _types as types
 from s2_sdk._append_session import AppendSession
 from s2_sdk._client import ConnectionPool, HttpClient
-from s2_sdk._exceptions import S2ServerError, fallible
+from s2_sdk._exceptions import ServerError, fallible, read_only
 from s2_sdk._mappers import (
     access_token_info_from_json,
     access_token_info_to_json,
@@ -281,6 +281,7 @@ class S2:
             compression=self._compression,
         )
 
+    @read_only
     @fallible
     async def list_basins(
         self,
@@ -319,6 +320,7 @@ class S2:
             has_more=data["has_more"],
         )
 
+    @read_only
     @fallible
     async def list_all_basins(
         self,
@@ -347,6 +349,7 @@ class S2:
                 break
             start_after = page.items[-1].name
 
+    @read_only
     @fallible
     async def list_locations(self) -> list[types.LocationInfo]:
         """List locations available to the account.
@@ -359,6 +362,7 @@ class S2:
         )
         return [location_info_from_json(loc) for loc in response.json()]
 
+    @read_only
     @fallible
     async def get_default_location(self) -> types.LocationInfo:
         """Get the account's default location.
@@ -408,6 +412,7 @@ class S2:
             ignore=ignore_not_found,
         )
 
+    @read_only
     @fallible
     async def get_basin_config(self, name: str) -> types.BasinConfig:
         """Get basin configuration.
@@ -488,6 +493,7 @@ class S2:
         )
         return response.json()["access_token"]
 
+    @read_only
     @fallible
     async def list_access_tokens(
         self,
@@ -531,6 +537,7 @@ class S2:
             has_more=data["has_more"],
         )
 
+    @read_only
     @fallible
     async def list_all_access_tokens(
         self,
@@ -568,6 +575,7 @@ class S2:
             self._account_client.unary_request, "DELETE", _access_token_path(id)
         )
 
+    @read_only
     @fallible
     async def list_network_policies(
         self,
@@ -611,6 +619,7 @@ class S2:
             has_more=data["has_more"],
         )
 
+    @read_only
     @fallible
     async def list_all_network_policies(
         self,
@@ -666,6 +675,7 @@ class S2:
         )
         return network_policy_info_from_json(response.json())
 
+    @read_only
     @fallible
     async def get_network_policy(self, id: str) -> types.NetworkPolicyInfo:
         """Get a network policy.
@@ -689,6 +699,7 @@ class S2:
             self._account_client.unary_request, "DELETE", _network_policy_path(id)
         )
 
+    @read_only
     @fallible
     async def account_metrics(
         self,
@@ -723,6 +734,7 @@ class S2:
         )
         return metric_set_from_json(response.json())
 
+    @read_only
     @fallible
     async def basin_metrics(
         self,
@@ -755,6 +767,7 @@ class S2:
         )
         return metric_set_from_json(response.json())
 
+    @read_only
     @fallible
     async def stream_metrics(
         self,
@@ -948,6 +961,7 @@ class S2Basin:
             encryption_key=encryption_key,
         )
 
+    @read_only
     @fallible
     async def list_streams(
         self,
@@ -988,6 +1002,7 @@ class S2Basin:
             has_more=data["has_more"],
         )
 
+    @read_only
     @fallible
     async def list_all_streams(
         self,
@@ -1034,6 +1049,7 @@ class S2Basin:
             ignore=ignore_not_found,
         )
 
+    @read_only
     @fallible
     async def get_stream_config(self, name: str) -> types.StreamConfig:
         """Get stream configuration.
@@ -1140,6 +1156,7 @@ class S2Stream:
             merged[_S2_STREAM_CONFIG_HEADER] = stream_config_header(stream_config)
         return merged
 
+    @read_only
     @fallible
     async def check_tail(self) -> types.StreamPosition:
         """Check the tail of a stream.
@@ -1290,6 +1307,7 @@ class S2Stream:
             stream_config=stream_config,
         )
 
+    @read_only
     @fallible
     async def read(
         self,
@@ -1448,7 +1466,7 @@ def _metrics_params(
 async def _maybe_not_found(coro, *, ignore: bool) -> None:
     try:
         await coro
-    except S2ServerError as e:
-        if ignore and e.status_code == 404:
+    except ServerError as e:
+        if ignore and e.status == 404:
             return
         raise
