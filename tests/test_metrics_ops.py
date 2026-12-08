@@ -60,7 +60,7 @@ async def test_account_metrics_estimated_billable_usage(
     }
     if interval is not None:
         params["interval"] = interval.value
-    request.assert_awaited_once_with("GET", "/v1/metrics", params=params)
+    request.assert_awaited_once_with("GET", "/v1/metrics", params=params, attempt=1)
     assert metrics == [
         Accumulation(
             name=name,
