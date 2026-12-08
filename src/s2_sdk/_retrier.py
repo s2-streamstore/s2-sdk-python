@@ -42,7 +42,7 @@ class Retrier:
         prior_uncertainty = False
         while True:
             try:
-                return await f(*args, **kwargs)
+                return await f(*args, attempt=attempt + 1, **kwargs)
             except Exception as e:
                 if attempt < max_retries and self.should_retry_on(e):
                     if self.track_append_uncertainty and not has_no_side_effects(e):
@@ -156,6 +156,12 @@ def requires_reconnect(e: Exception) -> bool:
 
 def http_retry_on(e: Exception) -> bool:
     return isinstance(e, S2Error) and e.is_retryable
+
+
+def definite_retry_on(e: Exception) -> bool:
+    """For an operation that is neither idempotent nor carries a request token:
+    repeating it is only safe when the failed attempt had no effect."""
+    return http_retry_on(e) and has_no_side_effects(e)
 
 
 def has_no_side_effects(e: Exception) -> bool:

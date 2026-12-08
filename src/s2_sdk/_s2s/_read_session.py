@@ -4,15 +4,13 @@ import logging
 import math
 import time
 from collections.abc import AsyncGenerator
-from typing import Any
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk._client import HttpClient
-from s2_sdk._exceptions import ProtocolError, TimeoutError, server_error
+from s2_sdk._exceptions import ProtocolError, TimeoutError
 from s2_sdk._mappers import (
     read_batch_from_proto,
-    read_limit_params,
-    read_start_params,
+    read_params,
     stream_config_header,
 )
 from s2_sdk._read_session import (
@@ -59,7 +57,7 @@ async def run_read_session(
     encryption_key: str | None = None,
     stream_config: StreamConfig | None = None,
 ) -> AsyncGenerator[_ReadSessionEvent, None]:
-    params = _build_read_params(start, limit, until_timestamp, clamp_to_tail, wait)
+    params = read_params(start, limit, until_timestamp, clamp_to_tail, wait)
     max_retries = retry._max_retries()
     min_base_delay = retry.min_base_delay.total_seconds()
     max_base_delay = retry.max_base_delay.total_seconds()
@@ -88,10 +86,10 @@ async def run_read_session(
                 _stream_records_path(stream_name),
                 params=params,
                 headers=headers,
+                attempt=attempt.value + 1,
             ) as response:
                 if response.status_code != 200:
-                    body = await response.aread()
-                    raise server_error(response.status_code, body)
+                    await response.raise_error()
 
                 messages = read_messages(response.aiter_bytes())
                 reconnect_advice_seen = False
@@ -180,6 +178,9 @@ async def run_read_session(
                         min_base_delay=min_base_delay,
                         max_base_delay=max_base_delay,
                     )
+                    retry_after = getattr(e, "_retry_after", None)
+                    if retry_after is not None:
+                        backoff = max(backoff, retry_after)
                     logger.debug(
                         "retrying read session: error=%s backoff=%.3fs retries_remaining=%d",
                         e,
@@ -197,25 +198,6 @@ async def run_read_session(
                     attempt.value >= max_retries,
                 )
                 raise e
-
-
-def _build_read_params(
-    start: SeqNum | Timestamp | TailOffset,
-    limit: ReadLimit | None,
-    until_timestamp: int | None,
-    clamp_to_tail: bool,
-    wait: int | None,
-) -> dict[str, Any]:
-    params: dict[str, Any] = {}
-    params.update(read_start_params(start))
-    params.update(read_limit_params(limit))
-    if until_timestamp is not None:
-        params["until"] = until_timestamp
-    if clamp_to_tail:
-        params["clamp"] = "true"
-    if wait is not None:
-        params["wait"] = wait
-    return params
 
 
 def _remaining_wait(baseline: int, last_tail_at: float | None) -> int:

@@ -517,9 +517,7 @@ async def test_errors(case: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.parametrize("case", vector_params("retry_after"))
 def test_retry_after(case: dict[str, Any]) -> None:
     headers = [("retry-after-ms", value) for value in case["values"]]
-    delay = client_module._parse_retry_after_ms(
-        client_module._header_value(headers, "retry-after-ms")
-    )
+    delay = client_module._parse_retry_after_ms(headers)
     assert (None if delay is None else round(delay * 1000)) == expected(case)
 
 

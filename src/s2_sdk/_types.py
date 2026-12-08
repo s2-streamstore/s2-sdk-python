@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Generic, Iterable, Literal, TypeVar
+from typing import Generic, Iterable, Literal, NamedTuple, TypeVar
 
 from s2_sdk._exceptions import ValidationError, fallible
 
@@ -15,11 +17,109 @@ _S2_ENCRYPTION_KEY_HEADER = "s2-encryption-key"
 _S2_STREAM_CONFIG_HEADER = "s2-stream-config"
 
 
-def _parse_scheme(url: str) -> str:
-    idx = url.find("://")
-    if idx >= 0:
-        return url[:idx].lower()
-    return "https"
+_U64_MAX = 2**64 - 1
+_U32_MAX = 2**32 - 1
+
+
+def _check_int(name: str, value: object, lo: int = 0, hi: int = _U64_MAX) -> None:
+    """Fail unless ``value`` is an ``int`` in ``lo..hi``; it is never coerced."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{name} must be an integer, got {value!r}")
+    if not lo <= value <= hi:
+        raise ValidationError(f"{name} must be between {lo} and {hi}, got {value}")
+
+
+def _check_duration(name: str, value: object, *, positive: bool = False) -> None:
+    if not isinstance(value, timedelta):
+        raise ValidationError(f"{name} must be a timedelta, got {value!r}")
+    if value < timedelta(0) or (positive and value == timedelta(0)):
+        bound = "greater than 0" if positive else "at least 0"
+        raise ValidationError(f"{name} must be {bound}, got {value}")
+
+
+_DNS_LABEL = re.compile(r"[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
+_BASIN_PLACEHOLDER = "{basin}."
+
+
+class _Endpoint(NamedTuple):
+    scheme: str
+    host: str
+    port: int | None
+    placeholder: bool
+
+    def url(self, basin: str | None = None) -> str:
+        host = f"{basin}.{self.host}" if self.placeholder else self.host
+        port = "" if self.port is None else f":{self.port}"
+        return f"{self.scheme}://{host}{port}"
+
+
+def _is_ipv4(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_dns_name(host: str) -> bool:
+    name = host[:-1] if host.endswith(".") else host
+    labels = name.split(".")
+    # An all-numeric last label can only be an IPv4 address.
+    return (
+        0 < len(name) <= 253
+        and all(_DNS_LABEL.fullmatch(label) for label in labels)
+        and not labels[-1].isdigit()
+    )
+
+
+def _parse_endpoint(kind: str, value: object, *, basin: bool = False) -> _Endpoint:
+    def invalid(why: str) -> ValidationError:
+        return ValidationError(f"Invalid {kind} endpoint {value!r}: {why}")
+
+    if not isinstance(value, str) or not value:
+        raise invalid("must be a non-empty string")
+    scheme, sep, rest = value.partition("://")
+    if not sep:
+        scheme, rest = "https", value
+    scheme = scheme.lower()
+    if scheme not in ("http", "https"):
+        raise invalid("scheme must be http or https")
+    if rest.endswith("/"):
+        rest = rest[:-1]
+    placeholder = basin and rest.startswith(_BASIN_PLACEHOLDER)
+    if placeholder:
+        rest = rest[len(_BASIN_PLACEHOLDER) :]
+    port: int | None = None
+    if rest.startswith("["):
+        host, sep, port_text = rest.partition("]")
+        host += sep
+        if port_text:
+            if not port_text.startswith(":"):
+                raise invalid("unexpected characters after the IPv6 address")
+            port_text = port_text[1:]
+            has_port = True
+        else:
+            has_port = False
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            raise invalid("malformed IPv6 address") from None
+        is_ip = True
+    else:
+        host, sep, port_text = rest.partition(":")
+        has_port = bool(sep)
+        is_ip = _is_ipv4(host[:-1] if host.endswith(".") else host)
+        if not is_ip and not _is_dns_name(host):
+            raise invalid("host must be a DNS name or an IP address")
+    if has_port:
+        if not (port_text.isascii() and port_text.isdigit() and len(port_text) <= 5):
+            raise invalid("port must be a number from 1 to 65535")
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise invalid("port must be a number from 1 to 65535")
+    if placeholder and is_ip:
+        raise invalid("{basin}. must be followed by a DNS name")
+    return _Endpoint(scheme, host, port, placeholder)
 
 
 class _DocEnum(Enum):
@@ -89,16 +189,18 @@ class Endpoints:
 
     __slots__ = ("_account", "_basin", "_direct")
 
-    def __init__(self, account: str, basin: str):
-        account_scheme = _parse_scheme(account)
-        basin_scheme = _parse_scheme(basin)
-        if account_scheme != basin_scheme:
+    def __init__(self, account: str | None = None, basin: str | None = None):
+        if account is None or basin is None:
+            raise ValidationError(
+                "Account and basin endpoints must be provided together"
+            )
+        self._account = _parse_endpoint("account", account)
+        self._basin = _parse_endpoint("basin", basin, basin=True)
+        if self._account.scheme != self._basin.scheme:
             raise ValidationError(
                 "Account and basin endpoints must have the same scheme"
             )
-        self._account = account
-        self._basin = basin
-        self._direct = "{basin}" not in basin
+        self._direct = not self._basin.placeholder
 
     @classmethod
     def default(cls) -> Endpoints:
@@ -112,19 +214,34 @@ class Endpoints:
     @fallible
     def from_env(cls) -> Endpoints:
         """Construct endpoints from ``S2_ACCOUNT_ENDPOINT`` and ``S2_BASIN_ENDPOINT`` environment variables."""
-        account = os.getenv("S2_ACCOUNT_ENDPOINT")
-        basin = os.getenv("S2_BASIN_ENDPOINT")
-        if account and basin:
-            return cls(account=account, basin=basin)
-        raise ValidationError(
-            "Both S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set"
-        )
+        endpoints = cls._from_env()
+        if endpoints is None:
+            raise ValidationError(
+                "Both S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set"
+            )
+        return endpoints
+
+    @classmethod
+    def _from_env(cls) -> Endpoints | None:
+        """Endpoints from the environment, or ``None`` when neither variable is set.
+
+        An empty variable counts as unset.
+        """
+        account = os.getenv("S2_ACCOUNT_ENDPOINT") or None
+        basin = os.getenv("S2_BASIN_ENDPOINT") or None
+        if account is None and basin is None:
+            return None
+        if account is None or basin is None:
+            raise ValidationError(
+                "S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set together"
+            )
+        return cls(account=account, basin=basin)
 
     def _account_url(self) -> str:
-        return self._account
+        return self._account.url()
 
     def _basin_url(self, basin_name: str) -> str:
-        return self._basin.format(basin=basin_name)
+        return self._basin.url(basin_name)
 
     def _is_direct_basin(self) -> bool:
         return self._direct
@@ -325,6 +442,7 @@ class CommandRecord:
 
         Has no effect if the sequence number is smaller than the first existing record.
         """
+        _check_int("desired_first_seq_num", desired_first_seq_num)
         return Record(
             body=desired_first_seq_num.to_bytes(8, "big"),
             headers=[(bytes(), CommandRecord.TRIM)],

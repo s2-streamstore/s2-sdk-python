@@ -347,9 +347,8 @@ class TestBasinOperations:
         )
         assert after.storage_class == before.storage_class
 
-    async def test_delete_nonexistent_stream_errors(self, shared_basin: S2Basin):
-        with pytest.raises(ServerError):
-            await shared_basin.delete_stream("nonexistent-stream-xyz")
+    async def test_delete_nonexistent_stream_succeeds(self, shared_basin: S2Basin):
+        await shared_basin.delete_stream("nonexistent-stream-xyz")
 
     async def test_get_stream_config_nonexistent_errors(self, shared_basin: S2Basin):
         with pytest.raises(ServerError):
@@ -582,11 +581,7 @@ class TestBasinOperations:
     ):
         await shared_basin.create_stream(name=stream_name)
         await shared_basin.delete_stream(stream_name)
-        # Second delete should be idempotent (no error or stream_not_found)
-        try:
-            await shared_basin.delete_stream(stream_name)
-        except ServerError:
-            pass  # stream_not_found is acceptable
+        await shared_basin.delete_stream(stream_name)
 
     async def test_get_stream_config_for_deleting_stream_errors(
         self, shared_basin: S2Basin, stream_name: str

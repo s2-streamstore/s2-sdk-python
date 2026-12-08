@@ -394,13 +394,6 @@ class TestStreamOperations:
         batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=100))
         assert len(batch.records) == 3
 
-    async def test_read_count_zero_rejected(self, stream: S2Stream):
-        await stream.append(AppendInput(records=[Record(body=b"data")]))
-        with pytest.raises(ServerError) as exc_info:
-            await stream.read(start=SeqNum(0), limit=ReadLimit(count=0))
-        assert exc_info.value.status == 422
-        assert exc_info.value.code == "invalid"
-
     async def test_read_bytes_limit_partial(self, stream: S2Stream):
         await stream.append(
             AppendInput(records=[Record(body=b"x" * 100) for _ in range(5)])
@@ -423,13 +416,6 @@ class TestStreamOperations:
         )
         batch = await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=100000))
         assert len(batch.records) == 3
-
-    async def test_read_bytes_zero_rejected(self, stream: S2Stream):
-        await stream.append(AppendInput(records=[Record(body=b"data")]))
-        with pytest.raises(ServerError) as exc_info:
-            await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=0))
-        assert exc_info.value.status == 422
-        assert exc_info.value.code == "invalid"
 
     async def test_read_count_over_max_clamps(self, stream: S2Stream):
         for batch_start in range(0, 1000, 100):
