@@ -46,7 +46,7 @@ jobs:
       - name: Run integration tests
         env:
           S2_ACCESS_TOKEN: ${{ secrets.S2_ACCESS_TOKEN }}
-        run: uv run pytest tests/ -v -s -m 'account or basin or stream or metrics'
+        run: uv run pytest tests/ --ignore=tests/conformance -v -s -m 'account or basin or stream or metrics'
 
   build-s2-lite:
     name: Build s2-lite
@@ -68,6 +68,6 @@ jobs:
             "ref": "${{ github.ref }}",
             "lang": "python",
             "uv-version": "0.11.6",
-            "test_cmd": "uv run pytest tests/ -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+            "test_cmd": "uv run pytest tests/ --ignore=tests/conformance -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           }
         ]
