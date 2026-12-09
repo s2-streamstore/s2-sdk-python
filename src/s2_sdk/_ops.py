@@ -149,12 +149,14 @@ class S2:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            pool=self._pool,
         )
         self._definite_retrier = Retrier(
             should_retry_on=definite_retry_on,
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            pool=self._pool,
         )
 
     @classmethod
@@ -195,7 +197,13 @@ class S2:
         return self.basin(name)
 
     async def close(self) -> None:
-        """Close all open connections to S2 service endpoints."""
+        """Close the client.
+
+        Sessions opened from it are aborted, calls in flight fail with
+        :class:`AbortedError`, and its connections are closed. Afterwards, every
+        call on the client or its basins and streams fails with
+        :class:`ClientClosedError`. Closing again has no effect.
+        """
         await self._pool.close()
 
     def _get_basin_client(self, name: str) -> HttpClient:
@@ -886,6 +894,7 @@ class S2Basin:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            pool=client._pool,
         )
 
     def __repr__(self) -> str:
@@ -1170,6 +1179,7 @@ class S2Stream:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            pool=client._pool,
         )
         self._append_retrier = Retrier(
             should_retry_on=lambda e: is_safe_to_retry_unary(
@@ -1179,6 +1189,7 @@ class S2Stream:
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
             track_append_uncertainty=True,
+            pool=client._pool,
         )
 
     def __repr__(self) -> str:
@@ -1287,6 +1298,7 @@ class S2Stream:
             ensure all submitted batches are appended.
         """
         validate_max_unacked(max_unacked_bytes, max_unacked_batches)
+        self._client._pool.check_open()
         return AppendSession(
             client=self._client,
             stream_name=self.name,
@@ -1341,6 +1353,7 @@ class S2Stream:
             batching = types.Batching()
         validate_max_unacked(max_unacked_bytes)
         validate_batching(batching.max_records, batching.max_bytes)
+        self._client._pool.check_open()
         return Producer(
             client=self._client,
             stream_name=self.name,
@@ -1451,7 +1464,7 @@ class S2Stream:
         """
         # Reject invalid options here rather than when the session first connects.
         read_params(start, limit, until_timestamp, clamp_to_tail, wait)
-        return ReadSession(
+        session = ReadSession(
             run_read_session(
                 self._client,
                 self.name,
@@ -1466,6 +1479,8 @@ class S2Stream:
             ),
             ignore_command_records=ignore_command_records,
         )
+        self._client._pool.register_session(session)
+        return session
 
 
 def _s2_request_token() -> str:

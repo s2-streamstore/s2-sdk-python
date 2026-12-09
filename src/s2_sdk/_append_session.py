@@ -6,6 +6,8 @@ from typing import AsyncIterable, NamedTuple, Self
 
 from s2_sdk._client import HttpClient
 from s2_sdk._exceptions import (
+    AbortedError,
+    S2Error,
     SessionClosedError,
     fallible,
     normalize_exception,
@@ -41,6 +43,8 @@ class AppendSession:
     """
 
     __slots__ = (
+        "__weakref__",
+        "_aborted",
         "_closed",
         "_client",
         "_compression",
@@ -77,8 +81,10 @@ class AppendSession:
         self._input_queue: asyncio.Queue[AppendInput | None] = asyncio.Queue()
         self._unacked: deque[_UnackedBatch] = deque()
         self._closed = False
+        self._aborted = False
         self._error: BaseException | None = None
 
+        client._pool.register_session(self)
         self._task = asyncio.get_running_loop().create_task(self._run())
 
     @fallible
@@ -106,17 +112,17 @@ class AppendSession:
 
     def _check_ready(self) -> None:
         if self._closed:
-            raise SessionClosedError("AppendSession is closed")
+            failure = self._error if isinstance(self._error, S2Error) else None
+            raise SessionClosedError("AppendSession is closed", failure)
         if self._error is not None:
             raise self._error
 
     @fallible
     async def close(self) -> None:
         """Close the session and wait for all submitted batches to be appended."""
-        if self._closed:
-            return
-        self._closed = True
-        await self._input_queue.put(None)
+        if not self._closed:
+            self._closed = True
+            await self._input_queue.put(None)
         await self._task
         if self._error is not None:
             raise self._error
@@ -145,7 +151,19 @@ class AppendSession:
                 if not unacked.ack_fut.done():
                     unacked.ack_fut.set_result(ack)
         except BaseException as e:
-            self._fail_all(e)
+            if not self._aborted:
+                self._fail_all(e)
+
+    def _abort(self) -> None:
+        """Close immediately. Pending batches, and the session, fail with
+        :class:`AbortedError`; with nothing pending the session closes cleanly."""
+        if self._aborted or self._task.done():
+            return
+        self._aborted = True
+        self._closed = True
+        if self._unacked:
+            self._fail_all(AbortedError("AppendSession was aborted"))
+        self._task.cancel()
 
     async def _inputs(self) -> AsyncIterable[AppendInput]:
         while True:

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Self
 
 from s2_sdk._exceptions import (
+    AbortedError,
     S2Error,
     SessionClosedError,
     normalize_exception,
@@ -49,6 +50,7 @@ class ReadSession(AsyncIterator[ReadBatch]):
     """
 
     __slots__ = (
+        "__weakref__",
         "_caught_up_tail",
         "_closed",
         "_delivery_queue",
@@ -124,6 +126,14 @@ class ReadSession(AsyncIterator[ReadBatch]):
             self._finish()
         if current is not None and current.cancelling() > cancellation_count:
             raise asyncio.CancelledError
+
+    def _abort(self) -> None:
+        """Close immediately, failing iteration once with :class:`AbortedError`."""
+        if self._closed:
+            return
+        self._finish(AbortedError("ReadSession was aborted"))
+        if self._task is not None:
+            self._task.cancel()
 
     def __aiter__(self) -> Self:
         self._ensure_started()
