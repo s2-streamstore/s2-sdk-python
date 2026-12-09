@@ -72,6 +72,35 @@ async def test_cancelled_wait_keeps_the_session_and_its_partial_frame() -> None:
         await client.close()
 
 
+@pytest.mark.rule("T8")
+async def test_wait_cancelled_as_its_record_arrives_keeps_the_record() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        await asyncio.sleep(0.05)
+
+        # Cancel in the same loop iteration that wakes the wait.
+        signal = session._signal
+        wake = signal.set
+
+        def wake_and_cancel() -> None:
+            wake()
+            pull.cancel()
+
+        signal.set = wake_and_cancel  # type: ignore[method-assign]
+        request.send(_frame(0))
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pull, 5)
+        signal.set = wake  # type: ignore[method-assign]
+
+        record = await asyncio.wait_for(session.__anext__(), 5)
+        assert record.seq_num == 0
+        await client.close()
+
+
 @pytest.mark.rule("T7d", "T1")
 async def test_heartbeat_timeout_is_retried_then_fails(
     monkeypatch: pytest.MonkeyPatch,
