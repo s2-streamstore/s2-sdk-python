@@ -2,7 +2,7 @@ import logging
 from importlib.metadata import version
 
 from s2_sdk._append_session import AppendSession, BatchSubmitTicket
-from s2_sdk._batching import append_inputs, append_record_batches
+from s2_sdk._batching import BatchAccumulator, Batcher, batch_records
 from s2_sdk._exceptions import (
     AbortedError,
     ClientClosedError,
@@ -23,12 +23,18 @@ from s2_sdk._ops import S2, S2Basin, S2Stream
 from s2_sdk._producer import Producer, RecordSubmitTicket
 from s2_sdk._read_session import ReadSession
 from s2_sdk._types import (
+    MAX_BATCH_BYTES,
+    MAX_BATCH_RECORDS,
+    MAX_FENCING_TOKEN_BYTES,
+    MAX_RECORD_BYTES,
+    MIN_RECORD_BYTES,
     AccessTokenInfo,
     AccessTokenScope,
     AccountMetricSet,
     Accumulation,
     AppendAck,
     AppendInput,
+    AppendRecord,
     AppendRetryPolicy,
     AwsPrivateNet,
     AwsPrivateNetPolicy,
@@ -45,7 +51,6 @@ from s2_sdk._types import (
     EnsureStatus,
     ExactMatch,
     Gauge,
-    IndexedAppendAck,
     Label,
     LocationInfo,
     MetricUnit,
@@ -60,7 +65,7 @@ from s2_sdk._types import (
     ReadBatch,
     ReadLimit,
     ReadRetryPolicy,
-    Record,
+    RecordAck,
     Retry,
     Scalar,
     SeqNum,
@@ -91,8 +96,14 @@ __all__ = [
     "BatchSubmitTicket",
     "Producer",
     "RecordSubmitTicket",
-    "append_record_batches",
-    "append_inputs",
+    "Batcher",
+    "BatchAccumulator",
+    "batch_records",
+    "MIN_RECORD_BYTES",
+    "MAX_RECORD_BYTES",
+    "MAX_BATCH_RECORDS",
+    "MAX_BATCH_BYTES",
+    "MAX_FENCING_TOKEN_BYTES",
     "Retry",
     "Timeout",
     "Compression",
@@ -103,12 +114,12 @@ __all__ = [
     "EnsureStatus",
     "EnsuredBasinInfo",
     "EnsuredStreamInfo",
-    "Record",
+    "AppendRecord",
     "AppendInput",
     "AwsPrivateNet",
     "AppendAck",
     "Encryption",
-    "IndexedAppendAck",
+    "RecordAck",
     "StreamPosition",
     "SeqNum",
     "Timestamp",

@@ -1,6 +1,6 @@
 import json
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
@@ -12,6 +12,7 @@ from s2_sdk._types import (
     Accumulation,
     AppendAck,
     AppendInput,
+    AppendRecord,
     AwsPrivateNet,
     AwsPrivateNetPolicy,
     BasinConfig,
@@ -34,7 +35,6 @@ from s2_sdk._types import (
     PublicNetCidrs,
     ReadBatch,
     ReadLimit,
-    Record,
     Scalar,
     SeqNum,
     SequencedRecord,
@@ -419,6 +419,16 @@ def network_policy_info_from_json(data: dict[str, Any]) -> NetworkPolicyInfo:
     )
 
 
+def _datapoints(values: list[Any]) -> list[tuple[datetime, float]]:
+    try:
+        return [
+            (datetime.fromtimestamp(int(v[0]), timezone.utc), float(v[1]))
+            for v in values
+        ]
+    except (OverflowError, OSError, ValueError) as e:
+        raise ProtocolError(f"Metric timestamp is out of range: {e}") from e
+
+
 def metric_set_from_json(
     data: dict[str, Any],
 ) -> list[Scalar | Accumulation | Gauge | Label | Unknown]:
@@ -441,7 +451,7 @@ def metric_set_from_json(
                     name=a["name"],
                     unit=MetricUnit(a["unit"]),
                     interval=TimeseriesInterval(bl) if bl else None,
-                    values=[(int(v[0]), float(v[1])) for v in a["values"]],
+                    values=_datapoints(a["values"]),
                 )
             )
         elif "gauge" in metric:
@@ -450,7 +460,7 @@ def metric_set_from_json(
                 Gauge(
                     name=g["name"],
                     unit=MetricUnit(g["unit"]),
-                    values=[(int(v[0]), float(v[1])) for v in g["values"]],
+                    values=_datapoints(g["values"]),
                 )
             )
         elif "label" in metric:
@@ -471,7 +481,7 @@ def tail_from_json(data: dict[str, Any]) -> StreamPosition:
     return StreamPosition(seq_num=tail["seq_num"], timestamp=tail["timestamp"])
 
 
-def append_record_to_proto(record: Record) -> pb.AppendRecord:
+def append_record_to_proto(record: AppendRecord) -> pb.AppendRecord:
     headers = [pb.Header(name=name, value=value) for (name, value) in record.headers]
     return pb.AppendRecord(
         timestamp=record.timestamp, headers=headers, body=record.body

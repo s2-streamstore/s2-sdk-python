@@ -14,9 +14,9 @@ from datetime import timedelta
 from s2_sdk import (
     S2,
     AppendInput,
+    AppendRecord,
     Batching,
     ReadLimit,
-    Record,
     SeqNum,
     StreamConfig,
     TailOffset,
@@ -43,8 +43,8 @@ async def main():
         ack = await stream.append(
             AppendInput(
                 records=[
-                    Record(body=b"first event"),
-                    Record(body=b"second event"),
+                    AppendRecord(body=b"first event"),
+                    AppendRecord(body=b"second event"),
                 ]
             )
         )
@@ -80,8 +80,8 @@ async def append_session_example(stream):
         ticket = await session.submit(
             AppendInput(
                 records=[
-                    Record(body=b"event-1"),
-                    Record(body=b"event-2"),
+                    AppendRecord(body=b"event-1"),
+                    AppendRecord(body=b"event-2"),
                 ]
             )
         )
@@ -98,11 +98,11 @@ async def producer_example(stream):
         batching=Batching(linger=timedelta(milliseconds=5)),
     ) as producer:
         # Submit individual records
-        ticket = await producer.submit(Record(body=b"my event"))
+        ticket = await producer.submit(AppendRecord(body=b"my event"))
 
         # Get the exact sequence number for this record
         ack = await ticket
-        print(f"Record durable at seq_num {ack.seq_num}")
+        print(f"AppendRecord durable at seq_num {ack.seq_num}")
     # ANCHOR_END: producer
 
 
@@ -120,13 +120,13 @@ async def auto_create_config_example(stream):
     stream_config = StreamConfig(retention_policy=3600)
 
     await stream.append(
-        AppendInput(records=[Record(body=b"hello")], stream_config=stream_config)
+        AppendInput(records=[AppendRecord(body=b"hello")], stream_config=stream_config)
     )
     await stream.read(start=SeqNum(0), stream_config=stream_config)
 
     # Sessions send the config each time they connect.
     async with stream.append_session(stream_config=stream_config) as session:
-        await session.submit(AppendInput(records=[Record(body=b"hello")]))
+        await session.submit(AppendInput(records=[AppendRecord(body=b"hello")]))
     async with stream.read_session(start=SeqNum(0), stream_config=stream_config):
         pass
     # ANCHOR_END: auto-create-config

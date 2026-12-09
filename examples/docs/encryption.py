@@ -13,10 +13,10 @@ import time
 from s2_sdk import (
     S2,
     AppendInput,
+    AppendRecord,
     BasinConfig,
     Encryption,
     ReadLimit,
-    Record,
     SeqNum,
 )
 
@@ -55,7 +55,7 @@ async def main():
         await stream.append(
             AppendInput(
                 records=[
-                    Record(body=b"top secret"),
+                    AppendRecord(body=b"top secret"),
                 ]
             )
         )

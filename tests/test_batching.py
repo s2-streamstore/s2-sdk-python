@@ -3,108 +3,72 @@ from datetime import timedelta
 
 import pytest
 
-from s2_sdk import AppendInput, Batching, Record
-from s2_sdk._batching import append_inputs, append_record_batches
+from s2_sdk import (
+    AppendRecord,
+    BatchAccumulator,
+    Batcher,
+    Batching,
+    ValidationError,
+)
 
-
-async def _async_iter(records: list[Record]):
-    for r in records:
-        yield r
-
-
-@pytest.mark.asyncio
-async def test_empty_input():
-    batches = []
-    async for batch in append_record_batches(
-        _async_iter([]), batching=Batching(linger=timedelta(0))
-    ):
-        batches.append(batch)
-    assert batches == []
+# The shared `batcher` vectors cover limits, chaining and termination; these
+# cover what vectors cannot script: timing and the accumulator's push contract.
 
 
 @pytest.mark.asyncio
-async def test_count_limit():
-    records = [Record(body=f"r{i}".encode()) for i in range(5)]
-    batches = []
-    async for batch in append_record_batches(
-        _async_iter(records), batching=Batching(max_records=2, linger=timedelta(0))
-    ):
-        batches.append(batch)
-    assert len(batches) == 3
-    assert len(batches[0]) == 2
-    assert len(batches[1]) == 2
-    assert len(batches[2]) == 1
+async def test_linger_completes_partial_batch():
+    # spec: r1 A5
+    async def records():
+        yield AppendRecord(body=b"r1")
+        await asyncio.sleep(0.1)
+        yield AppendRecord(body=b"r2")
+        yield AppendRecord(body=b"r3")
+
+    batches = [
+        len(batch.records)
+        async for batch in Batcher(
+            records(), batching=Batching(linger=timedelta(seconds=0.01))
+        )
+    ]
+    assert batches == [1, 2]
 
 
 @pytest.mark.asyncio
-async def test_batch_flushes_at_max_bytes():
-    # Each record is 10(body) + 8(overhead) = 18 metered bytes.
-    records = [Record(body=b"x" * 10) for _ in range(3)]
-    batches = []
-    async for batch in append_record_batches(
-        _async_iter(records),
-        batching=Batching(max_bytes=36, linger=timedelta(0)),
-    ):
-        batches.append(batch)
-    assert len(batches) == 2
-    assert len(batches[0]) == 2
-    assert len(batches[1]) == 1
+async def test_no_input_is_read_while_a_batch_awaits_consumption():
+    # spec: r1 A5b
+    read = 0
+
+    async def records():
+        nonlocal read
+        while True:
+            read += 1
+            yield AppendRecord(body=b"x")
+
+    batcher = Batcher(records(), batching=Batching(max_batch_records=2))
+    await anext(batcher)
+    await asyncio.sleep(0.05)
+    assert read == 2
+    await batcher.aclose()
 
 
-@pytest.mark.asyncio
-async def test_batch_flushes_before_exceeding_max_bytes():
-    # Each record is 10(body) + 8(overhead) = 18 metered bytes.
-    records = [Record(body=b"x" * 10) for _ in range(3)]
-    batches = []
-    async for batch in append_record_batches(
-        _async_iter(records),
-        batching=Batching(max_bytes=30, linger=timedelta(0)),
-    ):
-        batches.append(batch)
-    assert len(batches) == 3
-    assert len(batches[0]) == 1
-    assert len(batches[1]) == 1
-    assert len(batches[2]) == 1
+def test_accumulator_push_leaves_buffer_untouched_on_full_or_error():
+    # spec: r1 A5c
+    acc = BatchAccumulator(
+        batching=Batching(max_batch_bytes=30), match_seq_num=2**64 - 2
+    )
+    small = AppendRecord(body=b"x" * 10)
+    assert acc.push(small)
+    with pytest.raises(ValidationError):
+        acc.push(AppendRecord(body=b"x" * 100))
+    assert not acc.push(small)
+    assert (acc.record_count, acc.metered_bytes, acc.is_full) == (1, 18, False)
 
-
-@pytest.mark.asyncio
-async def test_oversized_record_passes():
-    records = [Record(body=b"x" * 100)]
-    batches = []
-    async for batch in append_record_batches(
-        _async_iter(records), batching=Batching(max_bytes=10, linger=timedelta(0))
-    ):
-        batches.append(batch)
-    assert len(batches) == 1
-    assert len(batches[0]) == 1
-
-
-@pytest.mark.asyncio
-async def test_linger_flushes_batches():
-    async def delayed_records():
-        yield Record(body=b"r1")
-        await asyncio.sleep(0.1)  # Longer than linger
-        yield Record(body=b"r2")
-        yield Record(body=b"r3")
-
-    batches = []
-    async for batch in append_record_batches(
-        delayed_records(),
-        batching=Batching(max_records=10, linger=timedelta(seconds=0.01)),
-    ):
-        batches.append(batch)
-
-    assert len(batches) == 2
-    assert len(batches[0]) == 1  # r1 (linger expired)
-    assert len(batches[1]) == 2  # r2, r3
-
-
-@pytest.mark.asyncio
-async def test_append_inputs_skips_empty_batches():
-    inputs = []
-    async for append_input in append_inputs(
-        _async_iter([Record(body=b"x" * 100)]),
-        batching=Batching(max_bytes=10, linger=timedelta(0)),
-    ):
-        inputs.append(append_input)
-    assert inputs == [AppendInput(records=[Record(body=b"x" * 100)])]
+    acc.clear()
+    assert acc.take() is None
+    assert acc.push(small)
+    batch = acc.take()
+    assert batch is not None and batch.match_seq_num == 2**64 - 2
+    # The chained match_seq_num is now the maximum: no record can follow.
+    with pytest.raises(ValidationError):
+        acc.push(small)
+    assert acc.record_count == 0

@@ -18,13 +18,14 @@ from s2_sdk import (
     AccountMetricSet,
     AppendAck,
     AppendInput,
+    AppendRecord,
     AppendRetryPolicy,
+    Batcher,
     Batching,
     CommandRecord,
     Compression,
     Endpoints,
     ReadLimit,
-    Record,
     Retry,
     S2Error,
     SeqNum,
@@ -34,7 +35,6 @@ from s2_sdk import (
     TailOffset,
     Timeout,
     Timestamp,
-    append_inputs,
     metered_bytes,
 )
 from s2_sdk import _client as client_module
@@ -132,8 +132,8 @@ def _stream(**kwargs: Any) -> s2_sdk.S2Stream:
     return _client().basin("my-basin-1").stream("my-stream", **kwargs)
 
 
-def _records(count: int, body_len: int = 0) -> list[Record]:
-    return [Record(body=bytes(body_len)) for _ in range(count)]
+def _records(count: int, body_len: int = 0) -> list[AppendRecord]:
+    return [AppendRecord(body=bytes(body_len)) for _ in range(count)]
 
 
 def _duration(millis: str) -> timedelta:
@@ -174,7 +174,7 @@ def test_endpoints(case: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Non
         if "env" in case:
             for var, value in case["env"].items():
                 monkeypatch.setenv(var, value)
-            client = S2.from_env()  # type: ignore[attr-defined]
+            client = S2.from_env()
         else:
             endpoints = case.get("endpoints")
             client = S2(
@@ -203,7 +203,7 @@ async def _number_validity(field: str, value: Any) -> str:
     match field:
         case "record.timestamp":
             return await _async_validity(
-                lambda: _append(AppendInput([Record(b"", timestamp=value)]))
+                lambda: _append(AppendInput([AppendRecord(b"", timestamp=value)]))
             )
         case "append.match_seq_num":
             return await _async_validity(
@@ -279,10 +279,12 @@ async def _number_validity(field: str, value: Any) -> str:
             return await _batching_validity(stream, batching=Batching(linger=value))
         case "batching.max_batch_records":
             return await _batching_validity(
-                stream, batching=Batching(max_records=value)
+                stream, batching=Batching(max_batch_records=value)
             )
         case "batching.max_batch_bytes":
-            return await _batching_validity(stream, batching=Batching(max_bytes=value))
+            return await _batching_validity(
+                stream, batching=Batching(max_batch_bytes=value)
+            )
         case "batching.match_seq_num":
             return await _batching_validity(stream, match_seq_num=value)
         case _:
@@ -308,18 +310,18 @@ async def _opens_producer(stream: s2_sdk.S2Stream, **kwargs: Any) -> str:
 async def _batching_validity(stream: s2_sdk.S2Stream, **kwargs: Any) -> str:
     """Batching options apply to ``Producer``, ``Batcher`` and sync splitting alike."""
 
-    async def empty() -> AsyncIterator[Record]:
+    async def empty() -> AsyncIterator[AppendRecord]:
         return
         yield
 
     async def batcher() -> None:
-        async for _ in append_inputs(empty(), **kwargs):
+        async for _ in Batcher(empty(), **kwargs):
             pass
 
     outcomes = {
         await _opens_producer(stream, **kwargs),
         await _async_validity(batcher),
-        _validity(lambda: list(s2_sdk.batch_records([], **kwargs))),  # type: ignore[attr-defined]
+        _validity(lambda: list(s2_sdk.batch_records([], **kwargs))),
     }
     return outcomes.pop() if len(outcomes) == 1 else f"inconsistent: {outcomes}"
 
@@ -372,11 +374,11 @@ def _headers(pairs: list[list[str]]) -> list[tuple[bytes, bytes]]:
     return [(bytes.fromhex(name), bytes.fromhex(value)) for name, value in pairs]
 
 
-def _encoded(record: Record) -> dict[str, Any]:
+def _encoded(record: AppendRecord) -> dict[str, Any]:
     return {
         "headers": [[n.hex(), v.hex()] for n, v in record.headers],
         "body_hex": record.body.hex(),
-    }
+    } | ({} if record.timestamp is None else {"timestamp": str(record.timestamp)})
 
 
 @pytest.mark.parametrize("case", vector_params("records"))
@@ -390,9 +392,9 @@ async def test_records(case: dict[str, Any], no_network: None) -> None:
             if "body_hex" in spec
             else bytes(spec["body_len"])
         )
-        record = Record(body=body, headers=_headers(spec.get("headers", [])))
+        record = AppendRecord(body=body, headers=_headers(spec.get("headers", [])))
         if isinstance(expect, dict):
-            actual = {"metered_bytes": metered_bytes([record])}
+            actual = {"metered_bytes": metered_bytes(record)}
         else:
             actual = await _async_validity(lambda: _append(AppendInput([record])))
     elif "batch" in case:
@@ -415,10 +417,13 @@ async def test_records(case: dict[str, Any], no_network: None) -> None:
         actual = outcomes.pop() if len(outcomes) == 1 else f"inconsistent: {outcomes}"
     elif "fence" in case or "trim" in case:
         try:
+            spec = case.get("fence") or case["trim"]
+            timestamp = spec.get("timestamp")
+            timestamp = None if timestamp is None else int(timestamp)
             if "fence" in case:
-                record = CommandRecord.fence(case["fence"]["token"])
+                record = CommandRecord.fence(spec["token"], timestamp)
             else:
-                record = CommandRecord.trim(int(case["trim"]["seq_num"]))
+                record = CommandRecord.trim(int(spec["seq_num"]), timestamp)
             actual = _encoded(record)
         except Exception as e:
             actual = _outcome_of(e)
@@ -435,18 +440,18 @@ async def test_batcher(case: dict[str, Any], variant: str) -> None:
     options = dict(case["options"])
     batching = Batching(linger=timedelta(seconds=60))
     if "max_batch_records" in options:
-        batching.max_records = options.pop("max_batch_records")
+        batching.max_batch_records = options.pop("max_batch_records")
     if "max_batch_bytes" in options:
-        batching.max_bytes = options.pop("max_batch_bytes")
+        batching.max_batch_bytes = options.pop("max_batch_bytes")
     if "match_seq_num" in options:
         options["match_seq_num"] = int(options["match_seq_num"])
 
-    fed: list[Record] = []
+    fed: list[AppendRecord] = []
 
     def feed():
         for spec in case["records"]:
             timestamp = spec.get("timestamp")
-            record = Record(
+            record = AppendRecord(
                 bytes(spec["body_len"]),
                 timestamp=None if timestamp is None else int(timestamp),
             )
@@ -455,7 +460,7 @@ async def test_batcher(case: dict[str, Any], variant: str) -> None:
         if case["input_end"] != "clean":
             raise _Upstream()
 
-    async def async_feed() -> AsyncIterator[Record]:
+    async def async_feed() -> AsyncIterator[AppendRecord]:
         for record in feed():
             yield record
 
@@ -476,10 +481,10 @@ async def test_batcher(case: dict[str, Any], variant: str) -> None:
     end = "clean"
     try:
         if variant == "Batcher":
-            async for inp in append_inputs(async_feed(), batching=batching, **options):
+            async for inp in Batcher(async_feed(), batching=batching, **options):
                 collect(inp)
         else:
-            for inp in s2_sdk.batch_records(feed(), batching=batching, **options):  # type: ignore[attr-defined]
+            for inp in s2_sdk.batch_records(feed(), batching=batching, **options):
                 collect(inp)
     except _Upstream:
         end = "upstream"
@@ -520,7 +525,7 @@ async def test_errors(case: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(Exception) as raised:
         match case["call"]:
             case "append":
-                await stream.append(AppendInput([Record(b"")]))
+                await stream.append(AppendInput([AppendRecord(b"")]))
             case "read":
                 await stream.read(start=SeqNum(0))
             case call:
@@ -664,9 +669,9 @@ class _AppendStateRunner:
                 options["match_seq_num"] = int(case["match_seq_num"])
             batching = Batching(linger=timedelta(seconds=60))
             if "max_batch_records" in case:
-                batching.max_records = case["max_batch_records"]
+                batching.max_batch_records = case["max_batch_records"]
             if "max_batch_bytes" in case:
-                batching.max_bytes = case["max_batch_bytes"]
+                batching.max_batch_bytes = case["max_batch_bytes"]
             self.session = stream.producer(batching=batching, **options)
         else:
             self.session = stream.append_session(**options)
@@ -727,10 +732,10 @@ class _AppendStateRunner:
             assert _state_fields(self.session, step["expect"]) == step["expect"]
         elif op == "submit":
             if self.producer:
-                payload: Any = Record(body=bytes(step["body_len"]))
+                payload: Any = AppendRecord(body=bytes(step["body_len"]))
             else:
                 payload = AppendInput(
-                    [Record(body=bytes(r["body_len"])) for r in step["records"]],
+                    [AppendRecord(body=bytes(r["body_len"])) for r in step["records"]],
                     match_seq_num=(
                         int(step["match_seq_num"]) if "match_seq_num" in step else None
                     ),

@@ -2,7 +2,7 @@ import base64
 import os
 import uuid
 from collections.abc import AsyncIterator, Awaitable
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Self
 from urllib.parse import quote
 
@@ -11,6 +11,7 @@ from google.protobuf.message import DecodeError
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk import _types as types
 from s2_sdk._append_session import AppendSession
+from s2_sdk._batching import validate_batching, validate_fencing_token
 from s2_sdk._client import ConnectionPool, HttpClient
 from s2_sdk._exceptions import (
     ProtocolError,
@@ -66,9 +67,7 @@ from s2_sdk._validators import (
     validate_access_token_id,
     validate_append_input,
     validate_basin,
-    validate_batching,
     validate_encryption_key,
-    validate_fencing_token,
     validate_location,
     validate_max_unacked,
     validate_retry,
@@ -769,8 +768,8 @@ class S2:
         self,
         *,
         set: types.AccountMetricSet,
-        start: int | None = None,
-        end: int | None = None,
+        start: datetime | int | None = None,
+        end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
     ) -> list[
         types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
@@ -805,8 +804,8 @@ class S2:
         basin: str,
         *,
         set: types.BasinMetricSet,
-        start: int | None = None,
-        end: int | None = None,
+        start: datetime | int | None = None,
+        end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
     ) -> list[
         types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
@@ -839,8 +838,8 @@ class S2:
         stream: str,
         *,
         set: types.StreamMetricSet,
-        start: int | None = None,
-        end: int | None = None,
+        start: datetime | int | None = None,
+        end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
     ) -> list[
         types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
@@ -1349,7 +1348,7 @@ class S2Stream:
             Use as an async context manager::
 
                 async with stream.producer() as p:
-                    ticket = await p.submit(Record(body=b"hello"))
+                    ticket = await p.submit(AppendRecord(body=b"hello"))
                     ack = await ticket
 
         Warning:
@@ -1358,8 +1357,8 @@ class S2Stream:
         """
         if batching is None:
             batching = types.Batching()
-        validate_batching(batching.max_records, batching.max_bytes)
-        validate_max_unacked(max_unacked_bytes, 2 * batching.max_bytes)
+        validate_batching(batching)
+        validate_max_unacked(max_unacked_bytes, 2 * batching.max_batch_bytes)
         validate_fencing_token(fencing_token)
         if match_seq_num is not None:
             types._check_int("match_seq_num", match_seq_num)
@@ -1514,17 +1513,30 @@ def _network_policy_path(id: str) -> str:
     return f"/v1/network-policies/{_encode_path_segment(id)}"
 
 
+_EPOCH = datetime.fromtimestamp(0, timezone.utc)
+
+
+def _metrics_timestamp(name: str, value: datetime | int) -> int:
+    """Whole Unix seconds, flooring a datetime's fraction of a second."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValidationError(f"{name} must be a timezone-aware datetime")
+        value = (value - _EPOCH) // timedelta(seconds=1)
+    types._check_int(name, value, hi=types._U32_MAX)
+    return value
+
+
 def _metrics_params(
     set_value: str,
-    start: int | None,
-    end: int | None,
+    start: datetime | int | None,
+    end: datetime | int | None,
     interval: types.TimeseriesInterval | None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"set": set_value}
     if start is not None:
-        params["start"] = start
+        params["start"] = _metrics_timestamp("start", start)
     if end is not None:
-        params["end"] = end
+        params["end"] = _metrics_timestamp("end", end)
     if interval is not None:
         params["interval"] = interval.value
     return params

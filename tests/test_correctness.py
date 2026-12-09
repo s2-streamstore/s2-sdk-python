@@ -5,8 +5,8 @@ import pytest
 
 from s2_sdk import (
     AppendInput,
+    AppendRecord,
     Batching,
-    Record,
     Retry,
     S2Stream,
     SeqNum,
@@ -67,7 +67,7 @@ async def test_gapless_seq_nums_and_record_order_during_concurrent_append_and_re
         )
 
     async def append_records() -> None:
-        async with stream.producer(batching=Batching(max_records=16)) as producer:
+        async with stream.producer(batching=Batching(max_batch_records=16)) as producer:
             tickets = []
             for idx in range(_NUM_RECORDS):
                 ticket = await producer.submit(_indexed_record(idx))
@@ -85,7 +85,7 @@ async def test_gapless_seq_nums_and_record_order_during_concurrent_append_and_re
 @pytest.mark.asyncio
 async def test_read_session_reports_caught_up_after_delivering_tail(stream: S2Stream):
     await stream.append(
-        AppendInput(records=[Record(body=b"first"), Record(body=b"second")])
+        AppendInput(records=[AppendRecord(body=b"first"), AppendRecord(body=b"second")])
     )
 
     async with stream.read_session(start=TailOffset(2)) as session:
@@ -103,8 +103,8 @@ async def test_read_session_reports_caught_up_after_delivering_tail(stream: S2St
         ]
 
 
-def _indexed_record(idx: int) -> Record:
-    return Record(
+def _indexed_record(idx: int) -> AppendRecord:
+    return AppendRecord(
         body=b"",
         headers=[(_RECORD_IDX_HEADER, str(idx).encode())],
     )

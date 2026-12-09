@@ -84,7 +84,7 @@ async def test_errors_of_a_read_are_definite(monkeypatch: pytest.MonkeyPatch) ->
         await stream.check_tail()
     assert read.value.has_no_side_effects
     with pytest.raises(s2_sdk.TimeoutError) as append:
-        await stream.append(s2_sdk.AppendInput([s2_sdk.Record(b"")]))
+        await stream.append(s2_sdk.AppendInput([s2_sdk.AppendRecord(b"")]))
     assert not append.value.has_no_side_effects
 
 
