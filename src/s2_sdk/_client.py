@@ -141,16 +141,12 @@ class HttpClient:
                 state, h2_headers, end_stream=end_stream
             )
 
-            # One deadline covers sending the request body and the whole
-            # response, not each part of it.
-            deadline = loop.time() + self._request_timeout + extra_timeout
             if body is not None:
                 assert stream_id is not None
-                await asyncio.wait_for(
-                    conn.send_data(stream_id, body, end_stream=True),
-                    timeout=deadline - loop.time(),
-                )
+                await conn.send_data(stream_id, body, end_stream=True)
 
+            # One deadline covers the whole response, not each part of it.
+            deadline = loop.time() + self._request_timeout + extra_timeout
             resp_headers = await asyncio.wait_for(
                 state.response_headers,
                 timeout=deadline - loop.time(),
@@ -231,7 +227,6 @@ class HttpClient:
         conn = pc._conn
         stream_id: int | None = None
         send_task: asyncio.Task[None] | None = None
-        response: StreamingResponse | None = None
         try:
             url_path = _build_path(path, params)
             h2_headers = self._build_headers(method, url_path, headers, attempt)
@@ -298,10 +293,6 @@ class HttpClient:
                     await send_task
                 except (asyncio.CancelledError, Exception):
                     pass
-            if response is not None:
-                # What the response has not acknowledged is acknowledged below;
-                # an iterator finalized later must not acknowledge it again.
-                response._ack = None
             # Ack remaining flow bytes to keep connection window healthy
             if stream_id is not None:
                 try:
@@ -535,14 +526,14 @@ class ConnectionPool:
             for base_url, conns in tuple(self._hosts.items()):
                 to_close: list[_PooledConnection] = []
                 for pc in conns:
-                    if pc.is_retired or not pc._conn.is_available:
-                        # A connection that takes no new requests, as after a
-                        # GOAWAY, still carries the ones it has.
+                    if pc.is_retired:
                         if pc.is_idle:
                             to_close.append(pc)
                         continue
 
-                    if pc.is_idle and pc.idle_for() > IDLE_TIMEOUT:
+                    if not pc._conn.is_available:
+                        to_close.append(pc)
+                    elif pc.is_idle and pc.idle_for() > IDLE_TIMEOUT:
                         to_close.append(pc)
                 for pc in to_close:
                     conns.remove(pc)
@@ -665,12 +656,6 @@ class StreamingResponse:
             body = await asyncio.wait_for(self.aread(), timeout)
         except builtins.TimeoutError:
             body = b""
-        encoding = _header_value(self.headers, "content-encoding")
-        if encoding in _ENCODING_COMPRESSION:
-            try:
-                body = decompress(body, _ENCODING_COMPRESSION[encoding])
-            except ValueError:
-                body = b""
         error = server_error(self.status_code, body)
         error._retry_after = _parse_retry_after_ms(self.headers)
         raise error
@@ -871,20 +856,6 @@ class Connection:
 
         config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
         self._h2 = h2.connection.H2Connection(config=config)
-        # h2 treats a GOAWAY as the end of the connection and rejects every
-        # later frame, but the server still answers the requests at or below
-        # the GOAWAY's last stream ID.
-        machine = self._h2.state_machine
-        process_input = machine.process_input
-
-        def keep_open_on_goaway(
-            input_: h2.connection.ConnectionInputs,
-        ) -> list[h2.events.Event]:
-            if input_ is h2.connection.ConnectionInputs.RECV_GOAWAY:
-                return []
-            return process_input(input_)
-
-        machine.process_input = keep_open_on_goaway  # type: ignore[method-assign]
         self._h2.initiate_connection()
         self._h2.update_settings(
             {
@@ -993,8 +964,7 @@ class Connection:
                 # Re-check under lock to avoid missing an update.
                 async with self._write_lock:
                     window = self._h2.local_flow_control_window(stream_id)
-                # A failure before the clear() above set the event too.
-                if window <= 0 and state.error is None:
+                if window <= 0:
                     await state.window_updated.wait()
 
         # Handle empty data with end_stream
@@ -1372,7 +1342,7 @@ def _status_from_headers(headers: list[tuple[str, str]]) -> int:
     raise ProtocolError("No :status header in response")
 
 
-def _header_value(headers: Iterable[tuple[str, str]], name: str) -> str | None:
+def _header_value(headers: list[tuple[str, str]], name: str) -> str | None:
     for k, v in headers:
         if k == name:
             return v
