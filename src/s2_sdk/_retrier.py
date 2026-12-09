@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 import math
 import random
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from s2_sdk._exceptions import (
     ConnectionLostError,
@@ -14,6 +16,9 @@ from s2_sdk._exceptions import (
 )
 from s2_sdk._frame_signal import FrameSignal
 from s2_sdk._types import AppendRetryPolicy
+
+if TYPE_CHECKING:
+    from s2_sdk._client import ConnectionPool
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +34,9 @@ class Retrier:
         min_base_delay: float = 0.1,
         max_base_delay: float = 1.0,
         track_append_uncertainty: bool = False,
+        pool: ConnectionPool | None = None,
     ):
+        self.pool = pool
         self.should_retry_on = should_retry_on
         self.max_retries = max_retries
         self.min_base_delay = min_base_delay
@@ -37,6 +44,12 @@ class Retrier:
         self.track_append_uncertainty = track_append_uncertainty
 
     async def __call__(self, f: Callable, *args, **kwargs):
+        if self.pool is None:
+            return await self._call(f, *args, **kwargs)
+        with self.pool.call():
+            return await self._call(f, *args, **kwargs)
+
+    async def _call(self, f: Callable, *args, **kwargs):
         max_retries = self.max_retries
         attempt = 0
         prior_uncertainty = False

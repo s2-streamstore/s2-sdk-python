@@ -10,6 +10,8 @@ from s2_sdk._append_session import AppendSession, BatchSubmitTicket
 from s2_sdk._batching import BatchAccumulator
 from s2_sdk._client import HttpClient
 from s2_sdk._exceptions import (
+    AbortedError,
+    S2Error,
     SessionClosedError,
     fallible,
     normalize_exception,
@@ -48,6 +50,7 @@ class Producer:
     """
 
     __slots__ = (
+        "__weakref__",
         "_accumulator",
         "_indexed_ack_futs",
         "_last_batch_indexed_acks_resolved_fut",
@@ -101,6 +104,7 @@ class Producer:
         self._closed = False
         self._final_batch_submit_done = False
         self._error: BaseException | None = None
+        client._pool.register_session(self)
 
     @fallible
     async def submit(self, record: Record) -> RecordSubmitTicket:
@@ -109,7 +113,8 @@ class Producer:
         Waits when backpressure limits are reached.
         """
         if self._closed:
-            raise SessionClosedError("Producer is closed")
+            failure = self._error if isinstance(self._error, S2Error) else None
+            raise SessionClosedError("Producer is closed", failure)
         if self._error is not None:
             raise self._error
 
@@ -151,17 +156,42 @@ class Producer:
     async def close(self) -> None:
         """Close the producer and wait for all submitted records to be appended."""
         if self._closed:
-            return
-        self._closed = True
-        try:
-            await self._submit_batch_now()
-            await self._session.close()
-        finally:
-            self._final_batch_submit_done = True
-            self._drain_task_wakeup.set()
             await self._drain_task
+        else:
+            self._closed = True
+            try:
+                await self._submit_batch_now()
+                await self._session.close()
+            finally:
+                self._final_batch_submit_done = True
+                self._drain_task_wakeup.set()
+                await self._drain_task
         if self._error is not None:
             raise self._error
+
+    def _abort(self) -> None:
+        """Close immediately. Submitted batches fail with :class:`AbortedError`
+        and lingering records with :class:`SessionClosedError`; the producer
+        fails with :class:`AbortedError` if anything was pending."""
+        if self._closed:
+            return
+        self._closed = True
+        lingering = tuple(self._indexed_ack_futs)
+        self._indexed_ack_futs.clear()
+        aborted = None
+        if lingering or self._unacked or self._batch_submit_lock.locked():
+            self._error = aborted = AbortedError("Producer was aborted")
+        if lingering:
+            self._accumulator.take()
+            closed = SessionClosedError("Producer is closed", aborted)
+            for ack_fut in lingering:
+                set_and_retrieve_future_exception(ack_fut, closed)
+        if self._linger_task is not None:
+            self._linger_task.cancel()
+            self._linger_task = None
+        self._session._abort()
+        self._final_batch_submit_done = True
+        self._drain_task_wakeup.set()
 
     async def __aenter__(self) -> Self:
         return self
@@ -195,7 +225,8 @@ class Producer:
                 ticket = await self._session.submit(batch)
             except BaseException as e:
                 e = normalize_exception(e)
-                self._error = e
+                if self._error is None:
+                    self._error = e
                 for ack_fut in indexed_ack_futs:
                     set_and_retrieve_future_exception(ack_fut, e)
                 raise e

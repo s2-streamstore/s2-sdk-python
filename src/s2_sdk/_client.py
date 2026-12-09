@@ -6,11 +6,12 @@ import json as json_lib
 import logging
 import ssl
 import time
+import weakref
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.metadata import version
-from typing import Any, NamedTuple, Never
+from typing import Any, NamedTuple, Never, Protocol
 from urllib.parse import urlencode, urlsplit
 
 import h2.config
@@ -21,6 +22,7 @@ import h2.settings
 
 from s2_sdk._compression import compress, decompress
 from s2_sdk._exceptions import (
+    AbortedError,
     ClientClosedError,
     ConnectError,
     ConnectionLostError,
@@ -313,9 +315,49 @@ class HttpClient:
         return headers
 
 
+class _Abortable(Protocol):
+    def _abort(self) -> None: ...
+
+
+class _Call:
+    """Scope of one unary call, retries included. Closing the client while the
+    call is inside it fails the call with :class:`AbortedError`."""
+
+    __slots__ = ("_aborted", "_cancelling", "_pool", "_task")
+
+    def __init__(self, pool: ConnectionPool) -> None:
+        self._pool = pool
+        self._aborted = False
+
+    def __enter__(self) -> None:
+        self._pool.check_open()
+        task = asyncio.current_task()
+        assert task is not None
+        self._task = task
+        self._cancelling = task.cancelling()
+        self._pool._calls.add(self)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._pool._calls.discard(self)
+        if not self._aborted:
+            return
+        # Same accounting as asyncio.timeout(): the cancellation is ours unless
+        # the caller has canceled the task as well.
+        ours = self._task.uncancel() <= self._cancelling
+        if exc is None or not (ours or isinstance(exc, Exception)):
+            return
+        raise AbortedError("Client was closed while the call was in flight") from exc
+
+    def _abort(self) -> None:
+        self._aborted = True
+        self._task.cancel()
+
+
 class ConnectionPool:
     __slots__ = (
+        "_calls",
         "_closed",
+        "_sessions",
         "_connect_timeout",
         "_checkout_new_conn_tasks",
         "_hosts",
@@ -331,6 +373,8 @@ class ConnectionPool:
         self._host_locks: dict[str, asyncio.Lock] = {}
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._calls: set[_Call] = set()
+        self._sessions: weakref.WeakSet[_Abortable] = weakref.WeakSet()
         self._ssl_context = ssl.create_default_context()
         self._ssl_context.set_alpn_protocols(["h2"])
 
@@ -462,8 +506,27 @@ class ConnectionPool:
                 if lock is not None and not lock.locked():
                     self._host_locks.pop(base_url, None)
 
+    def check_open(self) -> None:
+        if self._closed:
+            raise ClientClosedError("Client is closed")
+
+    def call(self) -> _Call:
+        return _Call(self)
+
+    def register_session(self, session: _Abortable) -> None:
+        """Have :meth:`close` abort ``session`` for as long as it is alive."""
+        self.check_open()
+        self._sessions.add(session)
+
     async def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
+        for call in tuple(self._calls):
+            call._abort()
+        for session in tuple(self._sessions):
+            session._abort()
+        self._sessions.clear()
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             await asyncio.gather(self._reaper_task, return_exceptions=True)
