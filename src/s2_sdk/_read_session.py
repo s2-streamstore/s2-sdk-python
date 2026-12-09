@@ -368,8 +368,11 @@ class ReadSession(AsyncIterator[SequencedRecord]):
 
     async def _wait_for_signal(self, timeout: float | None) -> bool:
         """Whether something happened before ``timeout`` elapsed."""
+        # Not asyncio.wait_for(): on Python 3.11 it swallows a cancellation that
+        # lands as the signal fires, handing the next record to a canceled wait.
         try:
-            await asyncio.wait_for(self._signal.wait(), timeout)
+            async with asyncio.timeout(timeout):
+                await self._signal.wait()
         except builtins.TimeoutError:
             return False
         return True
