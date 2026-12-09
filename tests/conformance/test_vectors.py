@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -852,6 +853,193 @@ async def test_append_state(case: dict[str, Any]) -> None:
             await client.close()
 
 
+class _ReadStateRunner:
+    """Runs one read_state case against a session connected to a mock server."""
+
+    def __init__(self, case: dict[str, Any], server: MockServer, client: S2) -> None:
+        self.server = server
+        self.client = client
+        start = case["start"]
+        stop = case.get("stop", {})
+        options: dict[str, Any] = {"clamp_to_tail": start.get("clamp", False)}
+        for key, cls in (
+            ("seq_num", SeqNum),
+            ("timestamp", Timestamp),
+            ("tail_offset", TailOffset),
+        ):
+            if key in start:
+                options["start"] = cls(int(start[key]))
+        if "count" in stop or "bytes" in stop:
+            options["limit"] = ReadLimit(
+                count=int(stop["count"]) if "count" in stop else None,
+                bytes=int(stop["bytes"]) if "bytes" in stop else None,
+            )
+        if "until" in stop:
+            options["until_timestamp"] = int(stop["until"])
+        if "wait" in stop:
+            options["wait"] = int(stop["wait"])
+        self.session = client.basin("my-basin-1").stream("s").read_session(**options)
+        self.request: MockRequest | None = None
+        # Server events not sent yet, for want of a request to send them on.
+        self.events: list[Callable[[MockRequest], None]] = []
+        self.requests = 0
+        self.expected_requests = 1
+        self.arrivals: asyncio.Queue[MockRequest] = asyncio.Queue()
+        self.acceptor = asyncio.create_task(self._accept())
+        self.pull: asyncio.Task[Any] | None = None
+        self.pull_until_caught_up = False
+        self.view: Any = None
+
+    async def _accept(self) -> None:
+        while True:
+            request = await self.server.requests.get()
+            self.requests += 1
+            if self.requests == 1:
+                self._attach(request)
+            else:
+                self.arrivals.put_nowait(request)
+
+    def _attach(self, request: MockRequest) -> None:
+        request.respond(200)
+        self.request = request
+        for event in self.events:
+            event(request)
+        self.events.clear()
+
+    def _send(self, event: Callable[[MockRequest], None]) -> None:
+        if self.request is None:
+            self.events.append(event)
+        else:
+            event(self.request)
+
+    def _state(self, expect: dict[str, Any]) -> dict[str, Any]:
+        session = self.session
+        tail = session.last_observed_tail
+        state = {
+            "next_seq_num": (
+                None if session.next_seq_num is None else str(session.next_seq_num)
+            ),
+            "last_observed_tail": None
+            if tail is None
+            else {"seq_num": str(tail.seq_num), "timestamp": str(tail.timestamp)},
+            "is_caught_up": session.is_caught_up,
+            "is_open": session.is_open,
+        }
+        return {k: v for k, v in state.items() if k in expect}
+
+    async def _pull_one(self, until_caught_up: bool) -> Any:
+        if until_caught_up:
+            if self.view is None:
+                self.view = self.session.until_caught_up()
+            source = self.view
+        else:
+            self.view = None
+            source = self.session
+        try:
+            record = await source.__anext__()
+        except StopAsyncIteration:
+            return "clean"
+        except S2Error as e:
+            return {"error": _type_name(e)}
+        return {"record": str(record.seq_num)}
+
+    def _start_pull(self, until_caught_up: bool) -> asyncio.Task[Any]:
+        if self.pull is None:
+            self.pull = asyncio.create_task(self._pull_one(until_caught_up))
+            self.pull_until_caught_up = until_caught_up
+        assert self.pull_until_caught_up == until_caught_up
+        return self.pull
+
+    async def run(self, step: dict[str, Any]) -> None:
+        op = step["op"]
+        expect: Any = step.get("expect")
+        if expect is not None and "if_representable" in expect:
+            expect = expect["if_representable"]
+        if op == "check":
+            assert self._state(expect) == expect
+        elif op in ("pull", "pull_until_caught_up"):
+            task = self._start_pull(op == "pull_until_caught_up")
+            await asyncio.wait((task,), timeout=STEP_TIMEOUT)
+            assert task.done(), "timed out"
+            self.pull = None
+            actual = {"iteration": task.result(), **self._state(expect)}
+            assert actual == expect
+        elif op == "next_request":
+            self.expected_requests += 1
+            self._start_pull(step.get("until_caught_up", False))
+            request = await asyncio.wait_for(self.arrivals.get(), STEP_TIMEOUT)
+            query = parse_qs(urlsplit(request.headers[":path"]).query)
+            for key, want in step.get("expect_request", {}).items():
+                got: Any = query.get(key, [None])[0]
+                if key == "clamp" and got is not None:
+                    got = got == "true"
+                assert got == want, f"{key}: {got!r} != {want!r}"
+            self.events.clear()
+            self._attach(request)
+        elif op == "receive_batch" or op == "receive_heartbeat":
+            batch = pb.ReadBatch()
+            for record in step.get("records", ()):
+                batch.records.add(
+                    seq_num=int(record["seq_num"]),
+                    timestamp=int(record["timestamp"]),
+                    body=bytes(record.get("body_len", 0)),
+                )
+            if step.get("tail") is not None:
+                batch.tail.seq_num = int(step["tail"]["seq_num"])
+                batch.tail.timestamp = int(step["tail"]["timestamp"])
+            frame = frame_message(
+                Message(
+                    batch.SerializeToString(),
+                    terminal=False,
+                    compression=Compression.NONE,
+                    reconnect_advised=step.get("reconnect_advised", False),
+                )
+            )
+            self._send(lambda request: request.send(frame))
+        elif op == "receive_clean_end":
+            self._send(lambda request: request.send(b"", end=True))
+        elif op == "receive_error":
+            self._send(lambda request: request.send_error(step))
+        elif op == "disconnect":
+            self._send(lambda request: request.conn.abort())
+        elif op == "close":
+            await self.session.close()
+            assert self._state(expect) == expect
+        elif op == "abort":
+            await self.client.close()
+            assert self._state(expect) == expect
+        else:
+            raise AssertionError(f"unknown op {op}")
+
+    async def finish(self) -> None:
+        if self.pull is not None:
+            self.pull.cancel()
+        await asyncio.sleep(0.01)
+        self.acceptor.cancel()
+        assert self.requests <= self.expected_requests, "unexpected extra request"
+
+
 @pytest.mark.parametrize("case", vector_params("read_state"))
-def test_read_state(case: dict[str, Any]) -> None:
-    pytest.fail(_PENDING.format("a scripted mock server and the R7 state accessors"))
+async def test_read_state(case: dict[str, Any]) -> None:
+    async with MockServer() as server:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        client = S2(
+            "token",
+            endpoints=Endpoints(account=endpoint, basin=endpoint),
+            retry=Retry(
+                max_attempts=3,
+                min_base_delay=timedelta(0),
+                max_base_delay=timedelta(0),
+            ),
+        )
+        runner = _ReadStateRunner(case, server, client)
+        try:
+            for i, step in enumerate(case["steps"]):
+                try:
+                    await runner.run(step)
+                except (AssertionError, asyncio.TimeoutError) as e:
+                    raise AssertionError(f"step {i} {step}: {e!r}") from e
+            await runner.finish()
+        finally:
+            runner.acceptor.cancel()
+            await client.close()

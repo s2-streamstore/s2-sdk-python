@@ -555,7 +555,9 @@ def sequenced_record_from_proto(sr: pb.SequencedRecord) -> SequencedRecord:
     )
 
 
-def read_start_params(start: _ReadStart) -> dict[str, Any]:
+def read_start_params(start: _ReadStart | None) -> dict[str, Any]:
+    if start is None:
+        return {}
     if isinstance(start, SeqNum):
         _check_int("start seq_num", start.value)
         return {"seq_num": start.value}
@@ -581,7 +583,7 @@ def read_limit_params(limit: ReadLimit | None) -> dict[str, Any]:
 
 
 def read_params(
-    start: _ReadStart,
+    start: _ReadStart | None,
     limit: ReadLimit | None,
     until_timestamp: int | None,
     clamp_to_tail: bool,

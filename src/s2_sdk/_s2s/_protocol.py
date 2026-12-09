@@ -88,6 +88,56 @@ def deframe_message(data: bytes) -> Message:
     return Message(body, terminal, compression, reconnect_advised)
 
 
+class MessageDecoder:
+    """Incrementally decodes a session response body into messages."""
+
+    __slots__ = ("_buf",)
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        self._buf.extend(chunk)
+
+    @property
+    def has_partial(self) -> bool:
+        """Whether bytes of an incomplete message are buffered."""
+        return bool(self._buf)
+
+    def next(self) -> Message | None:
+        """The next complete message, decompressed, or ``None`` if more bytes
+        are needed. Raises the ``ServerError`` carried by a terminal message."""
+        buf = self._buf
+        if len(buf) < 3:
+            return None
+        msg_len = int.from_bytes(buf[:3], "big")
+        if not _FLAG_LEN <= msg_len <= MAX_MESSAGE_LEN:
+            raise ProtocolError(f"Session message has invalid length {msg_len}")
+        frame_len = 3 + msg_len
+        if len(buf) < frame_len:
+            return None
+
+        message = deframe_message(bytes(buf[:frame_len]))
+        del buf[:frame_len]
+
+        if message.terminal:
+            _handle_terminal(message.body)
+
+        body = message.body
+        if message.compression != Compression.NONE:
+            try:
+                body = decompress(body, message.compression, _MAX_BODY_LEN)
+            except ValueError as e:
+                raise ProtocolError(f"Session message: {e}") from e
+
+        return Message(
+            body,
+            terminal=False,
+            compression=Compression.NONE,
+            reconnect_advised=message.reconnect_advised,
+        )
+
+
 async def read_messages(
     byte_stream: AsyncIterator[bytes],
 ) -> AsyncIterator[Message]:
@@ -96,45 +146,18 @@ async def read_messages(
     Ends when the byte stream ends between messages. Raises the ``ServerError``
     carried by a terminal message.
     """
-    buf = bytearray()
+    decoder = MessageDecoder()
     while True:
         try:
             chunk = await byte_stream.__anext__()
         except StopAsyncIteration:
-            if buf:
+            if decoder.has_partial:
                 raise ConnectionLostError("Session ended inside a message")
             return
 
-        buf.extend(chunk)
-
-        # Drain all complete messages from the buffer.
-        while len(buf) >= 3:
-            msg_len = int.from_bytes(buf[:3], "big")
-            if not _FLAG_LEN <= msg_len <= MAX_MESSAGE_LEN:
-                raise ProtocolError(f"Session message has invalid length {msg_len}")
-            frame_len = 3 + msg_len
-            if len(buf) < frame_len:
-                break
-
-            message = deframe_message(bytes(buf[:frame_len]))
-            buf = buf[frame_len:]
-
-            if message.terminal:
-                _handle_terminal(message.body)
-
-            body = message.body
-            if message.compression != Compression.NONE:
-                try:
-                    body = decompress(body, message.compression, _MAX_BODY_LEN)
-                except ValueError as e:
-                    raise ProtocolError(f"Session message: {e}") from e
-
-            yield Message(
-                body,
-                terminal=False,
-                compression=Compression.NONE,
-                reconnect_advised=message.reconnect_advised,
-            )
+        decoder.feed(chunk)
+        while (message := decoder.next()) is not None:
+            yield message
 
 
 def maybe_compress(body: bytes, compression: Compression) -> tuple[bytes, Compression]:

@@ -51,7 +51,6 @@ from s2_sdk._retrier import (
     http_retry_on,
     is_safe_to_retry_unary,
 )
-from s2_sdk._s2s._read_session import run_read_session
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
@@ -1437,18 +1436,22 @@ class S2Stream:
     def read_session(
         self,
         *,
-        start: types.SeqNum | types.Timestamp | types.TailOffset,
+        start: types.SeqNum | types.Timestamp | types.TailOffset | None = None,
         limit: types.ReadLimit | None = None,
         until_timestamp: int | None = None,
         clamp_to_tail: bool = False,
         wait: int | None = None,
-        ignore_command_records: bool = False,
+        retry_policy: types.ReadRetryPolicy = types.ReadRetryPolicy.BUDGETED,
         stream_config: types.StreamConfig | None = None,
     ) -> ReadSession:
-        """Read batches of records from a stream continuously.
+        """Read records from a stream continuously.
+
+        Opening the session sends no request: the first one is sent when the
+        first record is awaited.
 
         Args:
-            start: Inclusive start position.
+            start: Inclusive start position. If not specified, the session
+                starts at the tail.
             limit: Maximum number of records or metered bytes to return across
                 the entire session.
             until_timestamp: Exclusive upper-bound timestamp. All returned records
@@ -1457,14 +1460,15 @@ class S2Stream:
                 exceeds the tail, instead of raising.
             wait: Number of seconds to wait for new records when the tail is
                 reached.
-            ignore_command_records: Filter out command records from batches.
+            retry_policy: Whether the session gives up after ``max_attempts``
+                consecutive failed attempts, or keeps retrying.
             stream_config: Configuration to apply if the stream is created by
                 the session. Unset fields inherit the basin's default stream
                 configuration. Ignored if the stream already exists. Sent
                 whenever the session connects.
 
         Returns:
-            A :class:`ReadSession` that yields batches of records.
+            A :class:`ReadSession` that yields records.
 
         Note:
             Sessions without bounds (no ``limit`` or ``until_timestamp``) default
@@ -1473,22 +1477,18 @@ class S2Stream:
             ``wait`` makes a bounded session wait up to that many seconds for
             new records before ending.
         """
-        # Reject invalid options here rather than when the session first connects.
-        read_params(start, limit, until_timestamp, clamp_to_tail, wait)
         session = ReadSession(
-            run_read_session(
-                self._client,
-                self.name,
-                start,
-                limit,
-                until_timestamp,
-                clamp_to_tail,
-                wait,
-                retry=self._retry,
-                encryption_key=self._encryption_key,
-                stream_config=stream_config,
-            ),
-            ignore_command_records=ignore_command_records,
+            self._client,
+            self.name,
+            start,
+            limit,
+            until_timestamp,
+            clamp_to_tail,
+            wait,
+            retry=self._retry,
+            retry_policy=retry_policy,
+            encryption_key=self._encryption_key,
+            stream_config=stream_config,
         )
         self._client._pool.register_session(session)
         return session

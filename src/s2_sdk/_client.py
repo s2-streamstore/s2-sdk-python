@@ -617,6 +617,10 @@ class StreamingResponse:
         if self._retire_connection is not None:
             self._retire_connection()
 
+    def has_buffered(self) -> bool:
+        """Whether response data, or the response's end, arrived and is unread."""
+        return not self._data_queue.empty()
+
     async def aread(self) -> bytes:
         chunks: list[bytes] = []
         if self._buf:
