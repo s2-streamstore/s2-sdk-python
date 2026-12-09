@@ -1,6 +1,7 @@
 import base64
 import re
 
+from s2_sdk._batching import validate_fencing_token
 from s2_sdk._exceptions import ValidationError
 from s2_sdk._types import (
     _U64_MAX,
@@ -62,22 +63,6 @@ def validate_max_unacked(max_bytes: int, lo: int = ONE_MIB) -> None:
     if max_bytes < max(lo, ONE_MIB):
         raise ValidationError(
             f"max_unacked_bytes must be at least {max(lo, ONE_MIB)}, got {max_bytes}"
-        )
-
-
-def validate_fencing_token(token: str | None) -> None:
-    if token is not None and len(token.encode()) > 36:
-        raise ValidationError("Fencing token must not exceed 36 bytes")
-
-
-def validate_batching(max_records: int, max_bytes: int) -> None:
-    if not (1 <= max_records <= 1000):
-        raise ValidationError(
-            f"max_records must be between 1 and 1000, got {max_records}"
-        )
-    if not (8 <= max_bytes <= ONE_MIB):
-        raise ValidationError(
-            f"max_bytes must be between 8 and {ONE_MIB}, got {max_bytes}"
         )
 
 

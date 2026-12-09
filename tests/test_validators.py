@@ -1,6 +1,6 @@
 import pytest
 
-from s2_sdk import AppendInput, CommandRecord, Record, ValidationError
+from s2_sdk import AppendInput, AppendRecord, CommandRecord, ValidationError
 from s2_sdk._types import metered_bytes
 from s2_sdk._validators import (
     validate_access_token_id,
@@ -16,13 +16,13 @@ def test_append_record_batch_rejects_empty():
 
 
 def test_append_record_batch_rejects_too_many_records():
-    records = [Record(body=b"a") for _ in range(1001)]
+    records = [AppendRecord(body=b"a") for _ in range(1001)]
     with pytest.raises(ValidationError):
         validate_append_input(AppendInput(records), metered_bytes(records))
 
 
 def test_append_record_rejects_too_large():
-    record = Record(body=b"a" * (1024 * 1024 + 1))
+    record = AppendRecord(body=b"a" * (1024 * 1024 + 1))
     with pytest.raises(ValidationError):
         validate_append_input(AppendInput([record]), metered_bytes([record]))
 

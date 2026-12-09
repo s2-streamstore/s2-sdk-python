@@ -1,5 +1,6 @@
 import json
 import time
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -66,7 +67,7 @@ async def test_account_metrics_estimated_billable_usage(
             name=name,
             unit=MetricUnit.USD,
             interval=response_interval,
-            values=[(start, 0.012345)],
+            values=[(datetime.fromtimestamp(start, timezone.utc), 0.012345)],
         )
         for name in ["transfer.writes_standard", "total"]
     ]

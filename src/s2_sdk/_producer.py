@@ -14,12 +14,13 @@ from s2_sdk._exceptions import (
 )
 from s2_sdk._types import (
     _U64_MAX,
+    MIN_RECORD_BYTES,
     AppendAck,
     AppendInput,
+    AppendRecord,
     Batching,
     Compression,
-    IndexedAppendAck,
-    Record,
+    RecordAck,
     Retry,
     StreamConfig,
     _check_int,
@@ -27,7 +28,6 @@ from s2_sdk._types import (
 )
 
 # Metered size of an empty record: nothing smaller fits in a batch.
-_MIN_RECORD_BYTES = 8
 
 
 class Producer:
@@ -88,8 +88,8 @@ class Producer:
         self._batching = batching
 
         # The partial batch: accepted records not yet submitted to the session.
-        self._lingering: list[Record] = []
-        self._lingering_futs: list[asyncio.Future[IndexedAppendAck]] = []
+        self._lingering: list[AppendRecord] = []
+        self._lingering_futs: list[asyncio.Future[RecordAck]] = []
         self._lingering_bytes = 0
         self._linger_handle: asyncio.TimerHandle | None = None
         self._unacked_records = 0
@@ -123,7 +123,7 @@ class Producer:
         return self._session.last_ack
 
     @fallible
-    async def submit(self, record: Record) -> RecordSubmitTicket:
+    async def submit(self, record: AppendRecord) -> RecordSubmitTicket:
         """Submit a record for appending.
 
         Waits when backpressure limits are reached. Returns once the record is
@@ -136,10 +136,10 @@ class Producer:
         session = self._session
         session._check_open()
         nbytes = metered_bytes((record,))
-        if nbytes > self._batching.max_bytes:
+        if nbytes > self._batching.max_batch_bytes:
             raise ValidationError(
-                f"Record of {nbytes} metered bytes exceeds the batch limit of "
-                f"{self._batching.max_bytes}"
+                f"AppendRecord of {nbytes} metered bytes exceeds the batch limit of "
+                f"{self._batching.max_batch_bytes}"
             )
         if record.timestamp is not None:
             _check_int("record timestamp", record.timestamp)
@@ -151,22 +151,22 @@ class Producer:
         ):
             session._release(nbytes)
             raise ValidationError(
-                "Record would be matched to a seq num beyond the maximum"
+                "AppendRecord would be matched to a seq num beyond the maximum"
             )
 
         if self._lingering and (
-            self._lingering_bytes + nbytes > self._batching.max_bytes
+            self._lingering_bytes + nbytes > self._batching.max_batch_bytes
         ):
             self._submit_lingering()
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[IndexedAppendAck] = loop.create_future()
+        fut: asyncio.Future[RecordAck] = loop.create_future()
         self._lingering.append(record)
         self._lingering_futs.append(fut)
         self._lingering_bytes += nbytes
         self._unacked_records += 1
         if (
-            len(self._lingering) >= self._batching.max_records
-            or self._batching.max_bytes - self._lingering_bytes < _MIN_RECORD_BYTES
+            len(self._lingering) >= self._batching.max_batch_records
+            or self._batching.max_batch_bytes - self._lingering_bytes < MIN_RECORD_BYTES
         ):
             self._submit_lingering()
         elif len(self._lingering) == 1:
@@ -231,7 +231,7 @@ class Producer:
 
     def _take_lingering(
         self,
-    ) -> tuple[list[Record], list[asyncio.Future[IndexedAppendAck]], int]:
+    ) -> tuple[list[AppendRecord], list[asyncio.Future[RecordAck]], int]:
         taken = self._lingering, self._lingering_futs, self._lingering_bytes
         self._lingering, self._lingering_futs, self._lingering_bytes = [], [], 0
         if self._linger_handle is not None:
@@ -258,7 +258,7 @@ class Producer:
             self._acked_records += len(futs)
             for i, fut in enumerate(futs):
                 fut.set_result(
-                    IndexedAppendAck(seq_num=outcome.start.seq_num + i, batch=outcome)
+                    RecordAck(seq_num=outcome.start.seq_num + i, batch=outcome)
                 )
 
         inp = AppendInput(
@@ -286,7 +286,7 @@ class Producer:
 
 
 class RecordSubmitTicket:
-    """Awaitable that resolves to an :class:`IndexedAppendAck` once the record
+    """Awaitable that resolves to an :class:`RecordAck` once the record
     is appended.
 
     Awaiting it again gives the same outcome.
@@ -294,7 +294,7 @@ class RecordSubmitTicket:
 
     __slots__ = ("_ack_fut",)
 
-    def __init__(self, ack_fut: asyncio.Future[IndexedAppendAck]) -> None:
+    def __init__(self, ack_fut: asyncio.Future[RecordAck]) -> None:
         self._ack_fut = ack_fut
 
     def __await__(self):

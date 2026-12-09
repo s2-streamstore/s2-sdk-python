@@ -13,6 +13,21 @@ from s2_sdk._exceptions import ValidationError, fallible
 T = TypeVar("T")
 
 ONE_MIB = 1024 * 1024
+
+MIN_RECORD_BYTES = 8
+"""Metered bytes of the smallest record: one with no headers and an empty body."""
+
+MAX_RECORD_BYTES = ONE_MIB
+"""Maximum metered bytes of a record."""
+
+MAX_BATCH_RECORDS = 1000
+"""Maximum number of records in a batch."""
+
+MAX_BATCH_BYTES = ONE_MIB
+"""Maximum metered bytes of a batch."""
+
+MAX_FENCING_TOKEN_BYTES = 36
+"""Maximum length of a fencing token, in UTF-8 bytes."""
 _S2_ENCRYPTION_KEY_HEADER = "s2-encryption-key"
 _S2_STREAM_CONFIG_HEADER = "s2-stream-config"
 
@@ -291,7 +306,7 @@ class Retry:
 
 
 @dataclass(slots=True)
-class Record:
+class AppendRecord:
     """A record to append."""
 
     body: bytes
@@ -309,7 +324,7 @@ class Record:
 class AppendInput:
     """Input for :meth:`~S2Stream.append` and :meth:`AppendSession.submit`."""
 
-    records: list[Record]
+    records: list[AppendRecord]
     """Batch of records to append atomically. Must contain 1--1000 records totalling at most
     1 MiB in metered bytes."""
 
@@ -357,7 +372,7 @@ class AppendAck:
 
 
 @dataclass(slots=True)
-class IndexedAppendAck:
+class RecordAck:
     """Acknowledgement for an appended record."""
 
     seq_num: int
@@ -371,21 +386,16 @@ class IndexedAppendAck:
 class Batching:
     """Configuration for auto-batching records."""
 
-    max_records: int = 1000
+    max_batch_records: int = 1000
     """Maximum number of records per batch. Must be between 1 and 1000. Default is 1000."""
 
-    max_bytes: int = ONE_MIB
+    max_batch_bytes: int = ONE_MIB
     """Maximum metered bytes per batch. Must be between 8 and 1 MiB. Default is 1 MiB."""
 
     linger: timedelta = field(default_factory=lambda: timedelta(milliseconds=5))
-    """Maximum time to wait for more records before flushing a batch. Default is 5 ms.
-
-    Note:
-        If set to 0, a :class:`Producer` sends records without waiting, batching
-        only those submitted together, while :func:`append_record_batches` and
-        :func:`append_inputs` flush only when ``max_records`` or ``max_bytes``
-        is reached.
-    """
+    """Maximum time to wait for more records after a batch's first record,
+    before the batch is complete. Default is 5 ms. Not used by
+    :class:`BatchAccumulator` and :func:`batch_records`."""
 
 
 @dataclass(slots=True)
@@ -401,7 +411,7 @@ class ReadLimit:
 
 @dataclass(slots=True)
 class SequencedRecord:
-    """Record read from a stream."""
+    """AppendRecord read from a stream."""
 
     seq_num: int
     """Sequence number assigned to this record."""
@@ -438,32 +448,59 @@ class CommandRecord:
     TRIM = b"trim"
 
     @staticmethod
-    def fence(token: str) -> Record:
+    @fallible
+    def fence(token: str, timestamp: int | None = None) -> AppendRecord:
         """Create a fence command record.
 
-        The fencing token must not exceed 36 bytes when UTF-8 encoded.
+        The fencing token must not exceed 36 bytes when UTF-8 encoded. An empty
+        token clears the stream's fencing token.
         """
         encoded_token = token.encode()
-        if len(encoded_token) > 36:
+        if len(encoded_token) > MAX_FENCING_TOKEN_BYTES:
             raise ValidationError("UTF-8 byte count of fencing token exceeds 36 bytes")
-        return Record(body=encoded_token, headers=[(bytes(), CommandRecord.FENCE)])
+        if timestamp is not None:
+            _check_int("timestamp", timestamp)
+        return AppendRecord(
+            body=encoded_token,
+            headers=[(bytes(), CommandRecord.FENCE)],
+            timestamp=timestamp,
+        )
 
     @staticmethod
     @fallible
-    def trim(desired_first_seq_num: int) -> Record:
+    def trim(seq_num: int, timestamp: int | None = None) -> AppendRecord:
         """Create a trim command record.
 
         Has no effect if the sequence number is smaller than the first existing record.
         """
-        _check_int("desired_first_seq_num", desired_first_seq_num)
-        return Record(
-            body=desired_first_seq_num.to_bytes(8, "big"),
+        _check_int("seq_num", seq_num)
+        if timestamp is not None:
+            _check_int("timestamp", timestamp)
+        return AppendRecord(
+            body=seq_num.to_bytes(8, "big"),
             headers=[(bytes(), CommandRecord.TRIM)],
+            timestamp=timestamp,
         )
 
 
-def metered_bytes(records: Iterable[Record | SequencedRecord]) -> int:
-    """Each record is metered using the following formula:
+def _record_metered_bytes(record: AppendRecord | SequencedRecord) -> int:
+    return (
+        8
+        + 2 * len(record.headers)
+        + sum((len(name) + len(value)) for (name, value) in record.headers)
+        + len(record.body)
+    )
+
+
+def metered_bytes(
+    records: AppendRecord
+    | SequencedRecord
+    | AppendInput
+    | Iterable[AppendRecord | SequencedRecord],
+) -> int:
+    """Metered bytes of a record, or of a batch as the sum over its records.
+
+    Each record is metered using the following formula:
 
     .. code-block:: python
 
@@ -472,15 +509,11 @@ def metered_bytes(records: Iterable[Record | SequencedRecord]) -> int:
         + len(body)
 
     """
-    return sum(
-        (
-            8
-            + 2 * len(record.headers)
-            + sum((len(name) + len(value)) for (name, value) in record.headers)
-            + len(record.body)
-        )
-        for record in records
-    )
+    if isinstance(records, (AppendRecord, SequencedRecord)):
+        return _record_metered_bytes(records)
+    if isinstance(records, AppendInput):
+        records = records.records
+    return sum(_record_metered_bytes(record) for record in records)
 
 
 @dataclass(slots=True)
@@ -912,7 +945,7 @@ class Accumulation:
     name: str
     unit: MetricUnit
     interval: TimeseriesInterval | None
-    values: list[tuple[int, float]]
+    values: list[tuple[datetime, float]]
 
 
 @dataclass(slots=True)
@@ -921,7 +954,7 @@ class Gauge:
 
     name: str
     unit: MetricUnit
-    values: list[tuple[int, float]]
+    values: list[tuple[datetime, float]]
 
 
 @dataclass(slots=True)

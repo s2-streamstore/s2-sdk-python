@@ -3,7 +3,7 @@ import logging
 import os
 import random
 
-from s2_sdk import S2, Endpoints, Record
+from s2_sdk import S2, AppendRecord, Endpoints
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("s2_sdk").setLevel(
@@ -31,7 +31,7 @@ async def main():
             tickets = []
             for _ in range(100000):
                 body_size = random.randint(1, 1024)
-                ticket = await producer.submit(Record(body=os.urandom(body_size)))
+                ticket = await producer.submit(AppendRecord(body=os.urandom(body_size)))
                 tickets.append(ticket)
 
             # Wait for all acks after submitting everything.

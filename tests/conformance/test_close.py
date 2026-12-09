@@ -7,8 +7,8 @@ from s2_sdk import (
     S2,
     AbortedError,
     AppendInput,
+    AppendRecord,
     ClientClosedError,
-    Record,
     S2Error,
     SeqNum,
 )
@@ -29,7 +29,7 @@ def _hang_requests(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
 
 
 def _input() -> AppendInput:
-    return AppendInput([Record(b"x")])
+    return AppendInput([AppendRecord(b"x")])
 
 
 @pytest.mark.rule("C12")

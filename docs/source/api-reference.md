@@ -42,10 +42,10 @@
 .. autoclass:: Retry(max_attempts: int = 3, min_base_delay: timedelta = timedelta(milliseconds=100), max_base_delay: timedelta = timedelta(seconds=1), append_retry_policy: AppendRetryPolicy = AppendRetryPolicy.ALL)
     :members:
 
-.. autoclass:: Batching(max_records: int = 1000, max_bytes: int = 1048576, linger: timedelta = timedelta(milliseconds=5))
+.. autoclass:: Batching(max_batch_records: int = 1000, max_batch_bytes: int = 1048576, linger: timedelta = timedelta(milliseconds=5))
     :members:
 
-.. autoclass:: Record(body: bytes, headers: list[tuple[bytes, bytes]] = [], timestamp: int | None = None)
+.. autoclass:: AppendRecord(body: bytes, headers: list[tuple[bytes, bytes]] = [], timestamp: int | None = None)
     :members:
 
 .. autoclass:: AppendInput
@@ -54,7 +54,7 @@
 .. autoclass:: AppendAck()
     :members:
 
-.. autoclass:: IndexedAppendAck()
+.. autoclass:: RecordAck()
     :members:
 
 .. autoclass:: StreamPosition()
@@ -87,9 +87,13 @@
 
 .. autofunction:: metered_bytes
 
-.. autofunction:: append_record_batches
+.. autoclass:: Batcher
+    :members:
 
-.. autofunction:: append_inputs
+.. autoclass:: BatchAccumulator
+    :members:
+
+.. autofunction:: batch_records
 
 .. autoenum:: Compression
 
