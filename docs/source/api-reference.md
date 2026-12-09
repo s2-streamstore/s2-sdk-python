@@ -60,7 +60,6 @@
 .. autoclass:: StreamPosition()
     :members:
 
-.. autoclass:: ReadLimit
     :members:
 
 .. autoclass:: ReadBatch()

@@ -16,7 +16,6 @@ from s2_sdk import (
     AppendRecord,
     BasinConfig,
     Encryption,
-    ReadLimit,
     SeqNum,
 )
 
@@ -62,7 +61,7 @@ async def main():
 
         batch = await stream.read(
             start=SeqNum(0),
-            limit=ReadLimit(count=10),
+            count=10,
         )
         # ANCHOR_END: append-read
         print("Encryption examples ok", len(batch.records))
