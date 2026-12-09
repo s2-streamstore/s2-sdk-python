@@ -357,7 +357,6 @@ async def test_reaper_prunes_empty_host_lists():
     try:
         dead = _PooledConnection(_mock_connection(available=False))
         pool._hosts["https://example.com"] = [dead]
-        pool._host_locks["https://example.com"] = asyncio.Lock()
 
         async def _sleep(_: float) -> None:
             pool._closed = True
@@ -366,7 +365,6 @@ async def test_reaper_prunes_empty_host_lists():
             await pool._reap_idle()
 
         assert "https://example.com" not in pool._hosts
-        assert "https://example.com" not in pool._host_locks
     finally:
         pool._closed = True
         await pool.close()

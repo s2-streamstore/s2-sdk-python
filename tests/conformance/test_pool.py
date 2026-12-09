@@ -138,3 +138,43 @@ async def test_a_timed_out_attempt_is_retried_on_another_connection(
         await asyncio.wait_for(attempts(respond=True), 5)
         pull.cancel()
         await client.close()
+
+
+@pytest.mark.rule("C13a")
+async def test_a_burst_of_requests_dials_its_connections_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dialing = 0
+    most_dialing = 0
+    connect = client_module.Connection.connect
+
+    async def slow_connect(self: client_module.Connection) -> None:
+        nonlocal dialing, most_dialing
+        dialing += 1
+        most_dialing = max(most_dialing, dialing)
+        try:
+            await asyncio.sleep(0.05)
+            await connect(self)
+        finally:
+            dialing -= 1
+
+    monkeypatch.setattr(client_module.Connection, "connect", slow_connect)
+    async with MockServer() as server:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        client = S2("token", endpoints=Endpoints(account=endpoint, basin=endpoint))
+        stream = client.basin("my-basin-1").stream("s")
+
+        calls = [asyncio.ensure_future(stream.check_tail()) for _ in range(120)]
+        per_connection: dict[object, int] = {}
+        for _ in calls:
+            request = await asyncio.wait_for(server.next_request(), 5)
+            per_connection[request.conn] = per_connection.get(request.conn, 0) + 1
+            request.respond(
+                200, json.dumps({"tail": {"seq_num": 0, "timestamp": 0}}).encode()
+            )
+        await asyncio.gather(*calls)
+
+        # 50 requests a connection, and no dial waited for another to finish.
+        assert sorted(per_connection.values()) == [20, 50, 50]
+        assert most_dialing == 3
+        await client.close()
