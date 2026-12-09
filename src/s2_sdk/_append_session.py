@@ -571,6 +571,7 @@ class AppendSession:
                         self._handle_ack(message, attempt, response)
                     elif not wake.done():
                         if self._pending:
+                            response.retire_connection()
                             raise TimeoutError("Append session ack timeout")
                         return
             finally:

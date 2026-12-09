@@ -574,10 +574,9 @@ class ReadSession(AsyncIterator[SequencedRecord]):
     def _attempt_failed(self, attempt: _Attempt, error: S2Error) -> None:
         self._end_attempt()
         error._read_only = True
-        if (
-            isinstance(error, ServerError)
-            and error._retires_connection()
-            and attempt.response is not None
+        if attempt.response is not None and (
+            isinstance(error, TimeoutError)
+            or (isinstance(error, ServerError) and error._retires_connection())
         ):
             attempt.response.retire_connection()
         # A planned move off a draining server costs no retry if the request
