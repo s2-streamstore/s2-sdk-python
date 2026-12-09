@@ -878,6 +878,7 @@ class _ReadStateRunner:
             options["until"] = int(stop["until"])
         if "wait" in stop:
             options["wait"] = int(stop["wait"])
+        options.setdefault("start", TailOffset(0))
         self.session = client.basin("my-basin-1").stream("s").read_session(**options)
         self.request: MockRequest | None = None
         # Server events not sent yet, for want of a request to send them on.

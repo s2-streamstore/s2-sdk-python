@@ -162,7 +162,11 @@ async def read_messages(
 
 def maybe_compress(body: bytes, compression: Compression) -> tuple[bytes, Compression]:
     if len(body) >= COMPRESSION_THRESHOLD and compression != Compression.NONE:
-        return compress(body, compression), compression
+        compressed = compress(body, compression)
+        # Compressing must never push a message past the wire limit, and is
+        # pointless when it does not shrink the payload.
+        if len(compressed) < len(body):
+            return compressed, compression
     return body, Compression.NONE
 
 
