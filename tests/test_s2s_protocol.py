@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from s2_sdk import ProtocolError
@@ -92,6 +94,12 @@ class TestMaybeCompress:
         compressed, comp_code = maybe_compress(body, Compression.ZSTD)
         assert comp_code == Compression.ZSTD
         assert len(compressed) < len(body)
+
+    @pytest.mark.rule("C6")
+    @pytest.mark.parametrize("compression", [Compression.ZSTD, Compression.GZIP])
+    def test_incompressible_payload_is_sent_uncompressed(self, compression):
+        body = os.urandom(4096)
+        assert maybe_compress(body, compression) == (body, Compression.NONE)
 
     def test_no_compression_requested(self):
         body = b"x" * 2048

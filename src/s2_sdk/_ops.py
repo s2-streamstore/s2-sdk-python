@@ -1446,7 +1446,7 @@ class S2Stream:
     def read_session(
         self,
         *,
-        start: types.SeqNum | types.Timestamp | types.TailOffset | None = None,
+        start: types.SeqNum | types.Timestamp | types.TailOffset,
         count: int | None = None,
         bytes: int | None = None,
         until: int | None = None,
@@ -1460,8 +1460,7 @@ class S2Stream:
         first record is awaited.
 
         Args:
-            start: Inclusive start position. If not specified, the session
-                starts at the tail.
+            start: Inclusive start position.
             count: Maximum number of records to return across the entire session.
             bytes: Maximum metered bytes of records to return across the entire
                 session.

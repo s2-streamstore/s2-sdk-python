@@ -8,7 +8,16 @@ import pytest
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 import s2_sdk._read_session as read_session_module
-from s2_sdk import S2, Compression, Endpoints, Retry, SeqNum, TimeoutError
+from s2_sdk import (
+    S2,
+    Compression,
+    Endpoints,
+    Retry,
+    SeqNum,
+    ServerError,
+    Timeout,
+    TimeoutError,
+)
 from s2_sdk._s2s._protocol import Message, frame_message
 from tests.conformance._mock_server import MockRequest, MockServer
 
@@ -116,4 +125,23 @@ async def test_clean_end_of_a_reduced_wait_continues_with_the_full_wait() -> Non
         request.send(b"", end=True)
         with pytest.raises(StopAsyncIteration):
             await asyncio.wait_for(pull, 5)
+        await client.close()
+
+
+@pytest.mark.rule("T7b")
+async def test_request_timeout_bounds_a_stalled_error_response() -> None:
+    async with MockServer() as server:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        client = S2(
+            "token",
+            endpoints=Endpoints(account=endpoint, basin=endpoint),
+            timeout=Timeout(request=timedelta(seconds=0.2)),
+        )
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(404)
+        with pytest.raises(ServerError) as failed:
+            await asyncio.wait_for(pull, 2)
+        assert failed.value.status == 404 and failed.value.code is None
         await client.close()

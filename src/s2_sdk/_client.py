@@ -49,6 +49,7 @@ KEEPALIVE_TIMEOUT = 10.0
 REAPER_INTERVAL = 30.0
 _MAX_BYTES_BETWEEN_DRAINS = 65536  # 64 KiB (TODO: revisit)
 _INITIAL_WINDOW_SIZE = 10 * 1024 * 1024  # 10 MiB — stream-level flow control window
+_CONNECTION_WINDOW_SIZE = 2**31 - 1
 _ACK_THRESHOLD = 10 * 1024  # 10 KiB — ack frequently to keep window open
 
 
@@ -253,7 +254,7 @@ class HttpClient:
                 assert send_task is not None
                 send_task.add_done_callback(_on_send_done)
 
-            # Wait for response headers
+            deadline = asyncio.get_running_loop().time() + self._request_timeout
             resp_headers = await asyncio.wait_for(
                 state.response_headers,
                 timeout=self._request_timeout,
@@ -272,6 +273,7 @@ class HttpClient:
                 ack=_ack_stream_data,
                 retire_connection=pc.retire,
                 headers=resp_headers,
+                deadline=deadline,
             )
             yield response
         except S2Error as e:
@@ -590,6 +592,7 @@ class StreamingResponse:
         "_buf",
         "_ack",
         "_retire_connection",
+        "_deadline",
         "headers",
     )
 
@@ -602,7 +605,9 @@ class StreamingResponse:
         ack: Callable[[int], Any] | None = None,
         retire_connection: Callable[[], None] | None = None,
         headers: Iterable[tuple[str, str]] = (),
+        deadline: float | None = None,
     ) -> None:
+        self._deadline = deadline
         self.status_code = status_code
         self.headers = tuple(headers)
         self._data_queue = data_queue
@@ -614,7 +619,15 @@ class StreamingResponse:
 
     async def raise_error(self) -> Never:
         """Raise the ``ServerError`` of a non-2xx response."""
-        error = server_error(self.status_code, await self.aread())
+        timeout = None
+        if self._deadline is not None:
+            # request_timeout covers a non-2xx response through its last byte.
+            timeout = max(0.0, self._deadline - asyncio.get_running_loop().time())
+        try:
+            body = await asyncio.wait_for(self.aread(), timeout)
+        except builtins.TimeoutError:
+            body = b""
+        error = server_error(self.status_code, body)
         error._retry_after = _parse_retry_after_ms(self.headers)
         raise error
 
@@ -821,7 +834,10 @@ class Connection:
             }
         )
         self._h2.increment_flow_control_window(
-            _INITIAL_WINDOW_SIZE - 65535,  # delta from RFC default
+            # A read session that is not being iterated holds up to a full
+            # stream window unacknowledged. The connection window is as large
+            # as HTTP/2 allows so that it cannot starve the other requests.
+            _CONNECTION_WINDOW_SIZE - 65535,  # delta from RFC default
         )
         try:
             await self._flush(force=True)
