@@ -58,8 +58,9 @@ classes under it changed:
 - `AppendIndefiniteFailureError` is now `IndefiniteAppendError`.
 - Every error has `is_retryable`, `has_no_side_effects` and `root_cause()`.
   Use them instead of matching on codes to decide whether to retry.
-- `s2_sdk.TimeoutError` also subclasses the builtin `TimeoutError`, so
-  `except TimeoutError` catches it with either import.
+- `s2_sdk.TimeoutError` is not a builtin `TimeoutError`. `except TimeoutError`
+  catches whichever of the two that name refers to in your module, so import
+  `s2_sdk.TimeoutError` to catch the SDK's.
 - Messages now name the operation, basin, stream and attempts, such as
   `S2Stream.check_tail basin='b' stream='s': boom (after 3 attempts)`. Don't
   parse them. `ServerError.message` is still the server's message alone.
@@ -201,9 +202,7 @@ async for batch in session:
 while True:
     try:
         record = await asyncio.wait_for(anext(session), timeout=15)
-    except S2Error:
-        raise
-    except TimeoutError:
+    except asyncio.TimeoutError:
         await send_keepalive()
         continue
     except StopAsyncIteration:
@@ -211,10 +210,9 @@ while True:
     await send(record)
 ```
 
-Keep the `except S2Error` clause first. `s2_sdk.TimeoutError` is also a builtin
-`TimeoutError`, so without it a session that failed with a timeout would be
-taken for a quiet stream.
-
+`asyncio.TimeoutError` is the timeout of `wait_for()` itself: no record arrived
+in 15 s and the session is still open. A session that fails raises an
+`S2Error`, including `s2_sdk.TimeoutError`, which this loop does not catch.
 Once a session has failed, every later `anext(session)` raises that same error.
 
 ### Stream configuration and encryption key
