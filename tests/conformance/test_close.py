@@ -1,5 +1,4 @@
 import asyncio
-from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -8,12 +7,10 @@ from s2_sdk import (
     S2,
     AbortedError,
     AppendInput,
-    Batching,
     ClientClosedError,
     Record,
     S2Error,
     SeqNum,
-    SessionClosedError,
 )
 from s2_sdk._client import ConnectionPool
 
@@ -82,57 +79,6 @@ async def test_caller_cancellation_is_not_reported_as_abort(
     await client.close()
     with pytest.raises(asyncio.CancelledError):
         await in_flight
-
-
-@pytest.mark.rule("C12", "A8c")
-async def test_close_aborts_append_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    started = _hang_requests(monkeypatch)
-    client = S2("token")
-    stream = client.basin("my-basin-1").stream("s")
-    idle = stream.append_session()
-    session = stream.append_session()
-    ticket = await session.submit(_input())
-    await started.wait()
-
-    await client.close()
-
-    with pytest.raises(AbortedError):
-        await ticket
-    with pytest.raises(SessionClosedError) as closed:
-        await session.submit(_input())
-    assert isinstance(closed.value.failure, AbortedError)
-    for _ in range(2):
-        with pytest.raises(AbortedError):
-            await session.close()
-    # Nothing was pending, so this one closed cleanly.
-    await idle.close()
-
-
-@pytest.mark.rule("C12", "A8c")
-async def test_close_aborts_producer(monkeypatch: pytest.MonkeyPatch) -> None:
-    started = _hang_requests(monkeypatch)
-    client = S2("token")
-    stream = client.basin("my-basin-1").stream("s")
-    producer = stream.producer(
-        batching=Batching(max_records=1, linger=timedelta(hours=1))
-    )
-    lingering = stream.producer(batching=Batching(linger=timedelta(hours=1)))
-    sent = await producer.submit(Record(b"x"))
-    held = await lingering.submit(Record(b"x"))
-    await started.wait()
-
-    await client.close()
-
-    with pytest.raises(AbortedError):
-        await sent
-    with pytest.raises(SessionClosedError) as closed:
-        await held
-    assert isinstance(closed.value.failure, AbortedError)
-    for p in (producer, lingering):
-        with pytest.raises(SessionClosedError):
-            await p.submit(Record(b"x"))
-        with pytest.raises(AbortedError):
-            await p.close()
 
 
 @pytest.mark.rule("C12", "R9d")

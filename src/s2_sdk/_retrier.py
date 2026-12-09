@@ -144,23 +144,6 @@ def is_safe_to_retry_unary(
     return policy_compliant and http_retry_on(e)
 
 
-def is_safe_to_retry_session(
-    e: Exception,
-    policy: AppendRetryPolicy,
-    has_inflight: bool,
-    frame_signal: FrameSignal | None,
-) -> bool:
-    match policy:
-        case AppendRetryPolicy.ALL:
-            policy_compliant = True
-        case AppendRetryPolicy.NO_SIDE_EFFECTS:
-            not_signalled = frame_signal is not None and not frame_signal.is_signalled()
-            policy_compliant = (
-                not has_inflight or not_signalled or has_no_side_effects(e)
-            )
-    return policy_compliant and http_retry_on(e)
-
-
 def requires_reconnect(e: Exception) -> bool:
     if isinstance(e, ConnectionLostError):
         return e._retired

@@ -236,6 +236,12 @@ class ServerError(S2Error):
     def _is_server_draining(self) -> bool:
         return self.status == 503 and self.code == "server_draining"
 
+    def _retires_connection(self) -> bool:
+        """Whether the connection that got this must take no further requests."""
+        return self._is_server_draining() or (
+            self.status == 502 and self.code == "hot_server"
+        )
+
 
 class SeqNumMismatchError(ServerError):
     """The append's ``match_seq_num`` did not match.

@@ -175,7 +175,7 @@ class HttpClient:
             if not 200 <= status_code < 300:
                 _raise_response_error(response)
         except S2Error as e:
-            if isinstance(e, ServerError) and e._is_server_draining():
+            if isinstance(e, ServerError) and e._retires_connection():
                 pc.retire()
             raise
         except builtins.TimeoutError:
@@ -262,7 +262,7 @@ class HttpClient:
             )
             yield response
         except S2Error as e:
-            if isinstance(e, ServerError) and e._is_server_draining():
+            if isinstance(e, ServerError) and e._retires_connection():
                 pc.retire()
             raise
         except builtins.TimeoutError:

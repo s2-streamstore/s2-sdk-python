@@ -10,20 +10,26 @@ from typing import Any
 import pytest
 
 import s2_sdk
+import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk import (
     S2,
     AccessTokenScope,
     AccountMetricSet,
+    AppendAck,
     AppendInput,
+    AppendRetryPolicy,
     Batching,
     CommandRecord,
+    Compression,
     Endpoints,
     ReadLimit,
     Record,
     Retry,
+    S2Error,
     SeqNum,
     SequencedRecord,
     StreamConfig,
+    StreamPosition,
     TailOffset,
     Timeout,
     Timestamp,
@@ -32,7 +38,14 @@ from s2_sdk import (
 )
 from s2_sdk import _client as client_module
 from s2_sdk._client import HttpClient, Response
-from s2_sdk._s2s._protocol import read_messages
+from s2_sdk._mappers import validated_append_ack
+from s2_sdk._s2s._protocol import Message, frame_message, read_messages
+from tests.conformance._mock_server import (
+    STEP_TIMEOUT,
+    MockRequest,
+    MockServer,
+    error_body,
+)
 from tests.conformance._vectors import expected, number, vector_params
 
 _ENV_VARS = ("S2_ACCESS_TOKEN", "S2_ACCOUNT_ENDPOINT", "S2_BASIN_ENDPOINT")
@@ -556,14 +569,287 @@ async def test_s2s_frames(case: dict[str, Any]) -> None:
 _PENDING = "runner not implemented yet: needs {}"
 
 
+def _position(position: dict[str, str]) -> StreamPosition:
+    return StreamPosition(int(position["seq_num"]), int(position["timestamp"]))
+
+
+def _ack(ack: dict[str, Any]) -> AppendAck:
+    return AppendAck(*(_position(ack[field]) for field in ("start", "end", "tail")))
+
+
+def _ack_proto(ack: dict[str, Any]) -> pb.AppendAck:
+    proto = pb.AppendAck()
+    for field in ("start", "end", "tail"):
+        if ack.get(field) is not None:
+            position = getattr(proto, field)
+            position.seq_num = int(ack[field]["seq_num"])
+            position.timestamp = int(ack[field]["timestamp"])
+    return proto
+
+
 @pytest.mark.parametrize("case", vector_params("acks"))
-def test_acks(case: dict[str, Any]) -> None:
-    pytest.fail(_PENDING.format("an ack validator shared by unary and session appends"))
+async def test_acks(case: dict[str, Any]) -> None:
+    if not case.get("has_in_flight", True):
+        # No function validates this: the session checks it before the ack's
+        # contents, which the append_state vectors cover.
+        pytest.skip("covered by append_state")
+    match_seq_num = case.get("match_seq_num")
+    prev = case.get("prev_ack")
+
+    try:
+        validated_append_ack(
+            _ack_proto(case["ack"]),
+            case["record_count"],
+            None if match_seq_num is None else int(match_seq_num),
+            None if prev is None else _ack(prev),
+        )
+        outcome = "valid"
+    except S2Error as e:
+        outcome = _type_name(e)
+    assert outcome == expected(case)
+
+
+def _state_fields(session: Any, expect: dict[str, Any]) -> dict[str, Any]:
+    actual = {field: getattr(session, field) for field in expect}
+    if actual.get("last_ack") is not None:
+        actual["last_ack"] = _ack_fields(actual["last_ack"], expect["last_ack"])
+    return actual
+
+
+def _position_fields(position: StreamPosition) -> dict[str, str]:
+    return {"seq_num": str(position.seq_num), "timestamp": str(position.timestamp)}
+
+
+def _ack_fields(ack: AppendAck, expect: dict[str, Any]) -> dict[str, Any]:
+    return {field: _position_fields(getattr(ack, field)) for field in expect}
+
+
+def _chain_fields(e: BaseException, expect: dict[str, Any]) -> dict[str, Any]:
+    """Like ``_error_fields``, following wrapped errors."""
+    actual = _error_fields(
+        e,
+        {
+            k: v
+            for k, v in expect.items()
+            if k not in ("root_cause", "failure", "final_attempt_error")
+        },
+    )
+    assert isinstance(e, S2Error)
+    if "root_cause" in expect:
+        actual["root_cause"] = _type_name(e.root_cause())
+    for field in ("failure", "final_attempt_error"):
+        if field in expect:
+            inner = getattr(e, field, f"<no {field}>")
+            if isinstance(inner, BaseException) and expect[field] is not None:
+                inner = _chain_fields(inner, expect[field])
+            actual[field] = inner
+    return actual
+
+
+class _AppendStateRunner:
+    """Runs one append_state case against a session connected to a mock server."""
+
+    def __init__(self, case: dict[str, Any], server: MockServer, client: S2) -> None:
+        self.server = server
+        self.client = client
+        self.producer = case["mode"] == "producer"
+        stream = client.basin("my-basin-1").stream("my-stream")
+        options: dict[str, Any] = {}
+        if "max_unacked_bytes" in case:
+            options["max_unacked_bytes"] = case["max_unacked_bytes"]
+        self.session: Any
+        if self.producer:
+            if "match_seq_num" in case:
+                options["match_seq_num"] = int(case["match_seq_num"])
+            batching = Batching(linger=timedelta(seconds=60))
+            if "max_batch_records" in case:
+                batching.max_records = case["max_batch_records"]
+            if "max_batch_bytes" in case:
+                batching.max_bytes = case["max_batch_bytes"]
+            self.session = stream.producer(batching=batching, **options)
+        else:
+            self.session = stream.append_session(**options)
+        self.request: MockRequest | None = None
+        self.last_conn: Any = None
+        # Requests whose inputs the case asserts on, so must have no others.
+        self.checked: list[MockRequest] = []
+        self.tasks: dict[str, asyncio.Task[Any]] = {}
+        self.tickets: dict[str, Any] = {}
+
+    async def _settled(self, task: asyncio.Task[Any]) -> None:
+        await asyncio.wait((task,), timeout=STEP_TIMEOUT)
+        assert task.done(), "timed out"
+
+    def _check_outcome(self, task: asyncio.Task[Any], expect: Any) -> None:
+        error = task.exception()
+        if expect == "ok" or expect == "accepted":
+            assert error is None, repr(error)
+        elif "error" in expect:
+            assert error is not None, f"expected an error, got {task.result()!r}"
+            assert _chain_fields(error, expect["error"]) == expect["error"]
+        elif "ack" in expect:
+            assert error is None, repr(error)
+            assert _ack_fields(task.result(), expect["ack"]) == expect["ack"]
+        else:
+            assert error is None, repr(error)
+            record_ack = task.result()
+            want = expect["record_ack"]
+            actual: dict[str, Any] = {"seq_num": str(record_ack.seq_num)}
+            if "batch" in want:
+                actual["batch"] = _ack_fields(record_ack.batch, want["batch"])
+            assert actual == want
+
+    def _check_state(self, step: dict[str, Any]) -> None:
+        if "state" in step:
+            assert _state_fields(self.session, step["state"]) == step["state"]
+
+    def _current(self) -> MockRequest:
+        assert self.request is not None, "no current attempt"
+        return self.request
+
+    async def _call(self, step: dict[str, Any], call: Any) -> None:
+        task = asyncio.ensure_future(call)
+        if step.get("pending") or step.get("expect") == "pending":
+            await _spin()
+            assert not task.done(), "expected the call to be waiting"
+            self.tasks[step["id"]] = task
+            return
+        await self._settled(task)
+        self._check_outcome(task, step["expect"])
+        self._check_state(step)
+        if step["op"] == "submit" and task.exception() is None:
+            self.tickets[step["id"]] = task.result()
+
+    async def run(self, step: dict[str, Any]) -> None:
+        op = step["op"]
+        if op == "check":
+            assert _state_fields(self.session, step["expect"]) == step["expect"]
+        elif op == "submit":
+            if self.producer:
+                payload: Any = Record(body=bytes(step["body_len"]))
+            else:
+                payload = AppendInput(
+                    [Record(body=bytes(r["body_len"])) for r in step["records"]],
+                    match_seq_num=(
+                        int(step["match_seq_num"]) if "match_seq_num" in step else None
+                    ),
+                    fencing_token=step.get("fencing_token"),
+                )
+            await self._call(step, self.session.submit(payload))
+        elif op == "flush":
+            await self._call(step, self.session.flush())
+        elif op == "close":
+            await self._call(step, self.session.close())
+        elif op == "await":
+            task = self.tasks.pop(step["id"], None)
+            if task is None:
+                ticket = self.tickets[step["id"]]
+
+                async def outcome() -> Any:
+                    return await ticket
+
+                task = asyncio.ensure_future(outcome())
+            await self._settled(task)
+            self._check_outcome(task, step["expect"])
+            self._check_state(step)
+            if step["expect"] == "accepted":
+                self.tickets[step["id"]] = task.result()
+        elif op == "cancel_submit":
+            task = self.tasks.pop(step["id"])
+            task.cancel()
+            await asyncio.wait((task,))
+            assert task.cancelled()
+        elif op == "abort":
+            self.session.abort()
+        elif op == "client_close":
+            await asyncio.wait_for(self.client.close(), STEP_TIMEOUT)
+        elif op == "expect_request":
+            request = await self.server.next_request()
+            assert request.headers["s2-attempt"] == str(step["attempt"])
+            if step.get("new_connection"):
+                assert request.conn is not self.last_conn
+            self.last_conn = request.conn
+            if "response" in step:
+                request.respond(
+                    step["response"]["status"], error_body(step["response"])
+                )
+            else:
+                request.respond(200)
+                self.request = request
+        elif op == "expect_send":
+            request = self._current()
+            if request not in self.checked:
+                self.checked.append(request)
+            inp = await asyncio.wait_for(request.inputs.get(), STEP_TIMEOUT)
+            assert len(inp.records) == step["record_count"]
+            for field in ("match_seq_num", "fencing_token"):
+                sent = getattr(inp, field) if inp.HasField(field) else None
+                assert (None if sent is None else str(sent)) == step.get(field)
+        elif op == "send_ack":
+            self._current().send_ack(step)
+        elif op == "send_error":
+            self._current().send_error(step)
+        elif op == "send_clean_end":
+            self._current().send(b"", end=True)
+        elif op == "send_truncated_end":
+            self._current().send(b"\x00\x00", end=True)
+        elif op == "send_malformed_frame":
+            self._current().send(
+                frame_message(
+                    Message(b"\xff", terminal=False, compression=Compression.NONE)
+                )
+            )
+        elif op == "disconnect":
+            self._current().conn.abort()
+        elif op == "expect_attempt_closed":
+            await asyncio.wait_for(self._current().closed.wait(), STEP_TIMEOUT)
+        else:
+            pytest.fail(f"unknown step {op}")
+
+    async def finish(self) -> None:
+        await _spin()
+        assert self.server.requests.empty(), "unexpected extra request"
+        for request in self.checked:
+            assert request.inputs.empty(), "unexpected extra AppendInput"
+
+
+async def _spin() -> None:
+    """Let everything that can run without the server's next step do so."""
+    await asyncio.sleep(0.05)
 
 
 @pytest.mark.parametrize("case", vector_params("append_state"))
-def test_append_state(case: dict[str, Any]) -> None:
-    pytest.fail(_PENDING.format("a scripted mock server and the A9 state accessors"))
+async def test_append_state(case: dict[str, Any]) -> None:
+    steps = case["steps"]
+    if isinstance(steps, dict):
+        steps = steps["if_representable"]
+    async with MockServer() as server:
+        if case.get("connect_error"):
+            await server.refuse_connections()
+        endpoint = f"http://127.0.0.1:{server.port}"
+        client = S2(
+            "token",
+            endpoints=Endpoints(account=endpoint, basin=endpoint),
+            retry=Retry(
+                max_attempts=case.get("max_attempts", 3),
+                min_base_delay=timedelta(0),
+                max_base_delay=timedelta(0),
+                append_retry_policy=AppendRetryPolicy(
+                    case.get("append_retry_policy", "all").replace("_", "-")
+                ),
+            ),
+        )
+        try:
+            runner = _AppendStateRunner(case, server, client)
+            for i, step in enumerate(steps):
+                try:
+                    await runner.run(step)
+                except (AssertionError, asyncio.TimeoutError) as e:
+                    raise AssertionError(f"step {i} {step}: {e!r}") from e
+            await runner.finish()
+        finally:
+            runner.session.abort()
+            await client.close()
 
 
 @pytest.mark.parametrize("case", vector_params("read_state"))

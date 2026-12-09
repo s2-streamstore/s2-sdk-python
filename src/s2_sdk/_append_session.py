@@ -1,22 +1,48 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
-from typing import AsyncIterable, NamedTuple, Self
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import suppress
+from enum import Enum, auto
+from itertools import islice
+from typing import TYPE_CHECKING, Self
 
-from s2_sdk._client import HttpClient
+from google.protobuf.message import DecodeError
+
+import s2_sdk._generated.s2.v1.s2_pb2 as pb
+from s2_sdk._client import HttpClient, StreamingResponse
 from s2_sdk._exceptions import (
     AbortedError,
+    ConnectionLostError,
+    IndefiniteAppendError,
+    ProtocolError,
     S2Error,
     SessionClosedError,
+    TimeoutError,
     fallible,
     normalize_exception,
     set_and_retrieve_future_exception,
 )
-from s2_sdk._s2s._append_session import run_append_session
+from s2_sdk._mappers import (
+    append_input_to_proto,
+    stream_config_header,
+    validated_append_ack,
+)
+from s2_sdk._retrier import (
+    AdvisedReconnectLimiter,
+    compute_backoff,
+    requires_reconnect,
+)
+from s2_sdk._s2s import _stream_records_path
+from s2_sdk._s2s._protocol import Message, frame_message, maybe_compress, read_messages
 from s2_sdk._types import (
+    _S2_ENCRYPTION_KEY_HEADER,
+    _S2_STREAM_CONFIG_HEADER,
     AppendAck,
     AppendInput,
+    AppendRetryPolicy,
     Compression,
     Retry,
     StreamConfig,
@@ -24,19 +50,82 @@ from s2_sdk._types import (
 )
 from s2_sdk._validators import validate_append_input
 
+if TYPE_CHECKING:
+    from s2_sdk._producer import Producer
 
-class _UnackedBatch(NamedTuple):
-    ack_fut: asyncio.Future[AppendAck]
-    metered_bytes: int
+logger = logging.getLogger(__name__)
+
+# How long a request stays open with nothing pending.
+_IDLE_TIMEOUT = 90.0
+
+
+class _State(Enum):
+    OPEN = auto()
+    CLOSING = auto()
+    CLOSED = auto()
+
+
+class _Batch:
+    __slots__ = (
+        "encoded",
+        "fut",
+        "match_seq_num",
+        "maybe_appended",
+        "metered_bytes",
+        "num_records",
+        "on_settle",
+    )
+
+    def __init__(
+        self,
+        encoded: bytes,
+        num_records: int,
+        metered_bytes: int,
+        match_seq_num: int | None,
+        on_settle: Callable[[AppendAck | S2Error], None] | None,
+    ) -> None:
+        self.encoded = encoded
+        self.num_records = num_records
+        self.metered_bytes = metered_bytes
+        self.match_seq_num = match_seq_num
+        self.on_settle = on_settle
+        self.fut: asyncio.Future[AppendAck] = asyncio.get_running_loop().create_future()
+        # Sent during an attempt that ended with an indefinite error.
+        self.maybe_appended = False
+
+    def settle(self, outcome: AppendAck | S2Error) -> None:
+        if self.on_settle is not None:
+            self.on_settle(outcome)
+        if isinstance(outcome, S2Error):
+            set_and_retrieve_future_exception(self.fut, outcome)
+        else:
+            self.fut.set_result(outcome)
+
+
+class _Attempt:
+    __slots__ = ("advised", "ended", "progress", "retired")
+
+    def __init__(self) -> None:
+        # Ended: nothing more is sent on this request.
+        self.ended = False
+        # Acting on reconnect advice: no further batch starts on this request.
+        self.advised = False
+        # Received at least one ack.
+        self.progress = False
+        self.retired = False
 
 
 class AppendSession:
     """Session for high-throughput appending with backpressure control.
 
     Supports pipelining multiple :class:`AppendInput`\\ s while preserving
-    submission order.
+    submission order. The session sends batches, handles acknowledgements and
+    retries on its own, whether or not anything is awaiting it. No request is
+    open until the first batch is submitted, or while the session has been idle
+    for a while.
 
-    Use it as an async context manager, or call :meth:`close` explicitly to close the session.
+    Use it as an async context manager, or call :meth:`close` explicitly to
+    wait for everything submitted to be appended.
 
     Caution:
         Returned by :meth:`S2Stream.append_session`. Do not instantiate directly.
@@ -44,19 +133,33 @@ class AppendSession:
 
     __slots__ = (
         "__weakref__",
-        "_aborted",
-        "_closed",
+        "_acked_batches",
+        "_attempt",
         "_client",
         "_compression",
-        "_error",
+        "_done",
+        "_driver",
         "_encryption_key",
-        "_permits",
-        "_input_queue",
+        "_failure",
+        "_idle_since",
+        "_last_ack",
+        "_lost",
+        "_max_unacked_bytes",
+        "_name",
+        "_oldest_since",
+        "_owner",
+        "_pending",
+        "_read_wake",
+        "_reconnect_limiter",
+        "_retries",
         "_retry",
+        "_send_wake",
+        "_sent",
+        "_state",
         "_stream_config",
         "_stream_name",
-        "_task",
-        "_unacked",
+        "_unacked_bytes",
+        "_waiters",
     )
 
     def __init__(
@@ -66,7 +169,6 @@ class AppendSession:
         retry: Retry,
         compression: Compression,
         max_unacked_bytes: int,
-        max_unacked_batches: int | None,
         encryption_key: str | None = None,
         stream_config: StreamConfig | None = None,
     ) -> None:
@@ -76,119 +178,459 @@ class AppendSession:
         self._compression = compression
         self._encryption_key = encryption_key
         self._stream_config = stream_config
-        self._permits = _AppendPermits(max_unacked_bytes, max_unacked_batches)
+        self._max_unacked_bytes = max_unacked_bytes
+        self._name = "AppendSession"
+        self._owner: Producer | None = None
 
-        self._input_queue: asyncio.Queue[AppendInput | None] = asyncio.Queue()
-        self._unacked: deque[_UnackedBatch] = deque()
-        self._closed = False
-        self._aborted = False
-        self._error: BaseException | None = None
+        self._state = _State.OPEN
+        self._failure: S2Error | None = None
+        self._done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        # Accepted batches without an outcome, in acceptance order. The first
+        # `_sent` of them were handed to the current attempt's request.
+        self._pending: deque[_Batch] = deque()
+        self._sent = 0
+        self._unacked_bytes = 0
+        self._acked_batches = 0
+        self._last_ack: AppendAck | None = None
+        # Closed with accepted work that was never acknowledged.
+        self._lost = False
+        self._waiters: deque[tuple[asyncio.Future[None], int]] = deque()
+
+        self._driver: asyncio.Task[None] | None = None
+        self._attempt = _Attempt()
+        self._retries = 0
+        self._reconnect_limiter = AdvisedReconnectLimiter()
+        self._send_wake = asyncio.Event()
+        self._read_wake: asyncio.Future[None] | None = None
+        self._oldest_since = 0.0
+        self._idle_since = 0.0
 
         client._pool.register_session(self)
-        self._task = asyncio.get_running_loop().create_task(self._run())
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the session accepts new batches. ``False`` once :meth:`close`
+        is called or the session has closed."""
+        return self._state is _State.OPEN
+
+    @property
+    def unacked_bytes(self) -> int:
+        """Metered bytes held against ``max_unacked_bytes``."""
+        return self._unacked_bytes
+
+    @property
+    def unacked_batches(self) -> int:
+        """Number of accepted batches that have no outcome yet."""
+        return len(self._pending)
+
+    @property
+    def acked_batches(self) -> int:
+        """Number of batches acknowledged so far."""
+        return self._acked_batches
+
+    @property
+    def last_ack(self) -> AppendAck | None:
+        """The most recent acknowledgement, or ``None`` before the first one."""
+        return self._last_ack
 
     @fallible
     async def submit(self, inp: AppendInput) -> BatchSubmitTicket:
         """Submit a batch of records for appending.
 
-        Waits when backpressure limits are reached.
+        Waits when backpressure limits are reached. Returns once the batch is
+        accepted; await the ticket for the acknowledgement.
+
+        Raises:
+            SessionClosedError: The session is closing or closed. Nothing was
+                accepted.
         """
-        self._check_ready()
-        batch_bytes = metered_bytes(inp.records)
-        validate_append_input(inp, batch_bytes)
+        self._check_open()
+        nbytes = metered_bytes(inp.records)
+        validate_append_input(inp, nbytes)
+        encoded = _encode_input(inp, self._compression)
+        await self._reserve(nbytes)
+        batch = self._accept(encoded, len(inp.records), nbytes, inp.match_seq_num)
+        return BatchSubmitTicket(batch.fut)
 
-        await self._permits.acquire(batch_bytes)
-        # Re-check after potentially waiting on backpressure.
-        try:
-            self._check_ready()
-        except BaseException:
-            self._permits.release(batch_bytes)
-            raise
+    @fallible
+    async def flush(self) -> None:
+        """Wait for every batch submitted before this call to be acknowledged.
 
-        ack_fut: asyncio.Future[AppendAck] = asyncio.get_running_loop().create_future()
-        self._unacked.append(_UnackedBatch(ack_fut, batch_bytes))
-        await self._input_queue.put(inp)
-        return BatchSubmitTicket(ack_fut)
+        Raises:
+            S2Error: The session's failure, if one of those batches was not
+                acknowledged.
+        """
+        await self._flush()
 
-    def _check_ready(self) -> None:
-        if self._closed:
-            failure = self._error if isinstance(self._error, S2Error) else None
-            raise SessionClosedError("AppendSession is closed", failure)
-        if self._error is not None:
-            raise self._error
+    async def _flush(self) -> None:
+        if self._pending:
+            fut = self._pending[-1].fut
+            await asyncio.wait((fut,))
+            if fut.exception() is None:
+                return
+        if self._lost and self._failure is not None:
+            raise self._failure
 
     @fallible
     async def close(self) -> None:
-        """Close the session and wait for all submitted batches to be appended."""
-        if not self._closed:
-            self._closed = True
-            await self._input_queue.put(None)
-        await self._task
-        if self._error is not None:
-            raise self._error
+        """Stop accepting batches and wait for all submitted batches to be
+        appended.
+
+        Raises:
+            S2Error: The session's failure, if it did not close cleanly. Every
+                call reports the same result.
+        """
+        if self._state is _State.OPEN:
+            self._state = _State.CLOSING
+            self._fail_waiters()
+            if not self._pending:
+                self._close(None)
+        await asyncio.shield(self._done)
+        if self._failure is not None:
+            raise self._failure
+
+    def abort(self) -> None:
+        """Close the session immediately, without waiting for pending batches.
+
+        Pending batches that were sent fail with :class:`AbortedError`, since
+        they may still be appended; the rest fail with
+        :class:`SessionClosedError`. Has no effect on a closed session.
+        """
+        self._abort(None)
+
+    def _abort(self, cause: BaseException | None = None) -> None:
+        if self._state is _State.CLOSED:
+            return
+        for batch in islice(self._pending, self._sent):
+            batch.maybe_appended = True
+        error = AbortedError(f"{self._name} was aborted")
+        error.__cause__ = cause
+        lingering = self._owner is not None and self._owner._has_lingering()
+        self._close(error if self._pending or lingering else None, error)
 
     async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
-        await self.close()
+        if exc_val is not None and not isinstance(exc_val, Exception):
+            self._abort(exc_val)
+            return False
+        try:
+            await self.close()
+        except asyncio.CancelledError as e:
+            self._abort(e)
+            raise
+        except S2Error:
+            # The body's own exception wins; tickets and close() still report
+            # the session's failure.
+            if exc_val is None:
+                raise
         return False
+
+    def _check_open(self) -> None:
+        if self._state is not _State.OPEN:
+            raise SessionClosedError(f"{self._name} is closed", self._failure)
+
+    async def _reserve(self, nbytes: int) -> None:
+        """Take ``nbytes`` of capacity, waiting in FIFO order for it."""
+        if (
+            not self._waiters
+            and self._unacked_bytes + nbytes <= self._max_unacked_bytes
+        ):
+            self._unacked_bytes += nbytes
+            return
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        waiter = (fut, nbytes)
+        self._waiters.append(waiter)
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if fut.done() and not fut.cancelled() and fut.exception() is None:
+                # Granted, but the caller is gone.
+                self._release(nbytes)
+            else:
+                with suppress(ValueError):
+                    self._waiters.remove(waiter)
+                self._grant()
+            raise
+        if self._state is not _State.OPEN:
+            self._release(nbytes)
+            self._check_open()
+
+    def _release(self, nbytes: int) -> None:
+        if self._state is not _State.CLOSED:
+            self._unacked_bytes -= nbytes
+            self._grant()
+
+    def _grant(self) -> None:
+        while self._waiters:
+            fut, nbytes = self._waiters[0]
+            if not fut.done():
+                if self._unacked_bytes + nbytes > self._max_unacked_bytes:
+                    return
+                self._unacked_bytes += nbytes
+                fut.set_result(None)
+            self._waiters.popleft()
+
+    def _fail_waiters(self) -> None:
+        waiters = tuple(self._waiters)
+        self._waiters.clear()
+        for fut, _ in waiters:
+            set_and_retrieve_future_exception(
+                fut, SessionClosedError(f"{self._name} is closed", self._failure)
+            )
+
+    def _accept(
+        self,
+        encoded: bytes,
+        num_records: int,
+        nbytes: int,
+        match_seq_num: int | None,
+        on_settle: Callable[[AppendAck | S2Error], None] | None = None,
+    ) -> _Batch:
+        """Queue a batch whose capacity is already reserved."""
+        batch = _Batch(encoded, num_records, nbytes, match_seq_num, on_settle)
+        self._pending.append(batch)
+        if len(self._pending) == 1:
+            self._oldest_since = asyncio.get_running_loop().time()
+            if self._read_wake is not None and not self._read_wake.done():
+                self._read_wake.set_result(None)
+        if self._driver is None:
+            self._driver = asyncio.get_running_loop().create_task(self._run())
+        else:
+            self._send_wake.set()
+        return batch
+
+    def _close(self, failure: S2Error | None, error: S2Error | None = None) -> None:
+        """Close with ``failure``. ``error`` is what ended the last attempt, and
+        decides the outcome of each pending batch."""
+        batches = tuple(self._pending)
+        self._pending.clear()
+        self._sent = 0
+        self._unacked_bytes = 0
+        self._state = _State.CLOSED
+        self._failure = failure
+        self._lost = bool(batches)
+        if self._owner is not None and self._owner._session_closed(failure):
+            self._lost = True
+        for i, batch in enumerate(batches):
+            assert error is not None and failure is not None
+            if batch.maybe_appended:
+                outcome = failure if error.has_no_side_effects else error
+            elif i == 0 and error.has_no_side_effects:
+                outcome = error
+            else:
+                outcome = SessionClosedError(f"{self._name} is closed", failure)
+            batch.settle(outcome)
+        self._fail_waiters()
+        self._done.set_result(None)
+        driver = self._driver
+        if driver is not None and driver is not asyncio.current_task():
+            driver.cancel()
+
+    def _fail(self, error: S2Error) -> None:
+        failure = error
+        if error.has_no_side_effects and any(b.maybe_appended for b in self._pending):
+            failure = IndefiniteAppendError(error)
+        self._close(failure, error)
 
     async def _run(self) -> None:
         try:
-            async for ack in run_append_session(
-                self._client,
-                self._stream_name,
-                self._inputs(),
-                retry=self._retry,
-                compression=self._compression,
-                ack_timeout=self._client._request_timeout,
-                encryption_key=self._encryption_key,
-                stream_config=self._stream_config,
-            ):
-                unacked = self._unacked.popleft()
-                self._permits.release(unacked.metered_bytes)
-                if not unacked.ack_fut.done():
-                    unacked.ack_fut.set_result(ack)
-        except BaseException as e:
-            if not self._aborted:
-                self._fail_all(e)
+            while self._pending and self._state is not _State.CLOSED:
+                try:
+                    await self._run_attempt(self._retries + 1)
+                except Exception as e:
+                    if self._state is _State.CLOSED:
+                        return
+                    if not await self._handle_attempt_error(normalize_exception(e)):
+                        return
+                else:
+                    self._sent = 0
+        finally:
+            if self._driver is asyncio.current_task():
+                self._driver = None
 
-    def _abort(self) -> None:
-        """Close immediately. Pending batches, and the session, fail with
-        :class:`AbortedError`; with nothing pending the session closes cleanly."""
-        if self._aborted or self._task.done():
-            return
-        self._aborted = True
-        self._closed = True
-        if self._unacked:
-            self._fail_all(AbortedError("AppendSession was aborted"))
-        self._task.cancel()
+    async def _handle_attempt_error(self, error: S2Error) -> bool:
+        """Whether the session continues after an attempt ended with ``error``."""
+        attempt = self._attempt
+        sent = self._sent
+        self._sent = 0
+        if (
+            attempt.progress
+            and sent == 0
+            and not isinstance(error, (ProtocolError, TimeoutError))
+        ):
+            # Nothing was in flight on a request that had been working, so
+            # there is nothing to fail: the next batch opens a new request.
+            logger.debug("append session request ended while idle: error=%s", error)
+            return True
 
-    async def _inputs(self) -> AsyncIterable[AppendInput]:
-        while True:
-            item = await self._input_queue.get()
-            if item is None:
-                return
-            yield item
+        if sent == 0 and isinstance(error, ConnectionLostError):
+            error._unprocessed = True
+        definite = error.has_no_side_effects
+        if not definite:
+            for batch in islice(self._pending, sent):
+                batch.maybe_appended = True
 
-    def _fail_all(self, e: BaseException) -> None:
-        e = normalize_exception(e)
-        self._error = e
-        for unacked in self._unacked:
-            self._permits.release(unacked.metered_bytes)
-            set_and_retrieve_future_exception(unacked.ack_fut, e)
-        self._unacked.clear()
-        # Drain queue
-        while not self._input_queue.empty():
+        safe = (
+            self._retry.append_retry_policy == AppendRetryPolicy.ALL
+            or definite
+            or sent == 0
+        )
+        # A planned move off a draining server costs no retry if the request
+        # had been working.
+        planned = requires_reconnect(error) and attempt.progress
+        if not (
+            error.is_retryable
+            and safe
+            and (planned or self._retries < self._retry._max_retries())
+        ):
+            logger.debug("not retrying append session: error=%s", error)
+            self._fail(error)
+            return False
+        if planned:
+            logger.debug("reconnecting append session while server drains")
+            return True
+        backoff = compute_backoff(
+            self._retries,
+            min_base_delay=self._retry.min_base_delay.total_seconds(),
+            max_base_delay=self._retry.max_base_delay.total_seconds(),
+        )
+        retry_after = getattr(error, "_retry_after", None)
+        if retry_after is not None:
+            backoff = max(backoff, retry_after)
+        logger.debug(
+            "retrying append session: error=%s backoff=%.3fs retries_remaining=%d",
+            error,
+            backoff,
+            self._retry._max_retries() - self._retries - 1,
+        )
+        await asyncio.sleep(backoff)
+        self._retries += 1
+        return True
+
+    async def _run_attempt(self, number: int) -> None:
+        """Run one request. Returns when it is handed over or closed for being
+        idle, or when the session closes; raises when it fails."""
+        attempt = self._attempt = _Attempt()
+        headers = {"content-type": "s2s/proto", "accept": "s2s/proto"}
+        if self._encryption_key is not None:
+            headers[_S2_ENCRYPTION_KEY_HEADER] = self._encryption_key
+        if self._stream_config is not None:
+            headers[_S2_STREAM_CONFIG_HEADER] = stream_config_header(
+                self._stream_config
+            )
+        loop = asyncio.get_running_loop()
+        ack_timeout = self._client._request_timeout
+        async with self._client.streaming_request(
+            "POST",
+            _stream_records_path(self._stream_name),
+            headers=headers,
+            content=self._body(attempt),
+            attempt=number,
+        ) as response:
+            if response.status_code != 200:
+                if 200 <= response.status_code < 300:
+                    raise ProtocolError(
+                        f"Append session got unexpected status {response.status_code}"
+                    )
+                await response.raise_error()
+
+            started = loop.time()
+            messages = read_messages(response.aiter_bytes())
+            next_message: asyncio.Task[Message | None] | None = None
             try:
-                self._input_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+                while self._state is not _State.CLOSED:
+                    if attempt.advised and self._sent == 0:
+                        logger.debug("reconnecting append session on server advice")
+                        return
+                    if self._pending:
+                        deadline = max(self._oldest_since, started) + ack_timeout
+                    else:
+                        deadline = max(self._idle_since, started) + _IDLE_TIMEOUT
+                    if next_message is None:
+                        next_message = loop.create_task(_next_message(messages))
+                    wake = self._read_wake = loop.create_future()
+                    try:
+                        await asyncio.wait(
+                            (next_message, wake),
+                            timeout=max(0.0, deadline - loop.time()),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        self._read_wake = None
+                    if next_message.done():
+                        message = next_message.result()
+                        next_message = None
+                        if message is None:
+                            raise ConnectionLostError("Append session response ended")
+                        self._handle_ack(message, attempt, response)
+                    elif not wake.done():
+                        if self._pending:
+                            raise TimeoutError("Append session ack timeout")
+                        return
+            finally:
+                attempt.ended = True
+                if next_message is not None:
+                    next_message.cancel()
+                    await asyncio.gather(next_message, return_exceptions=True)
+
+    def _handle_ack(
+        self, message: Message, attempt: _Attempt, response: StreamingResponse
+    ) -> None:
+        proto = pb.AppendAck()
+        try:
+            proto.ParseFromString(message.body)
+        except DecodeError as e:
+            raise ProtocolError(f"Append session ack could not be decoded: {e}") from e
+        if self._sent == 0:
+            raise ProtocolError("Invalid ack: no batch in flight")
+        batch = self._pending[0]
+        ack = validated_append_ack(
+            proto, batch.num_records, batch.match_seq_num, self._last_ack
+        )
+
+        self._pending.popleft()
+        self._sent -= 1
+        self._acked_batches += 1
+        self._last_ack = ack
+        self._retries = 0
+        attempt.progress = True
+        self._oldest_since = self._idle_since = asyncio.get_running_loop().time()
+        self._unacked_bytes -= batch.metered_bytes
+        batch.settle(ack)
+        self._grant()
+
+        if message.reconnect_advised and not attempt.retired:
+            attempt.retired = True
+            response.retire_connection()
+            if self._reconnect_limiter.try_acquire_advised_reconnect():
+                attempt.advised = True
+                self._send_wake.set()
+        if self._state is _State.CLOSING and not self._pending:
+            self._close(None)
+
+    async def _body(self, attempt: _Attempt) -> AsyncGenerator[bytes]:
+        """The request body: every pending batch, oldest first, as it arrives."""
+        while True:
+            while not (attempt.advised or attempt.ended) and self._sent < len(
+                self._pending
+            ):
+                batch = self._pending[self._sent]
+                self._sent += 1
+                yield batch.encoded
+            if attempt.advised or attempt.ended:
+                return
+            self._send_wake.clear()
+            await self._send_wake.wait()
 
 
 class BatchSubmitTicket:
-    """Awaitable that resolves to an :class:`AppendAck` once the batch is appended."""
+    """Awaitable that resolves to an :class:`AppendAck` once the batch is appended.
+
+    Awaiting it again gives the same outcome.
+    """
 
     __slots__ = ("_ack_fut",)
 
@@ -196,50 +638,16 @@ class BatchSubmitTicket:
         self._ack_fut = ack_fut
 
     def __await__(self):
-        return self._ack_fut.__await__()
+        # Shielded, so canceling one wait leaves the outcome for the next.
+        return asyncio.shield(self._ack_fut).__await__()
 
 
-class _Semaphore:
-    __slots__ = ("_event", "_lock", "_value")
-
-    def __init__(self, value: int) -> None:
-        self._value = value
-        self._event = asyncio.Event()
-        self._event.set()
-        self._lock = asyncio.Lock()
-
-    async def acquire(self, n: int) -> None:
-        while True:
-            async with self._lock:
-                if self._value >= n:
-                    self._value -= n
-                    return
-                self._event.clear()
-            await self._event.wait()
-
-    def release(self, n: int) -> None:
-        self._value += n
-        self._event.set()
+async def _next_message(messages: AsyncIterator[Message]) -> Message | None:
+    return await anext(messages, None)
 
 
-class _AppendPermits:
-    __slots__ = ("_bytes", "_count")
-
-    def __init__(self, max_bytes: int, max_count: int | None = None) -> None:
-        self._bytes = _Semaphore(max_bytes)
-        self._count = _Semaphore(max_count) if max_count is not None else None
-
-    async def acquire(self, n_bytes: int) -> None:
-        if self._count is not None:
-            await self._count.acquire(1)
-        try:
-            await self._bytes.acquire(n_bytes)
-        except BaseException:
-            if self._count is not None:
-                self._count.release(1)
-            raise
-
-    def release(self, n_bytes: int) -> None:
-        self._bytes.release(n_bytes)
-        if self._count is not None:
-            self._count.release(1)
+def _encode_input(inp: AppendInput, compression: Compression) -> bytes:
+    proto = append_input_to_proto(inp)
+    body = proto.SerializeToString()
+    body, compression = maybe_compress(body, compression)
+    return frame_message(Message(body, terminal=False, compression=compression))
