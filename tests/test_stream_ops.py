@@ -837,8 +837,10 @@ class TestAutoCreateStreamConfig:
                 await ticket
         elif operation == "producer":
             async with stream.producer() as producer:
-                ticket = await producer.submit(AppendRecord(body=b"auto-created"))
-                await ticket
+                record_ticket = await producer.submit(
+                    AppendRecord(body=b"auto-created")
+                )
+                await record_ticket
         elif operation == "read":
             batch = await stream.read(
                 start=SeqNum(0),

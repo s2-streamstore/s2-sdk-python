@@ -1,5 +1,6 @@
 import builtins
 import json
+from typing import Any
 
 import pytest
 
@@ -137,3 +138,17 @@ def test_session_closed_error() -> None:
 
     clean = s2_sdk.SessionClosedError("AppendSession is closed")
     assert clean.failure is None and clean.__cause__ is None
+
+
+async def test_call_with_bad_arguments_raises_type_error() -> None:
+    s2: Any = s2_sdk.S2("token")
+    try:
+        with pytest.raises(TypeError, match="ignore_not_found"):
+            await s2.delete_basin("my-basin", ignore_not_found=True)
+        with pytest.raises(TypeError, match="nope"):
+            s2.basin("my-basin", nope=1)
+        with pytest.raises(TypeError, match="nope"):
+            async for _ in s2.list_all_basins(nope=1):
+                pass
+    finally:
+        await s2.close()

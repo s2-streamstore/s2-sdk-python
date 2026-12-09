@@ -19,6 +19,7 @@
 - [PyPI](https://pypi.org/project/s2-sdk/)
 - [Documentation](https://s2-sdk.readthedocs.io/)
 - [GitHub](https://github.com/s2-streamstore/s2-sdk-python)
+- [Migration guide](https://github.com/s2-streamstore/s2-sdk-python/blob/main/MIGRATION.md) for upgrading from an earlier version
 
 ## SDK specification
 
