@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import functools
 import json as json_lib
 import logging
 import os
@@ -377,18 +378,16 @@ class ConnectionPool:
         "_closed",
         "_sessions",
         "_connect_timeout",
-        "_checkout_new_conn_tasks",
         "_hosts",
-        "_host_locks",
+        "_dials",
         "_reaper_task",
         "_ssl_context",
     )
 
     def __init__(self, connect_timeout: float) -> None:
         self._connect_timeout = connect_timeout
-        self._checkout_new_conn_tasks: set[asyncio.Task[_Checkout]] = set()
         self._hosts: dict[str, list[_PooledConnection]] = {}
-        self._host_locks: dict[str, asyncio.Lock] = {}
+        self._dials: dict[str, list[_Dial]] = {}
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
         self._calls: set[_Call] = set()
@@ -397,33 +396,65 @@ class ConnectionPool:
         self._ssl_context.set_alpn_protocols(["h2"])
 
     async def checkout(self, base_url: str) -> _Checkout:
-        if self._closed:
-            raise ClientClosedError("Client is closed")
-
-        self._ensure_reaper()
-
-        checkout = self._try_checkout(base_url)
-        if checkout is not None:
-            return checkout
-
-        lock = self._host_locks.get(base_url)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._host_locks[base_url] = lock
-
-        async with lock:
+        while True:
             if self._closed:
                 raise ClientClosedError("Client is closed")
+
+            self._ensure_reaper()
+
             checkout = self._try_checkout(base_url)
             if checkout is not None:
                 return checkout
 
-            checkout_task = asyncio.create_task(self._checkout_new_conn(base_url))
-            self._checkout_new_conn_tasks.add(checkout_task)
-            checkout_task.add_done_callback(self._checkout_new_conn_tasks.discard)
-            return await checkout_task
+            # Callers share a dial up to the requests its connection can
+            # carry; the rest dial further connections at the same time.
+            dials = self._dials.setdefault(base_url, [])
+            dial = next(
+                (d for d in dials if d.joined < DEFAULT_MAX_STREAMS_PER_CONN), None
+            )
+            if dial is None:
+                dial = _Dial(asyncio.create_task(self._dial(base_url)))
+                dials.append(dial)
+                dial.task.add_done_callback(
+                    functools.partial(self._dial_done, base_url, dial)
+                )
+            dial.joined += 1
+            dial.waiting += 1
+            try:
+                pc = await asyncio.shield(dial.task)
+            except asyncio.CancelledError:
+                if self._closed and dial.task.cancelled():
+                    raise ClientClosedError("Client is closed") from None
+                raise
+            finally:
+                dial.waiting -= 1
+                if dial.waiting == 0 and not dial.task.done():
+                    dial.task.cancel()
 
-    async def _checkout_new_conn(self, base_url: str) -> _Checkout:
+            conn = pc._conn
+            if not pc.is_retired and conn.is_available:
+                if conn.open_stream_count < conn.max_concurrent_streams:
+                    return _Checkout(pc, conn.reserve_stream())
+            elif not pc.is_retired and conn.open_stream_count == 0:
+                # Fail rather than dial in a loop against a peer that drops
+                # each new connection.
+                raise ConnectError(
+                    f"Connection to {base_url} closed before a request could be sent"
+                )
+
+    def _dial_done(
+        self, base_url: str, dial: _Dial, _task: asyncio.Task[_PooledConnection]
+    ) -> None:
+        dials = self._dials.get(base_url)
+        if dials is not None:
+            dials.remove(dial)
+            if not dials:
+                del self._dials[base_url]
+        if not dial.task.cancelled():
+            # Every waiter may have left; the failure is theirs to report.
+            dial.task.exception()
+
+    async def _dial(self, base_url: str) -> _PooledConnection:
         scheme, host, port = _origin(base_url)
         use_ssl = self._ssl_context if scheme == "https" else None
         conn = Connection(
@@ -465,10 +496,10 @@ class ConnectionPool:
                 raise ClientClosedError("Client is closed")
 
             pc = _PooledConnection(conn)
-            state = conn.reserve_stream()
+            pc.touch_idle()
             self._hosts.setdefault(base_url, []).append(pc)
             owned_by_pool = True
-            return _Checkout(pc, state)
+            return pc
         finally:
             if not owned_by_pool:
                 await conn.close()
@@ -512,9 +543,6 @@ class ConnectionPool:
                     empty_hosts.append(base_url)
             for base_url in empty_hosts:
                 self._hosts.pop(base_url, None)
-                lock = self._host_locks.get(base_url)
-                if lock is not None and not lock.locked():
-                    self._host_locks.pop(base_url, None)
 
     def check_open(self) -> None:
         if self._closed:
@@ -541,17 +569,15 @@ class ConnectionPool:
             self._reaper_task.cancel()
             await asyncio.gather(self._reaper_task, return_exceptions=True)
 
-        checkout_tasks = tuple(self._checkout_new_conn_tasks)
-        for task in checkout_tasks:
-            if not task.cancelling():
-                task.cancel()
-        await asyncio.gather(*checkout_tasks, return_exceptions=True)
+        dial_tasks = [dial.task for dials in self._dials.values() for dial in dials]
+        for task in dial_tasks:
+            task.cancel()
+        await asyncio.gather(*dial_tasks, return_exceptions=True)
 
         for conns in tuple(self._hosts.values()):
             for pc in conns:
                 await pc.close()
         self._hosts.clear()
-        self._host_locks.clear()
 
 
 def _on_reaper_done(task: asyncio.Task[None]) -> None:
@@ -1007,7 +1033,7 @@ class Connection:
         advertised = self._h2.remote_settings.max_concurrent_streams
         if advertised is None:
             return DEFAULT_MAX_STREAMS_PER_CONN
-        return int(advertised)
+        return min(DEFAULT_MAX_STREAMS_PER_CONN, int(advertised))
 
     @property
     def open_stream_count(self) -> int:
@@ -1257,6 +1283,18 @@ def _raise_response_error(response: Response) -> Never:
     error = server_error(response.status_code, response.content)
     error._retry_after = _parse_retry_after_ms(response.headers)
     raise error
+
+
+class _Dial:
+    """A connection being established, and the checkouts waiting for it."""
+
+    __slots__ = ("joined", "task", "waiting")
+
+    def __init__(self, task: asyncio.Task[_PooledConnection]) -> None:
+        self.task = task
+        # Checkouts that ever joined, and those still waiting.
+        self.joined = 0
+        self.waiting = 0
 
 
 class _Checkout(NamedTuple):
