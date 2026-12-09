@@ -86,3 +86,17 @@ def test_access_token_id_rejects_too_long():
 def test_access_token_id_rejects_nul_byte():
     with pytest.raises(ValidationError):
         validate_access_token_id("a\0b")
+
+
+@pytest.mark.parametrize("limit", [-1, 1001, "5", None, 1.5, True])
+async def test_list_rejects_a_limit_that_is_not_an_integer_from_0_to_1000(limit):
+    from s2_sdk import S2
+
+    async with S2("token") as s2:
+        for call in (
+            s2.list_basins,
+            s2.list_access_tokens,
+            s2.basin("my-basin-1").list_streams,
+        ):
+            with pytest.raises(ValidationError, match="limit"):
+                await call(limit=limit)

@@ -355,7 +355,7 @@ class S2:
         Args:
             prefix: Filter to basins whose name starts with this prefix.
             start_after: List basins whose name is lexicographically after this value.
-            limit: Maximum number of basins to return per page. Capped at 1000.
+            limit: Maximum number of basins to return per page, at most 1000.
 
         Returns:
             A page of :class:`BasinInfo`.
@@ -363,6 +363,7 @@ class S2:
         Tip:
             See :meth:`list_all_basins` for automatic pagination.
         """
+        types._check_int("limit", limit, hi=1000)
         params: dict[str, Any] = {}
         if prefix:
             params["prefix"] = prefix
@@ -571,7 +572,7 @@ class S2:
                 Must not contain NUL bytes.
             start_after: List tokens whose ID is lexicographically after this value.
                 Must not contain NUL bytes.
-            limit: Maximum number of tokens to return per page. Capped at 1000.
+            limit: Maximum number of tokens to return per page, at most 1000.
 
         Returns:
             A page of :class:`AccessTokenInfo`.
@@ -579,6 +580,7 @@ class S2:
         Tip:
             See :meth:`list_all_access_tokens` for automatic pagination.
         """
+        types._check_int("limit", limit, hi=1000)
         params: dict[str, Any] = {}
         if prefix:
             params["prefix"] = prefix
@@ -657,7 +659,7 @@ class S2:
         Args:
             prefix: Filter to policies whose slug starts with this prefix.
             start_after: List policies whose slug is lexicographically after this value.
-            limit: Maximum number of policies to return per page. Capped at 1000.
+            limit: Maximum number of policies to return per page, at most 1000.
 
         Returns:
             A page of :class:`NetworkPolicyInfo`.
@@ -665,6 +667,7 @@ class S2:
         Tip:
             See :meth:`list_all_network_policies` for automatic pagination.
         """
+        types._check_int("limit", limit, hi=1000)
         params: dict[str, Any] = {}
         if prefix:
             params["prefix"] = prefix
@@ -1063,7 +1066,7 @@ class S2Basin:
                 Must not contain NUL bytes.
             start_after: List streams whose name is lexicographically after this value.
                 Must not contain NUL bytes.
-            limit: Maximum number of streams to return per page. Capped at 1000.
+            limit: Maximum number of streams to return per page, at most 1000.
 
         Returns:
             A page of :class:`StreamInfo`.
@@ -1071,6 +1074,7 @@ class S2Basin:
         Tip:
             See :meth:`list_all_streams` for automatic pagination.
         """
+        types._check_int("limit", limit, hi=1000)
         params: dict[str, Any] = {}
         if prefix:
             params["prefix"] = prefix
