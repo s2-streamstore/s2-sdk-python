@@ -122,7 +122,6 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         "_reconnect_limiter",
         "_remaining_bytes",
         "_remaining_count",
-        "_reported",
         "_resolved",
         "_retries",
         "_retry",
@@ -170,7 +169,6 @@ class ReadSession(AsyncIterator[SequencedRecord]):
 
         self._state = _State.OPEN
         self._failure: S2Error | None = None
-        self._reported = False
 
         self._next_seq_num: int | None = None
         # Whether the position to resume from is known.
@@ -244,7 +242,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             await asyncio.gather(*self._ending, return_exceptions=True)
 
     def _abort(self) -> None:
-        """Close immediately, failing iteration once with :class:`AbortedError`."""
+        """Close immediately, failing iteration with :class:`AbortedError`."""
         self._settle(_State.FAILED, AbortedError("ReadSession was aborted"))
 
     def __aiter__(self) -> Self:
@@ -287,8 +285,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
     def _ending_of_iteration(self) -> BaseException:
         if self._state is _State.CLOSED:
             return SessionClosedError("ReadSession is closed")
-        if self._failure is not None and not self._reported:
-            self._reported = True
+        if self._failure is not None:
             return self._failure
         return StopAsyncIteration()
 
