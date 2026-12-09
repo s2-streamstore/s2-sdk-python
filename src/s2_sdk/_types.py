@@ -177,6 +177,16 @@ class AppendRetryPolicy(_DocEnum):
     )
 
 
+class ReadRetryPolicy(_DocEnum):
+    """Policy controlling how long a read keeps retrying."""
+
+    BUDGETED = "budgeted", "Give up after ``max_attempts`` consecutive failed attempts."
+    UNBOUNDED = (
+        "unbounded",
+        "Ignore ``max_attempts`` and retry every retryable error.",
+    )
+
+
 class Encryption(_OpenEnum):
     """Encryption algorithm."""
 

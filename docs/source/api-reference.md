@@ -95,6 +95,8 @@
 
 .. autoenum:: AppendRetryPolicy
 
+.. autoenum:: ReadRetryPolicy
+
 .. autoenum:: Encryption
 
 .. autoenum:: TimestampingMode

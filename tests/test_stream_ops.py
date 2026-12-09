@@ -725,15 +725,14 @@ class TestStreamOperations:
             AppendInput(records=[Record(body=f"record-{i}".encode()) for i in range(5)])
         )
 
-        batches = []
         async with stream.read_session(
             start=SeqNum(0), limit=ReadLimit(count=2)
         ) as session:
-            async for batch in session:
-                batches.append(batch)
+            records = [record async for record in session]
+            assert not session.is_open
+            assert session.next_seq_num == 2
 
-        assert len(batches) >= 1
-        assert len(batches[0].records) == 2
+        assert [record.seq_num for record in records] == [0, 1]
 
     async def test_read_session_read_existing_then_tails(self, stream: S2Stream):
         await stream.append(AppendInput(records=[Record(body=b"a"), Record(body=b"b")]))
@@ -743,8 +742,8 @@ class TestStreamOperations:
         with pytest.raises(asyncio.TimeoutError):
             async with asyncio.timeout(2):
                 async with stream.read_session(start=SeqNum(0)) as session:
-                    async for batch in session:
-                        received.extend(batch.records)
+                    async for record in session:
+                        received.append(record)
 
         assert len(received) == 2
         assert received[0].body == b"a"
@@ -761,8 +760,8 @@ class TestStreamOperations:
             with pytest.raises(asyncio.TimeoutError):
                 async with asyncio.timeout(5):
                     async with stream.read_session(start=SeqNum(0)) as session:
-                        async for batch in session:
-                            received.extend(batch.records)
+                        async for record in session:
+                            received.append(record)
         finally:
             append_later_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -785,8 +784,8 @@ class TestStreamOperations:
                 async with stream.read_session(
                     start=SeqNum(100), clamp_to_tail=True
                 ) as session:
-                    async for batch in session:
-                        received.extend(batch.records)
+                    async for record in session:
+                        received.append(record)
         assert received == []
 
     async def test_read_session_beyond_tail_errors(self, stream: S2Stream):
@@ -832,8 +831,8 @@ class TestAutoCreateStreamConfig:
                 limit=ReadLimit(count=1),
                 stream_config=config,
             ) as session:
-                async for batch in session:
-                    raise AssertionError(f"unexpected batch: {batch}")
+                async for record in session:
+                    raise AssertionError(f"unexpected record: {record}")
         else:
             raise AssertionError(f"unsupported operation: {operation}")
 

@@ -92,6 +92,8 @@ def error_body(step: dict[str, Any]) -> bytes:
         body: dict[str, Any] = {"seq_num_mismatch": int(step["assignable_seq_num"])}
     elif "current_fencing_token" in step:
         body = {"fencing_token_mismatch": step["current_fencing_token"]}
+    elif step.get("tail") is not None:
+        body = {"tail": {k: int(v) for k, v in step["tail"].items()}}
     else:
         body = {k: step[k] for k in ("code", "message") if k in step}
     return json.dumps(body).encode()

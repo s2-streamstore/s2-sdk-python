@@ -1,49 +1,106 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
-from contextlib import suppress
-from dataclasses import dataclass, field
-from typing import Self
+import builtins
+import logging
+import math
+from collections import deque
+from collections.abc import AsyncIterator
+from enum import Enum, auto
+from typing import Any, Self
 
+from google.protobuf.message import DecodeError
+
+import s2_sdk._generated.s2.v1.s2_pb2 as pb
+from s2_sdk._client import HttpClient, StreamingResponse
 from s2_sdk._exceptions import (
     AbortedError,
+    ConnectionLostError,
+    ProtocolError,
     S2Error,
+    ServerError,
     SessionClosedError,
+    TimeoutError,
     normalize_exception,
-    set_and_retrieve_future_exception,
 )
-from s2_sdk._types import ReadBatch, StreamPosition
+from s2_sdk._mappers import read_batch_from_proto, read_params, stream_config_header
+from s2_sdk._retrier import AdvisedReconnectLimiter, compute_backoff, requires_reconnect
+from s2_sdk._s2s import _stream_records_path
+from s2_sdk._s2s._protocol import Message, MessageDecoder
+from s2_sdk._types import (
+    _S2_ENCRYPTION_KEY_HEADER,
+    _S2_STREAM_CONFIG_HEADER,
+    ReadBatch,
+    ReadLimit,
+    ReadRetryPolicy,
+    Retry,
+    SeqNum,
+    SequencedRecord,
+    StreamConfig,
+    StreamPosition,
+    TailOffset,
+    Timestamp,
+    metered_bytes,
+)
+
+logger = logging.getLogger(__name__)
+
+_HEARTBEAT_TIMEOUT = 20.0  # seconds
+_U64_MAX = (1 << 64) - 1
 
 
-class _ReadSessionRetrying:
-    pass
+class _State(Enum):
+    OPEN = auto()
+    # A stop condition was reached.
+    FINISHED = auto()
+    FAILED = auto()
+    # Closed by the caller.
+    CLOSED = auto()
 
 
-@dataclass(frozen=True, slots=True)
-class _ReadSessionHeartbeat:
-    tail: StreamPosition
+class _Attempt:
+    """One request. Its task establishes the request, then moves one chunk of
+    the response into the decoder each time iteration asks for more."""
+
+    __slots__ = (
+        "decoder",
+        "demand",
+        "deadline",
+        "ended",
+        "eof",
+        "error",
+        "fetched",
+        "progress",
+        "response",
+        "sent_wait",
+        "task",
+    )
+
+    def __init__(self, sent_wait: int | None) -> None:
+        self.decoder = MessageDecoder()
+        self.demand = asyncio.Event()
+        # When the heartbeat timer expires, while one is running.
+        self.deadline: float | None = None
+        self.ended = False
+        self.eof = False
+        self.error: S2Error | None = None
+        # Whether this request fetched a record.
+        self.fetched = False
+        # Whether this request received a valid batch or heartbeat.
+        self.progress = False
+        self.response: StreamingResponse | None = None
+        self.sent_wait = sent_wait
+        self.task: asyncio.Task[None] | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _ReadSessionBatch:
-    batch: ReadBatch
+class ReadSession(AsyncIterator[SequencedRecord]):
+    """Async iterator that yields the records of a stream one at a time, in order.
 
-
-_ReadSessionEvent = _ReadSessionRetrying | _ReadSessionHeartbeat | _ReadSessionBatch
-
-
-@dataclass(slots=True)
-class _ReadDelivery:
-    batch: ReadBatch
-    caught_up_tail: StreamPosition | None
-    delivered: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-class ReadSession(AsyncIterator[ReadBatch]):
-    """Async iterator that yields :class:`ReadBatch` values and tracks caught-up state.
+    Records are fetched only while the next one is being awaited. Cancelling that
+    wait leaves the session open, and awaiting again loses no record.
 
     Use it as an async context manager, or call :meth:`close` explicitly to close the session.
+    The session is meant for a single consumer.
 
     Caution:
         Returned by :meth:`S2Stream.read_session`. Do not instantiate directly.
@@ -51,213 +108,507 @@ class ReadSession(AsyncIterator[ReadBatch]):
 
     __slots__ = (
         "__weakref__",
-        "_caught_up_tail",
-        "_closed",
-        "_delivery_queue",
-        "_error",
-        "_ignore_command_records",
-        "_task",
-        "_events",
-        "_caught_up_futs",
+        "_attempt",
+        "_batch_tail",
+        "_buffer",
+        "_caught_up",
+        "_client",
+        "_ending",
+        "_exhausted",
+        "_failure",
+        "_floor_timestamp",
+        "_headers",
+        "_idle_since",
+        "_last_tail",
+        "_limit",
+        "_next_seq_num",
+        "_reconnect_limiter",
+        "_remaining_bytes",
+        "_remaining_count",
+        "_reported",
+        "_resolved",
+        "_retries",
+        "_retry",
+        "_retry_at",
+        "_signal",
+        "_start",
+        "_clamp_to_tail",
+        "_state",
+        "_stream_name",
+        "_unbounded",
+        "_until_timestamp",
+        "_wait",
     )
 
     def __init__(
         self,
-        events: AsyncGenerator[_ReadSessionEvent, None],
-        *,
-        ignore_command_records: bool = False,
+        client: HttpClient,
+        stream_name: str,
+        start: SeqNum | Timestamp | TailOffset | None,
+        limit: ReadLimit | None,
+        until_timestamp: int | None,
+        clamp_to_tail: bool,
+        wait: int | None,
+        retry: Retry,
+        retry_policy: ReadRetryPolicy,
+        encryption_key: str | None = None,
+        stream_config: StreamConfig | None = None,
     ) -> None:
-        self._events = events
-        self._ignore_command_records = ignore_command_records
-        self._delivery_queue: asyncio.Queue[_ReadDelivery | BaseException | None] = (
-            asyncio.Queue(maxsize=1)
-        )
-        self._task: asyncio.Task[None] | None = None
-        self._closed = False
-        self._error: BaseException | None = None
-        self._caught_up_tail: StreamPosition | None = None
-        self._caught_up_futs: set[asyncio.Future[StreamPosition]] = set()
+        # Reject invalid options here rather than when the session first connects.
+        read_params(start, limit, until_timestamp, clamp_to_tail, wait)
+        self._client = client
+        self._stream_name = stream_name
+        self._start = start
+        self._limit = limit
+        self._until_timestamp = until_timestamp
+        self._clamp_to_tail = clamp_to_tail
+        self._wait = wait
+        self._retry = retry
+        self._unbounded = retry_policy == ReadRetryPolicy.UNBOUNDED
+        self._headers = {"content-type": "s2s/proto"}
+        if encryption_key is not None:
+            self._headers[_S2_ENCRYPTION_KEY_HEADER] = encryption_key
+        if stream_config is not None:
+            self._headers[_S2_STREAM_CONFIG_HEADER] = stream_config_header(
+                stream_config
+            )
 
-    def is_caught_up(self) -> bool:
-        """Whether this session has yielded all records with sequence numbers less than
-        the sequence number of the last observed tail position.
+        self._state = _State.OPEN
+        self._failure: S2Error | None = None
+        self._reported = False
 
-        The stream's tail may have advanced since this session last observed it.
+        self._next_seq_num: int | None = None
+        # Whether the position to resume from is known.
+        self._resolved = False
+        if isinstance(start, SeqNum) and not clamp_to_tail:
+            self._next_seq_num = start.value
+            self._resolved = True
+        self._last_tail: StreamPosition | None = None
+        self._caught_up = False
+        # Lower bound for the timestamp of the next record.
+        self._floor_timestamp: int | None = None
+
+        # Fetched records not delivered yet, and the tail their batch carried.
+        self._buffer: deque[SequencedRecord] = deque()
+        self._batch_tail: StreamPosition | None = None
+        self._remaining_count = limit.count if limit is not None else None
+        self._remaining_bytes = limit.bytes if limit is not None else None
+        # Whether the buffered records are the last of a count or bytes limit.
+        self._exhausted = False
+
+        self._attempt: _Attempt | None = None
+        # Tasks of ended requests that are still releasing their stream.
+        self._ending: set[asyncio.Task[None]] = set()
+        self._retries = 0
+        self._retry_at: float | None = None
+        self._idle_since: float | None = None
+        self._reconnect_limiter = AdvisedReconnectLimiter()
+        self._signal = asyncio.Event()
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the session is open. ``False`` once it finished, failed or was closed."""
+        return self._state is _State.OPEN
+
+    @property
+    def next_seq_num(self) -> int | None:
+        """Sequence number one past the last yielded record: where a new session
+        would continue from. ``None`` until known, which for a start other than
+        an unclamped sequence number is once something was received."""
+        return self._next_seq_num
+
+    @property
+    def last_observed_tail(self) -> StreamPosition | None:
+        """Latest tail position reported to this session, or ``None`` if none was yet.
+
+        The stream's tail may have advanced since.
         Use :meth:`S2Stream.check_tail` if you need the current tail.
         """
-        return self._caught_up_tail is not None
+        return self._last_tail
 
-    def caught_up(self) -> Awaitable[StreamPosition]:
-        """Get an awaitable that resolves to a tail position once this session is caught up to it.
+    @property
+    def is_caught_up(self) -> bool:
+        """Whether this session has yielded all records up to the tail it last
+        heard of, as of the latest message it received."""
+        return self._caught_up
 
-        See :meth:`is_caught_up` for the semantics of caught up.
+    def until_caught_up(self) -> AsyncIterator[SequencedRecord]:
+        """Iterate this session's records until it is caught up.
 
-        This awaitable only signals that the session is caught up. To yield batches, continue
-        iterating over the session.
+        Ends at once, without any I/O, if the session :attr:`is_caught_up`
+        already. Ending or leaving this iteration does not close the session:
+        iterating the session afterwards continues with the next record.
         """
-        loop = asyncio.get_running_loop()
-        caught_up_fut: asyncio.Future[StreamPosition] = loop.create_future()
-        if self._caught_up_tail is not None:
-            caught_up_fut.set_result(_copy_position(self._caught_up_tail))
-        elif self._closed:
-            set_and_retrieve_future_exception(
-                caught_up_fut,
-                self._error if self._error is not None else _session_closed_error(),
-            )
-        else:
-            self._caught_up_futs.add(caught_up_fut)
-            caught_up_fut.add_done_callback(self._caught_up_futs.discard)
-            self._ensure_started()
-        return caught_up_fut
+        return _UntilCaughtUp(self)
 
     async def close(self) -> None:
-        """Close the session."""
-        if self._closed:
-            return
-        if self._task is None:
-            self._finish()
-            return
-        current = asyncio.current_task()
-        cancellation_count = current.cancelling() if current is not None else 0
-        self._task.cancel()
-        with suppress(asyncio.CancelledError):
-            await self._task
-        if not self._closed:
-            self._finish()
-        if current is not None and current.cancelling() > cancellation_count:
-            raise asyncio.CancelledError
+        """Close the session. Awaiting the next record then fails with
+        :class:`SessionClosedError`."""
+        self._settle(_State.CLOSED)
+        if self._ending:
+            await asyncio.gather(*self._ending, return_exceptions=True)
 
     def _abort(self) -> None:
         """Close immediately, failing iteration once with :class:`AbortedError`."""
-        if self._closed:
-            return
-        self._finish(AbortedError("ReadSession was aborted"))
-        if self._task is not None:
-            self._task.cancel()
+        self._settle(_State.FAILED, AbortedError("ReadSession was aborted"))
 
     def __aiter__(self) -> Self:
-        self._ensure_started()
         return self
 
-    async def __anext__(self) -> ReadBatch:
-        session = self.__aiter__()
-        try:
-            delivery = await session._delivery_queue.get()
-        except asyncio.CancelledError:
-            await self.close()
-            raise
-
-        if delivery is None:
-            self._delivery_queue.put_nowait(None)
-            raise StopAsyncIteration
-        if isinstance(delivery, BaseException):
-            self._delivery_queue.put_nowait(None)
-            raise delivery
-
-        if delivery.caught_up_tail is not None:
-            self._mark_caught_up(delivery.caught_up_tail)
-        delivery.delivered.set()
-        return delivery.batch
+    async def __anext__(self) -> SequencedRecord:
+        return await self._pull(until_caught_up=False)
 
     async def __aenter__(self) -> Self:
-        return self.__aiter__()
+        return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
         await self.close()
         return False
 
-    def _ensure_started(self) -> None:
-        if self._task is None and not self._closed:
-            self._task = asyncio.get_running_loop().create_task(self._run())
+    async def _pull(self, *, until_caught_up: bool) -> SequencedRecord:
+        while True:
+            if until_caught_up and self._caught_up:
+                raise StopAsyncIteration
+            if self._buffer:
+                return self._deliver()
+            if self._state is not _State.OPEN:
+                raise self._ending_of_iteration()
+            await self._advance()
 
-    async def _run(self) -> None:
-        error: BaseException | None = None
-        cancelled = False
-        events = self._events
-        try:
-            async for event in events:
-                await self._handle_event(event)
-        except asyncio.CancelledError:
-            cancelled = True
-        except BaseException as exc:
-            error = normalize_exception(exc)
-        finally:
+    def _deliver(self) -> SequencedRecord:
+        record = self._buffer.popleft()
+        self._next_seq_num = record.seq_num + 1
+        self._resolved = True
+        tail = self._batch_tail
+        self._caught_up = tail is not None and tail.seq_num == self._next_seq_num
+        if not self._buffer and self._exhausted:
+            self._settle(_State.FINISHED)
+        return record
+
+    def _ending_of_iteration(self) -> BaseException:
+        if self._state is _State.CLOSED:
+            return SessionClosedError("ReadSession is closed")
+        if self._failure is not None and not self._reported:
+            self._reported = True
+            return self._failure
+        return StopAsyncIteration()
+
+    def _settle(self, state: _State, failure: S2Error | None = None) -> None:
+        if self._state is not _State.OPEN:
+            return
+        self._state = state
+        if failure is not None:
+            failure._read_only = True
+        self._failure = failure
+        self._buffer.clear()
+        self._end_attempt()
+        self._signal.set()
+
+    def _end_attempt(self) -> None:
+        attempt = self._attempt
+        if attempt is None:
+            return
+        self._attempt = None
+        attempt.ended = True
+        task = attempt.task
+        if task is not None and not task.done():
+            task.cancel()
+            self._ending.add(task)
+            task.add_done_callback(self._ending.discard)
+
+    async def _advance(self) -> None:
+        """Take one step towards the next record: returns once a batch is
+        buffered, a heartbeat was applied or the session is no longer open."""
+        loop = asyncio.get_running_loop()
+        while self._state is _State.OPEN:
+            self._signal.clear()
+            if self._retry_at is not None:
+                delay = self._retry_at - loop.time()
+                if delay > 0:
+                    await self._wait_for_signal(delay)
+                    continue
+                self._retry_at = None
+
+            attempt = self._attempt
+            if attempt is None:
+                attempt = self._open_attempt()
+
             try:
-                await events.aclose()
-            except BaseException as exc:
-                if error is None and not cancelled:
-                    error = normalize_exception(exc)
-            self._finish(error)
+                message = attempt.decoder.next()
+                if message is not None:
+                    attempt.deadline = None
+                    self._handle_message(message, attempt)
+                    return
+            except S2Error as e:
+                self._attempt_failed(attempt, e)
+                continue
+            if attempt.error is not None:
+                self._attempt_failed(attempt, attempt.error)
+                continue
+            if attempt.eof:
+                self._response_ended(attempt)
+                continue
 
-    async def _handle_event(self, event: _ReadSessionEvent) -> None:
-        if isinstance(event, _ReadSessionRetrying):
-            self._mark_not_caught_up()
-        elif isinstance(event, _ReadSessionHeartbeat):
-            self._mark_caught_up(event.tail)
+            timeout = None
+            response = attempt.response
+            if response is not None:
+                if attempt.deadline is None:
+                    attempt.deadline = loop.time() + _HEARTBEAT_TIMEOUT
+                timeout = attempt.deadline - loop.time()
+                if timeout <= 0:
+                    if not response.has_buffered():
+                        self._attempt_failed(
+                            attempt, TimeoutError("Read session heartbeat timeout")
+                        )
+                        continue
+                    # What already arrived is consumed before the timer counts.
+                    timeout = None
+            attempt.demand.set()
+            await self._wait_for_signal(timeout)
+
+    async def _wait_for_signal(self, timeout: float | None) -> bool:
+        """Whether something happened before ``timeout`` elapsed."""
+        try:
+            await asyncio.wait_for(self._signal.wait(), timeout)
+        except builtins.TimeoutError:
+            return False
+        return True
+
+    def _request_params(self) -> dict[str, Any]:
+        if self._resolved:
+            assert self._next_seq_num is not None
+            start: SeqNum | Timestamp | TailOffset | None = SeqNum(self._next_seq_num)
+            clamp = False
         else:
-            batch = event.batch
-            caught_up_tail = (
-                batch.tail
-                if batch.tail is not None
-                and batch.records[-1].seq_num + 1 == batch.tail.seq_num
-                else None
-            )
+            start = self._start
+            clamp = self._clamp_to_tail
+        limit = None
+        if self._limit is not None:
+            limit = ReadLimit(self._remaining_count, self._remaining_bytes)
+        return read_params(
+            start, limit, self._until_timestamp, clamp, self._remaining_wait()
+        )
 
-            if self._ignore_command_records:
-                batch = ReadBatch(
-                    records=[r for r in batch.records if not r.is_command_record()],
-                    tail=batch.tail,
+    def _remaining_wait(self) -> int | None:
+        if self._wait is None or self._idle_since is None:
+            return self._wait
+        elapsed = asyncio.get_running_loop().time() - self._idle_since
+        return max(0, math.ceil(self._wait - elapsed))
+
+    def _open_attempt(self) -> _Attempt:
+        params = self._request_params()
+        attempt = self._attempt = _Attempt(params.get("wait"))
+        attempt.task = asyncio.get_running_loop().create_task(
+            self._run_attempt(attempt, params, self._retries + 1)
+        )
+        return attempt
+
+    async def _run_attempt(
+        self, attempt: _Attempt, params: dict[str, Any], number: int
+    ) -> None:
+        try:
+            async with self._client.streaming_request(
+                "GET",
+                _stream_records_path(self._stream_name),
+                params=params,
+                headers=self._headers,
+                attempt=number,
+            ) as response:
+                if response.status_code != 200:
+                    if 200 <= response.status_code < 300:
+                        raise ProtocolError(
+                            f"Read session got unexpected status {response.status_code}"
+                        )
+                    await response.raise_error()
+                attempt.response = response
+                self._signal.set()
+                chunks = response.aiter_bytes()
+                try:
+                    while True:
+                        # Read no further than iteration has asked for.
+                        await attempt.demand.wait()
+                        try:
+                            chunk = await chunks.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        attempt.demand.clear()
+                        attempt.decoder.feed(chunk)
+                        self._signal.set()
+                finally:
+                    await chunks.aclose()
+            attempt.eof = True
+        except Exception as e:
+            attempt.error = normalize_exception(e)
+        finally:
+            if not attempt.ended:
+                self._signal.set()
+
+    def _handle_message(self, message: Message, attempt: _Attempt) -> None:
+        proto = pb.ReadBatch()
+        try:
+            proto.ParseFromString(message.body)
+        except DecodeError as e:
+            raise ProtocolError(f"Invalid read batch: {e}") from e
+        batch = read_batch_from_proto(proto)
+        self._validate(batch)
+
+        attempt.progress = True
+        self._retries = 0
+        now = asyncio.get_running_loop().time()
+        tail = batch.tail
+        if tail is not None:
+            self._last_tail = tail
+
+        if batch.records:
+            attempt.fetched = True
+            self._idle_since = now
+            self._buffer.extend(batch.records)
+            self._batch_tail = tail
+            self._floor_timestamp = batch.records[-1].timestamp
+            if self._remaining_count is not None:
+                self._remaining_count = max(
+                    0, self._remaining_count - len(batch.records)
                 )
+            if self._remaining_bytes is not None:
+                self._remaining_bytes = max(
+                    0, self._remaining_bytes - metered_bytes(batch.records)
+                )
+            if self._remaining_count == 0 or self._remaining_bytes == 0:
+                self._exhausted = True
+                self._end_attempt()
+        else:
+            assert tail is not None
+            self._next_seq_num = tail.seq_num
+            self._resolved = True
+            self._caught_up = True
+            self._floor_timestamp = tail.timestamp
+            if self._idle_since is None:
+                self._idle_since = now
 
-            if batch.records:
-                self._mark_not_caught_up()
-                delivery = _ReadDelivery(batch, caught_up_tail)
-                await self._delivery_queue.put(delivery)
-                await delivery.delivered.wait()
-            elif caught_up_tail is not None:
-                self._mark_caught_up(caught_up_tail)
-            else:
-                self._mark_not_caught_up()
+        if message.reconnect_advised:
+            assert attempt.response is not None
+            attempt.response.retire_connection()
+            if (
+                not attempt.ended
+                and self._reconnect_limiter.try_acquire_advised_reconnect()
+            ):
+                logger.debug("reconnecting read session on server advice")
+                self._end_attempt()
 
-    def _mark_caught_up(self, tail: StreamPosition) -> None:
-        if self._closed:
-            return
-        self._caught_up_tail = _copy_position(tail)
-        caught_up_futs = tuple(self._caught_up_futs)
-        self._caught_up_futs.clear()
-        for caught_up_fut in caught_up_futs:
-            if not caught_up_fut.done():
-                caught_up_fut.set_result(_copy_position(tail))
+    def _validate(self, batch: ReadBatch) -> None:
+        records = batch.records
+        tail = batch.tail
+        next_seq_num = self._next_seq_num
+        floor = self._floor_timestamp
+        if records:
+            first = records[0]
+            if next_seq_num is not None and first.seq_num < next_seq_num:
+                raise ProtocolError(
+                    f"Invalid read batch: starts at seq num {first.seq_num}, before {next_seq_num}"
+                )
+            if floor is not None and first.timestamp < floor:
+                raise ProtocolError("Invalid read batch: timestamp goes back")
+            for prev, record in zip(records, records[1:]):
+                if record.seq_num <= prev.seq_num or record.timestamp < prev.timestamp:
+                    raise ProtocolError("Invalid read batch: records are out of order")
+            last = records[-1]
+            if last.seq_num >= _U64_MAX:
+                raise ProtocolError("Invalid read batch: seq num is out of range")
+            next_seq_num = last.seq_num + 1
+            floor = last.timestamp
+        elif tail is None:
+            raise ProtocolError("Invalid read batch: no records and no tail")
+        if tail is not None:
+            last_tail = self._last_tail
+            if (
+                (next_seq_num is not None and tail.seq_num < next_seq_num)
+                or (floor is not None and tail.timestamp < floor)
+                or (
+                    last_tail is not None
+                    and (
+                        tail.seq_num < last_tail.seq_num
+                        or tail.timestamp < last_tail.timestamp
+                    )
+                )
+            ):
+                raise ProtocolError("Invalid read batch: tail goes back")
 
-    def _mark_not_caught_up(self) -> None:
-        if not self._closed:
-            self._caught_up_tail = None
-
-    def _finish(self, error: BaseException | None = None) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._error = error
-        if self._error is not None:
-            self._caught_up_tail = None
-        if isinstance(error, S2Error):
-            error._read_only = True
-        caught_up_futs = tuple(self._caught_up_futs)
-        self._caught_up_futs.clear()
-        for caught_up_fut in caught_up_futs:
-            set_and_retrieve_future_exception(
-                caught_up_fut,
-                self._error if self._error is not None else _session_closed_error(),
+    def _response_ended(self, attempt: _Attempt) -> None:
+        """The response ended without an error."""
+        if attempt.decoder.has_partial:
+            self._attempt_failed(
+                attempt, ConnectionLostError("Session ended inside a message")
             )
+            return
+        if (
+            self._remaining_count is None
+            and self._remaining_bytes is None
+            and self._until_timestamp is None
+            and self._wait is None
+        ):
+            self._attempt_failed(
+                attempt, ConnectionLostError("Read session response ended")
+            )
+            return
+        remaining_wait = self._remaining_wait()
+        if (
+            self._wait is not None
+            and attempt.sent_wait is not None
+            and attempt.sent_wait < self._wait
+            and attempt.fetched
+            and self._caught_up
+            and remaining_wait
+        ):
+            # The server waited for less than the whole wait since the last
+            # record, because this request asked for only what was left then.
+            self._idle_since = asyncio.get_running_loop().time()
+            self._end_attempt()
+            return
+        self._settle(_State.FINISHED)
 
-        while not self._delivery_queue.empty():
-            self._delivery_queue.get_nowait()
-        self._delivery_queue.put_nowait(self._error)
+    def _attempt_failed(self, attempt: _Attempt, error: S2Error) -> None:
+        self._end_attempt()
+        error._read_only = True
+        if (
+            isinstance(error, ServerError)
+            and error._retires_connection()
+            and attempt.response is not None
+        ):
+            attempt.response.retire_connection()
+        # A planned move off a draining server costs no retry if the request
+        # had been working.
+        planned = requires_reconnect(error) and attempt.progress
+        if not error.is_retryable or not (
+            planned or self._unbounded or self._retries < self._retry._max_retries()
+        ):
+            logger.debug("not retrying read session: error=%s", error)
+            self._settle(_State.FAILED, error)
+            return
+        if planned:
+            self._reconnect_limiter.record_reconnect()
+            logger.debug("reconnecting read session while server drains")
+            return
+        backoff = compute_backoff(
+            self._retries,
+            min_base_delay=self._retry.min_base_delay.total_seconds(),
+            max_base_delay=self._retry.max_base_delay.total_seconds(),
+        )
+        retry_after = getattr(error, "_retry_after", None)
+        if retry_after is not None:
+            backoff = max(backoff, retry_after)
+        logger.debug("retrying read session: error=%s backoff=%.3fs", error, backoff)
+        self._retry_at = asyncio.get_running_loop().time() + backoff
+        self._retries += 1
 
 
-def _copy_position(position: StreamPosition) -> StreamPosition:
-    return StreamPosition(position.seq_num, position.timestamp)
+class _UntilCaughtUp(AsyncIterator[SequencedRecord]):
+    __slots__ = ("_session",)
 
+    def __init__(self, session: ReadSession) -> None:
+        self._session = session
 
-def _session_closed_error() -> SessionClosedError:
-    return SessionClosedError("ReadSession is closed")
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> SequencedRecord:
+        return await self._session._pull(until_caught_up=True)

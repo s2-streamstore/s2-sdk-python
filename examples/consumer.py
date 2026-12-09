@@ -29,10 +29,10 @@ async def main():
         logger.info("reading from tail: %s", tail)
         total_num_records = 0
         async with stream.read_session(start=SeqNum(tail.seq_num)) as session:
-            async for batch in session:
-                total_num_records += len(batch.records)
+            async for record in session:
+                total_num_records += 1
                 logger.info(
-                    "read %d now, %d so far", len(batch.records), total_num_records
+                    "read seq_num %d, %d so far", record.seq_num, total_num_records
                 )
 
 

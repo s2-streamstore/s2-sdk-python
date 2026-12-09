@@ -1,0 +1,119 @@
+"""Read session rules the shared vectors cannot express: timing and cancellation."""
+
+import asyncio
+from datetime import timedelta
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+import s2_sdk._generated.s2.v1.s2_pb2 as pb
+import s2_sdk._read_session as read_session_module
+from s2_sdk import S2, Compression, Endpoints, Retry, SeqNum, TimeoutError
+from s2_sdk._s2s._protocol import Message, frame_message
+from tests.conformance._mock_server import MockRequest, MockServer
+
+
+def _client(server: MockServer) -> S2:
+    endpoint = f"http://127.0.0.1:{server.port}"
+    return S2(
+        "token",
+        endpoints=Endpoints(account=endpoint, basin=endpoint),
+        retry=Retry(min_base_delay=timedelta(0), max_base_delay=timedelta(0)),
+    )
+
+
+def _frame(seq_num: int, tail: int | None = None) -> bytes:
+    batch = pb.ReadBatch()
+    batch.records.add(seq_num=seq_num, timestamp=100)
+    if tail is not None:
+        batch.tail.seq_num = tail
+        batch.tail.timestamp = 100
+    return frame_message(
+        Message(batch.SerializeToString(), terminal=False, compression=Compression.NONE)
+    )
+
+
+def _query(request: MockRequest) -> dict[str, list[str]]:
+    return parse_qs(urlsplit(request.headers[":path"]).query)
+
+
+@pytest.mark.rule("R5", "R6b", "T8")
+async def test_cancelled_wait_keeps_the_session_and_its_partial_frame() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        await asyncio.sleep(0.05)
+        assert server.requests.empty()
+
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        frame = _frame(0)
+        request.send(frame[:5])
+        await asyncio.sleep(0.05)
+        pull.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pull
+        assert session.is_open
+
+        request.send(frame[5:])
+        record = await asyncio.wait_for(session.__anext__(), 5)
+        assert record.seq_num == 0
+        assert server.requests.empty()
+        await client.close()
+
+
+@pytest.mark.rule("T7d", "T1")
+async def test_heartbeat_timeout_is_retried_then_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(read_session_module, "_HEARTBEAT_TIMEOUT", 0.05)
+    async with MockServer() as server:
+        client = _client(server)
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        for attempt in ("1", "2", "3"):
+            request = await server.next_request()
+            assert request.headers["s2-attempt"] == attempt
+            request.respond(200)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(pull, 5)
+        assert not session.is_open
+        await client.close()
+
+
+@pytest.mark.rule("R10d", "T9")
+async def test_clean_end_of_a_reduced_wait_continues_with_the_full_wait() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        session = (
+            client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0), wait=5)
+        )
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        assert _query(request)["wait"] == ["5"]
+        request.respond(200)
+        request.send(_frame(0, tail=1))
+        assert (await asyncio.wait_for(pull, 5)).seq_num == 0
+
+        # Two seconds pass without a record, then the request breaks.
+        assert session._idle_since is not None
+        session._idle_since -= 2
+        request.conn.abort()
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        assert _query(request)["wait"] == ["3"]
+        request.respond(200)
+        request.send(_frame(1, tail=2), end=True)
+        assert (await asyncio.wait_for(pull, 5)).seq_num == 1
+
+        # That request waited 3 s at most since record 1, not the 5 s asked for.
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        assert _query(request) == {"seq_num": ["2"], "wait": ["5"]}
+        assert request.headers["s2-attempt"] == "1"
+        request.respond(200)
+        request.send(b"", end=True)
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pull, 5)
+        await client.close()
