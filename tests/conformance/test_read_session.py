@@ -120,6 +120,26 @@ async def test_heartbeat_timeout_is_retried_then_fails(
         await client.close()
 
 
+@pytest.mark.rule("R9c", "R8c")
+async def test_failed_session_keeps_failing_later_pulls() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(404, b'{"code":"stream_not_found","message":"not found"}')
+        with pytest.raises(ServerError) as first:
+            await asyncio.wait_for(pull, 5)
+        # A clean end would look like a stop condition.
+        with pytest.raises(ServerError) as second:
+            await session.__anext__()
+        assert second.value is first.value
+        with pytest.raises(ServerError):
+            async for _ in session.until_caught_up():
+                pass
+        await client.close()
+
+
 @pytest.mark.rule("R10d", "T9")
 async def test_clean_end_of_a_reduced_wait_continues_with_the_full_wait() -> None:
     async with MockServer() as server:

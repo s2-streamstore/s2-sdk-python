@@ -215,6 +215,8 @@ Keep the `except S2Error` clause first. `s2_sdk.TimeoutError` is also a builtin
 `TimeoutError`, so without it a session that failed with a timeout would be
 taken for a quiet stream.
 
+Once a session has failed, every later `anext(session)` raises that same error.
+
 ### Stream configuration and encryption key
 
 `stream_config` (used when an append or read creates the stream) moves from

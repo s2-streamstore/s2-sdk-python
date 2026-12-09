@@ -100,6 +100,7 @@ async def test_close_aborts_read_session(monkeypatch: pytest.MonkeyPatch) -> Non
     assert error.has_no_side_effects
     with pytest.raises(AbortedError):
         await unstarted.__anext__()
-    # The failure is reported once.
-    with pytest.raises(StopAsyncIteration):
+    # Later pulls keep failing: only a stop condition ends iteration cleanly.
+    with pytest.raises(AbortedError) as again:
         await session.__anext__()
+    assert again.value is error
