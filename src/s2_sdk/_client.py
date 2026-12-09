@@ -190,6 +190,8 @@ class HttpClient:
                 pc.retire()
             raise
         except builtins.TimeoutError:
+            # A stalled connection would also stall the retry (T7).
+            pc.retire()
             if status_code is not None and not 200 <= status_code < 300:
                 # The server did answer; only its error body is missing.
                 raise ServerError(status_code, str(status_code)) from None
@@ -281,6 +283,7 @@ class HttpClient:
                 pc.retire()
             raise
         except builtins.TimeoutError:
+            pc.retire()
             raise TimeoutError("Streaming request timed out") from None
         finally:
             if send_task is not None and not send_task.done():
