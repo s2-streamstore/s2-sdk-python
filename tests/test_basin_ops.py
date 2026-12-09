@@ -98,6 +98,7 @@ class TestBasinOperations:
         updated_config = await basin.reconfigure_stream(stream.name, config=config)
         assert updated_config.storage_class == "express"
         assert updated_config.retention_policy == 86400 * 90
+        assert updated_config.timestamping is not None
         assert updated_config.timestamping.mode == TimestampingMode.CLIENT_PREFER
         assert updated_config.timestamping.uncapped is False
         assert updated_config.delete_on_empty_min_age == 3600

@@ -57,6 +57,7 @@ class TestAccountOperations:
             assert retrieved_config.default_stream_config is not None
             assert retrieved_config.default_stream_config.storage_class == "standard"
             assert retrieved_config.default_stream_config.retention_policy == 86400 * 7
+            assert retrieved_config.default_stream_config.timestamping is not None
             assert (
                 retrieved_config.default_stream_config.timestamping.mode
                 == TimestampingMode.CLIENT_REQUIRE

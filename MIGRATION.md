@@ -4,9 +4,12 @@
 
 This release makes the SDK follow the shared
 [S2 SDK specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md),
-so names, errors and session behavior now match the other S2 SDKs. Most of the
-changes are renames that a type checker (`mypy`, `pyright`) will point out.
-Start there, then read [Behavior changes](#behavior-changes), which a type
+so names, errors and session behavior now match the other S2 SDKs.
+
+Most of the changes are renamed or removed names and arguments. Run a type
+checker (`mypy`, `pyright`) first: it reports each of them, including arguments
+that no longer exist. At runtime, a call with a removed argument raises
+`TypeError`. Then read [Behavior changes](#behavior-changes), which a type
 checker cannot find.
 
 ### Records and acks
@@ -152,6 +155,10 @@ A `ReadSession` now yields one `SequencedRecord` at a time instead of a
 - A session with no `count`, `bytes`, `until` or `wait` no longer ends when the
   server closes the response; it reconnects.
 
+- The session no longer yields empty batches when the server sends a
+  heartbeat. If you used them as a signal that the stream is quiet, see
+  [Detecting a quiet stream](#detecting-a-quiet-stream).
+
 #### Before
 ```python
 async with stream.read_session(start=SeqNum(0)) as session:
@@ -170,6 +177,35 @@ async with stream.read_session(start=SeqNum(0)) as session:
     # Caught up. Keep tailing from where it left off:
     async for record in session:
         handle(record)
+```
+
+#### Detecting a quiet stream
+
+Code that sent a keepalive (for example on a server-sent events response)
+whenever an empty batch arrived can wait for the next record with a timeout
+instead. A timeout does not close the session or skip a record.
+
+##### Before
+```python
+async for batch in session:
+    if not batch.records:
+        await send_keepalive()
+        continue
+    for record in batch.records:
+        await send(record)
+```
+
+##### After
+```python
+while True:
+    try:
+        record = await asyncio.wait_for(anext(session), timeout=15)
+    except asyncio.TimeoutError:
+        await send_keepalive()
+        continue
+    except StopAsyncIteration:
+        break
+    await send(record)
 ```
 
 ### Stream configuration and encryption key
@@ -197,6 +233,10 @@ await stream.read(start=SeqNum(0))
 async with stream.producer() as producer:
     ...
 ```
+
+A helper that took `stream_config` next to a stream handle, and passed it on to
+each call, can no longer do that. Set `stream_config` where the handle is
+created and drop the argument from the helper.
 
 `encryption_key` is still given to `basin.stream()`, as raw bytes or base64
 text. An empty key is now a `ValidationError`.
@@ -237,7 +277,9 @@ async with stream.append_session() as session:
 - `append_session(max_unacked_batches=...)` is removed. Use
   `max_unacked_bytes`.
 - `Producer` requires `max_unacked_bytes` to be at least twice
-  `Batching.max_batch_bytes`.
+  `Batching.max_batch_bytes`. With the default `Batching()` that minimum is
+  2 MiB, so `producer(max_unacked_bytes=ONE_MIB)`, which used to work, is now a
+  `ValidationError`. Raise `max_unacked_bytes` or lower `max_batch_bytes`.
 - With `linger` of zero a `Producer` sends each batch at once. It used to hold
   records until a batch filled.
 - `submit()` on a session or producer that is closing or closed fails with
