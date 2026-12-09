@@ -280,7 +280,8 @@ async def test_reserve_stream_counts_pending_capacity():
 
 
 @pytest.mark.asyncio
-async def test_reaper_keeps_one_idle_connection_per_host():
+async def test_reaper_closes_every_connection_idle_past_the_timeout():
+    # spec: r1 C13c
     pool = ConnectionPool(connect_timeout=5.0)
     try:
         conns = [_PooledConnection(_mock_connection()) for _ in range(3)]
@@ -295,7 +296,9 @@ async def test_reaper_keeps_one_idle_connection_per_host():
         with patch("s2_sdk._client.asyncio.sleep", new=_sleep):
             await pool._reap_idle()
 
-        assert len(pool._hosts["https://example.com"]) == 1
+        assert "https://example.com" not in pool._hosts
+        for pc in conns:
+            pc._conn.close.assert_awaited_once()  # type: ignore[attr-defined]
     finally:
         pool._closed = True
         await pool.close()
@@ -318,37 +321,6 @@ async def test_reaper_prunes_unavailable_connections():
 
         assert pool._hosts["https://example.com"] == [live]
         dead._conn.close.assert_awaited_once()  # type: ignore[attr-defined]
-    finally:
-        pool._closed = True
-        await pool.close()
-
-
-@pytest.mark.asyncio
-async def test_reaper_does_not_close_connection_reacquired_mid_reap():
-    pool = ConnectionPool(connect_timeout=5.0)
-    try:
-        conn1 = _mock_connection()
-        conn2 = _mock_connection()
-        pc1 = _PooledConnection(conn1)
-        pc2 = _PooledConnection(conn2)
-        past = asyncio.get_running_loop().time() - (IDLE_TIMEOUT + 1)
-        pc1._idle_since = past
-        pc2._idle_since = past
-        pool._hosts["https://example.com"] = [pc1, pc2]
-
-        async def _close_first() -> None:
-            conn2.open_stream_count = 1
-
-        conn1.close.side_effect = _close_first
-
-        async def _sleep(_: float) -> None:
-            pool._closed = True
-
-        with patch("s2_sdk._client.asyncio.sleep", new=_sleep):
-            await pool._reap_idle()
-
-        assert pc2 in pool._hosts["https://example.com"]
-        conn2.close.assert_not_awaited()
     finally:
         pool._closed = True
         await pool.close()

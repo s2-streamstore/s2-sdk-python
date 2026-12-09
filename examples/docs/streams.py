@@ -102,7 +102,7 @@ async def producer_example(stream):
 
         # Get the exact sequence number for this record
         ack = await ticket
-        print(f"AppendRecord durable at seq_num {ack.seq_num}")
+        print(f"Record durable at seq_num {ack.seq_num}")
     # ANCHOR_END: producer
 
 
@@ -113,21 +113,22 @@ async def check_tail_example(stream):
     # ANCHOR_END: check-tail
 
 
-async def auto_create_config_example(stream):
+async def auto_create_config_example(basin):
     # ANCHOR: auto-create-config
-    # Applied only if the stream is created by this call; ignored if it exists.
-    # Unset fields inherit the basin's default stream configuration.
-    stream_config = StreamConfig(retention_policy=3600)
-
-    await stream.append(
-        AppendInput(records=[AppendRecord(body=b"hello")], stream_config=stream_config)
+    # Applied only if the stream is created by an append or read on this
+    # handle; ignored if it exists. Unset fields inherit the basin's default
+    # stream configuration.
+    stream = basin.stream(
+        "my-stream", stream_config=StreamConfig(retention_policy=3600)
     )
-    await stream.read(start=SeqNum(0), stream_config=stream_config)
+
+    await stream.append(AppendInput(records=[AppendRecord(body=b"hello")]))
+    await stream.read(start=SeqNum(0))
 
     # Sessions send the config each time they connect.
-    async with stream.append_session(stream_config=stream_config) as session:
+    async with stream.append_session() as session:
         await session.submit(AppendInput(records=[AppendRecord(body=b"hello")]))
-    async with stream.read_session(start=SeqNum(0), stream_config=stream_config):
+    async with stream.read_session(start=SeqNum(0)):
         pass
     # ANCHOR_END: auto-create-config
 

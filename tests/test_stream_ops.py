@@ -835,26 +835,25 @@ class TestAutoCreateStreamConfig:
         self,
         stream: S2Stream,
         operation: str,
-        config: StreamConfig,
     ) -> None:
         if operation == "append":
             await stream.append(
-                AppendInput(
-                    records=[AppendRecord(body=b"auto-created")], stream_config=config
-                )
+                AppendInput(records=[AppendRecord(body=b"auto-created")])
             )
         elif operation == "append_session":
-            async with stream.append_session(stream_config=config) as session:
+            async with stream.append_session() as session:
                 ticket = await session.submit(
                     AppendInput(records=[AppendRecord(body=b"auto-created")])
                 )
                 await ticket
         elif operation == "producer":
-            async with stream.producer(stream_config=config) as producer:
+            async with stream.producer() as producer:
                 ticket = await producer.submit(AppendRecord(body=b"auto-created"))
                 await ticket
         elif operation == "read":
-            batch = await stream.read(start=SeqNum(0), stream_config=config)
+            batch = await stream.read(
+                start=SeqNum(0),
+            )
             assert batch.records == []
             assert batch.tail is not None
             assert batch.tail.seq_num == 0
@@ -862,7 +861,6 @@ class TestAutoCreateStreamConfig:
             async with stream.read_session(
                 start=SeqNum(0),
                 limit=ReadLimit(count=1),
-                stream_config=config,
             ) as session:
                 async for record in session:
                     raise AssertionError(f"unexpected record: {record}")
@@ -900,7 +898,7 @@ class TestAutoCreateStreamConfig:
         )
 
         await self._run_with_stream_config(
-            basin.stream(stream_name), operation, stream_config
+            basin.stream(stream_name, stream_config=stream_config), operation
         )
 
         actual = await basin.get_stream_config(stream_name)
@@ -928,12 +926,14 @@ class TestAutoCreateStreamConfig:
             ),
         )
         await self._run_with_stream_config(
-            basin.stream(stream_name),
-            operation,
-            StreamConfig(
-                storage_class="standard",
-                retention_policy=3600,
+            basin.stream(
+                stream_name,
+                stream_config=StreamConfig(
+                    storage_class="standard",
+                    retention_policy=3600,
+                ),
             ),
+            operation,
         )
 
         actual = await basin.get_stream_config(stream_name)

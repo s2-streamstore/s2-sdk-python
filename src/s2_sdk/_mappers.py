@@ -141,7 +141,7 @@ def stream_reconfiguration_to_json(config: StreamConfig) -> dict[str, Any]:
 
 
 def stream_config_header(config: StreamConfig) -> str:
-    return json.dumps(stream_config_to_json(config) or {})
+    return json.dumps(stream_config_to_json(config) or {}, separators=(",", ":"))
 
 
 def stream_config_from_json(data: dict[str, Any]) -> StreamConfig:

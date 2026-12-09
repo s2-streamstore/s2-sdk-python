@@ -96,8 +96,16 @@ def validate_append_input(inp: AppendInput, num_bytes: int) -> None:
         _check_int("match_seq_num", inp.match_seq_num, hi=_U64_MAX - num_records)
 
 
-def validate_encryption_key(key: str) -> None:
-    try:
-        base64.b64decode(key, validate=True)
-    except Exception:
-        raise ValidationError("encryption_key must be a base64 encoded str")
+def encryption_key_header(key: bytes | str) -> str:
+    """The ``s2-encryption-key`` value for a raw key or its standard base64 text."""
+    if isinstance(key, str):
+        text = key.strip()
+        try:
+            key = base64.b64decode(text, validate=True)
+        except Exception:
+            raise ValidationError(
+                "encryption_key given as str must be standard base64"
+            ) from None
+    if len(key) == 0:
+        raise ValidationError("encryption_key must not be empty")
+    return base64.b64encode(key).decode()

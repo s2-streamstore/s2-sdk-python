@@ -4,6 +4,7 @@ import asyncio
 import builtins
 import json as json_lib
 import logging
+import os
 import ssl
 import time
 import weakref
@@ -41,8 +42,10 @@ logger = logging.getLogger(__name__)
 _VERSION = version("s2-sdk")
 _USER_AGENT = f"s2-sdk-python/{_VERSION}"
 
-DEFAULT_MAX_STREAMS_PER_CONN = 100
+DEFAULT_MAX_STREAMS_PER_CONN = 50
 IDLE_TIMEOUT = 90.0
+KEEPALIVE_INTERVAL = 20.0
+KEEPALIVE_TIMEOUT = 10.0
 REAPER_INTERVAL = 30.0
 _MAX_BYTES_BETWEEN_DRAINS = 65536  # 64 KiB (TODO: revisit)
 _INITIAL_WINDOW_SIZE = 10 * 1024 * 1024  # 10 MiB — stream-level flow control window
@@ -475,9 +478,6 @@ class ConnectionPool:
             await asyncio.sleep(REAPER_INTERVAL)
             empty_hosts: list[str] = []
             for base_url, conns in tuple(self._hosts.items()):
-                num_usable_conns = sum(
-                    not pc.is_retired and pc._conn.is_available for pc in conns
-                )
                 to_close: list[_PooledConnection] = []
                 for pc in conns:
                     if pc.is_retired:
@@ -487,13 +487,8 @@ class ConnectionPool:
 
                     if not pc._conn.is_available:
                         to_close.append(pc)
-                    elif (
-                        pc.is_idle
-                        and pc.idle_for() > IDLE_TIMEOUT
-                        and num_usable_conns > 1
-                    ):
+                    elif pc.is_idle and pc.idle_for() > IDLE_TIMEOUT:
                         to_close.append(pc)
-                        num_usable_conns -= 1
                 for pc in to_close:
                     conns.remove(pc)
                 for pc in to_close:
@@ -549,7 +544,7 @@ def _on_reaper_done(task: asyncio.Task[None]) -> None:
         return
     error = task.exception()
     if error is not None:
-        logger.warning(
+        logger.debug(
             "connection pool reaper failed; it will restart on the next pool operation",
             exc_info=(type(error), error, error.__traceback__),
         )
@@ -750,6 +745,7 @@ class Connection:
         "_send_dead",
         "_settings_received",
         "_bytes_since_drain",
+        "_ping_deadline",
     )
 
     def __init__(
@@ -777,6 +773,8 @@ class Connection:
         self._send_dead = False
         self._settings_received = asyncio.Event()
         self._bytes_since_drain = 0
+        # Set while a keep-alive PING awaits its acknowledgment.
+        self._ping_deadline: float | None = None
 
     async def connect(self) -> None:
         try:
@@ -1040,9 +1038,26 @@ class Connection:
     async def _recv_loop(self) -> None:
         assert self._reader is not None
         assert self._h2 is not None
+        loop = asyncio.get_running_loop()
+        read: asyncio.Task[bytes] | None = None
         try:
             while not self._closed:
-                data = await self._reader.read(65535)
+                if read is None:
+                    read = loop.create_task(self._reader.read(65535))
+                if self._ping_deadline is None:
+                    timeout = KEEPALIVE_INTERVAL
+                else:
+                    timeout = max(0.0, self._ping_deadline - loop.time())
+                done, _ = await asyncio.wait((read,), timeout=timeout)
+                if not done:
+                    if self._ping_deadline is not None or not await self._ping():
+                        self._send_dead = True
+                        self._fail_all_streams(
+                            ConnectionLostError("Keep-alive PING was not acknowledged")
+                        )
+                        return
+                    continue
+                data, read = read.result(), None
                 if not data:
                     self._fail_all_streams(
                         ConnectionLostError("Connection closed by remote")
@@ -1062,9 +1077,34 @@ class Connection:
                 self._fail_all_streams(ConnectionLostError(f"recv_loop error: {e}"))
         finally:
             self._recv_dead = True
+            if read is not None:
+                read.cancel()
+
+    async def _ping(self) -> bool:
+        """Send a keep-alive PING if any request is active. False if it cannot be sent."""
+        assert self._h2 is not None
+        if not self._streams and not self._pending_streams:
+            return True
+        try:
+            # A sender stalled on a dead peer may hold the lock indefinitely.
+            await asyncio.wait_for(self._write_lock.acquire(), KEEPALIVE_TIMEOUT)
+        except builtins.TimeoutError:
+            return False
+        try:
+            self._h2.ping(os.urandom(8))
+            await asyncio.wait_for(self._flush(force=True), KEEPALIVE_TIMEOUT)
+        except (builtins.TimeoutError, ConnectionLostError):
+            return False
+        finally:
+            self._write_lock.release()
+        self._ping_deadline = asyncio.get_running_loop().time() + KEEPALIVE_TIMEOUT
+        return True
 
     def _handle_event(self, event: h2.events.Event) -> None:
-        if isinstance(event, h2.events.ResponseReceived):
+        if isinstance(event, h2.events.PingAckReceived):
+            self._ping_deadline = None
+
+        elif isinstance(event, h2.events.ResponseReceived):
             state = self._streams.get(event.stream_id)
             if state and not state.response_headers.done():
                 # h2 returns str tuples when header_encoding is set,
