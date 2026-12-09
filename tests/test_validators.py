@@ -88,8 +88,8 @@ def test_access_token_id_rejects_nul_byte():
         validate_access_token_id("a\0b")
 
 
-@pytest.mark.parametrize("limit", [-1, 1001, "5", None, 1.5, True])
-async def test_list_rejects_a_limit_that_is_not_an_integer_from_0_to_1000(limit):
+@pytest.mark.parametrize("limit", [-1, "5", None, 1.5, True])
+async def test_list_rejects_a_limit_that_is_not_a_non_negative_integer(limit):
     from s2_sdk import S2
 
     async with S2("token") as s2:
