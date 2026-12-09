@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
-from s2_sdk._exceptions import ValidationError
+from s2_sdk._exceptions import ProtocolError, ValidationError
 from s2_sdk._types import (
     _U32_MAX,
     AccessTokenInfo,
@@ -487,12 +487,52 @@ def append_input_to_proto(inp: AppendInput) -> pb.AppendInput:
     )
 
 
-def append_ack_from_proto(ack: pb.AppendAck) -> AppendAck:
-    return AppendAck(
-        start=StreamPosition(ack.start.seq_num, ack.start.timestamp),
-        end=StreamPosition(ack.end.seq_num, ack.end.timestamp),
-        tail=StreamPosition(ack.tail.seq_num, ack.tail.timestamp),
-    )
+def validated_append_ack(
+    ack: pb.AppendAck,
+    num_records: int,
+    match_seq_num: int | None = None,
+    prev: AppendAck | None = None,
+) -> AppendAck:
+    """Convert the ack for a batch of ``num_records`` records, checking that it
+    is consistent with the batch and with ``prev``, the session's previous ack.
+
+    Raises:
+        ProtocolError: The ack is not one the service can have sent for it.
+    """
+    for field in ("start", "end", "tail"):
+        if not ack.HasField(field):
+            raise ProtocolError(f"Invalid ack: no {field} position")
+    start = StreamPosition(ack.start.seq_num, ack.start.timestamp)
+    end = StreamPosition(ack.end.seq_num, ack.end.timestamp)
+    tail = StreamPosition(ack.tail.seq_num, ack.tail.timestamp)
+    if end.seq_num != start.seq_num + num_records:
+        raise ProtocolError(
+            f"Invalid ack: covers seq nums {start.seq_num} to {end.seq_num} "
+            f"for a batch of {num_records} records"
+        )
+    if match_seq_num is not None and start.seq_num != match_seq_num:
+        raise ProtocolError(
+            f"Invalid ack: starts at seq num {start.seq_num}, "
+            f"but the batch matched {match_seq_num}"
+        )
+    if start.timestamp > end.timestamp or (
+        num_records == 1 and start.timestamp != end.timestamp
+    ):
+        raise ProtocolError("Invalid ack: inconsistent start and end timestamps")
+    if (
+        tail.seq_num < end.seq_num
+        or tail.timestamp < end.timestamp
+        or (tail.seq_num == end.seq_num and tail.timestamp != end.timestamp)
+    ):
+        raise ProtocolError("Invalid ack: tail is inconsistent with end")
+    if prev is not None and (
+        start.seq_num < prev.end.seq_num
+        or start.timestamp < prev.end.timestamp
+        or tail.seq_num < prev.tail.seq_num
+        or tail.timestamp < prev.tail.timestamp
+    ):
+        raise ProtocolError("Invalid ack: goes back from the previous ack")
+    return AppendAck(start=start, end=end, tail=tail)
 
 
 def read_batch_from_proto(batch: pb.ReadBatch) -> ReadBatch:

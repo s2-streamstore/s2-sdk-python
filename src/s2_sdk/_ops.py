@@ -6,15 +6,22 @@ from datetime import datetime
 from typing import Any, Self
 from urllib.parse import quote
 
+from google.protobuf.message import DecodeError
+
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk import _types as types
 from s2_sdk._append_session import AppendSession
 from s2_sdk._client import ConnectionPool, HttpClient
-from s2_sdk._exceptions import ServerError, ValidationError, fallible, read_only
+from s2_sdk._exceptions import (
+    ProtocolError,
+    ServerError,
+    ValidationError,
+    fallible,
+    read_only,
+)
 from s2_sdk._mappers import (
     access_token_info_from_json,
     access_token_info_to_json,
-    append_ack_from_proto,
     append_input_to_proto,
     basin_config_from_json,
     basin_config_to_json,
@@ -34,6 +41,7 @@ from s2_sdk._mappers import (
     stream_info_from_json,
     stream_reconfiguration_to_json,
     tail_from_json,
+    validated_append_ack,
 )
 from s2_sdk._producer import Producer
 from s2_sdk._read_session import ReadSession
@@ -61,6 +69,7 @@ from s2_sdk._validators import (
     validate_basin,
     validate_batching,
     validate_encryption_key,
+    validate_fencing_token,
     validate_location,
     validate_max_unacked,
     validate_retry,
@@ -1258,15 +1267,17 @@ class S2Stream:
             ),
         )
         ack = pb.AppendAck()
-        ack.ParseFromString(response.content)
-        return append_ack_from_proto(ack)
+        try:
+            ack.ParseFromString(response.content)
+        except DecodeError as e:
+            raise ProtocolError(f"Append ack could not be decoded: {e}") from e
+        return validated_append_ack(ack, len(inp.records), inp.match_seq_num)
 
     @fallible
     def append_session(
         self,
         *,
         max_unacked_bytes: int = 5 * ONE_MIB,
-        max_unacked_batches: int | None = None,
         stream_config: types.StreamConfig | None = None,
     ) -> AppendSession:
         """Open a session for appending batches of records continuously.
@@ -1276,8 +1287,6 @@ class S2Stream:
         Args:
             max_unacked_bytes: Maximum total metered bytes of unacknowledged
                 batches before backpressure is applied. Default is 5 MiB.
-            max_unacked_batches: Maximum number of unacknowledged batches
-                before backpressure is applied. If ``None``, no limit is applied.
             stream_config: Configuration to apply if the stream is created by
                 the session. Unset fields inherit the basin's default stream
                 configuration. Ignored if the stream already exists. Sent
@@ -1297,7 +1306,7 @@ class S2Stream:
             If not using a context manager, call :meth:`AppendSession.close` to
             ensure all submitted batches are appended.
         """
-        validate_max_unacked(max_unacked_bytes, max_unacked_batches)
+        validate_max_unacked(max_unacked_bytes)
         self._client._pool.check_open()
         return AppendSession(
             client=self._client,
@@ -1305,7 +1314,6 @@ class S2Stream:
             retry=self._retry,
             compression=self._compression,
             max_unacked_bytes=max_unacked_bytes,
-            max_unacked_batches=max_unacked_batches,
             encryption_key=self._encryption_key,
             stream_config=stream_config,
         )
@@ -1351,8 +1359,11 @@ class S2Stream:
         """
         if batching is None:
             batching = types.Batching()
-        validate_max_unacked(max_unacked_bytes)
         validate_batching(batching.max_records, batching.max_bytes)
+        validate_max_unacked(max_unacked_bytes, 2 * batching.max_bytes)
+        validate_fencing_token(fencing_token)
+        if match_seq_num is not None:
+            types._check_int("match_seq_num", match_seq_num)
         self._client._pool.check_open()
         return Producer(
             client=self._client,

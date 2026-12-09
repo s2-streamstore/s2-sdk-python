@@ -371,7 +371,10 @@ class Batching:
     """Maximum time to wait for more records before flushing a batch. Default is 5 ms.
 
     Note:
-        If set to 0, batches are flushed only when ``max_records`` or ``max_bytes`` is reached.
+        If set to 0, a :class:`Producer` sends records without waiting, batching
+        only those submitted together, while :func:`append_record_batches` and
+        :func:`append_inputs` flush only when ``max_records`` or ``max_bytes``
+        is reached.
     """
 
 

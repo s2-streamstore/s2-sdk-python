@@ -57,16 +57,17 @@ def validate_access_token_id(id: str) -> None:
     raise ValidationError(f"Invalid access token ID: {id!r}")
 
 
-def validate_max_unacked(max_bytes: int, max_batches: int | None = None) -> None:
+def validate_max_unacked(max_bytes: int, lo: int = ONE_MIB) -> None:
     _check_int("max_unacked_bytes", max_bytes)
-    if max_bytes < ONE_MIB:
+    if max_bytes < max(lo, ONE_MIB):
         raise ValidationError(
-            f"max_unacked_bytes must be at least {ONE_MIB} (1 MiB), got {max_bytes}"
+            f"max_unacked_bytes must be at least {max(lo, ONE_MIB)}, got {max_bytes}"
         )
-    if max_batches is not None and max_batches < 1:
-        raise ValidationError(
-            f"max_unacked_batches must be at least 1, got {max_batches}"
-        )
+
+
+def validate_fencing_token(token: str | None) -> None:
+    if token is not None and len(token.encode()) > 36:
+        raise ValidationError("Fencing token must not exceed 36 bytes")
 
 
 def validate_batching(max_records: int, max_bytes: int) -> None:
@@ -101,6 +102,7 @@ def validate_append_input(inp: AppendInput, num_bytes: int) -> None:
         raise ValidationError(
             f"Invalid append input: num_records={num_records}, metered_bytes={num_bytes}"
         )
+    validate_fencing_token(inp.fencing_token)
     for record in inp.records:
         if record.timestamp is not None:
             _check_int("record timestamp", record.timestamp)
