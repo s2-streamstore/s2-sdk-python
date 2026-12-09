@@ -336,13 +336,6 @@ class AppendInput:
     """Fencing token to match against the stream's current fencing token. If unset, no matching
     is performed. If set and mismatched, the append fails."""
 
-    stream_config: StreamConfig | None = None
-    """Configuration to apply if the stream is created on append. Unset fields inherit the
-    basin's default stream configuration. Ignored if the stream already exists.
-
-    Only used by :meth:`~S2Stream.append`. Sessions take ``stream_config`` when opened instead;
-    see :meth:`~S2Stream.append_session`."""
-
 
 @dataclass(slots=True)
 class StreamPosition:
@@ -411,7 +404,7 @@ class ReadLimit:
 
 @dataclass(slots=True)
 class SequencedRecord:
-    """AppendRecord read from a stream."""
+    """Record read from a stream."""
 
     seq_num: int
     """Sequence number assigned to this record."""
@@ -481,6 +474,15 @@ class CommandRecord:
             headers=[(bytes(), CommandRecord.TRIM)],
             timestamp=timestamp,
         )
+
+
+def _snapshot_record(record: AppendRecord) -> AppendRecord:
+    """A copy of ``record`` that later changes by the caller cannot reach."""
+    return AppendRecord(
+        bytes(record.body),
+        [(bytes(name), bytes(value)) for name, value in record.headers],
+        record.timestamp,
+    )
 
 
 def _record_metered_bytes(record: AppendRecord | SequencedRecord) -> int:

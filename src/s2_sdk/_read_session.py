@@ -23,7 +23,7 @@ from s2_sdk._exceptions import (
     TimeoutError,
     normalize_exception,
 )
-from s2_sdk._mappers import read_batch_from_proto, read_params, stream_config_header
+from s2_sdk._mappers import read_batch_from_proto, read_params
 from s2_sdk._retrier import AdvisedReconnectLimiter, compute_backoff, requires_reconnect
 from s2_sdk._s2s import _stream_records_path
 from s2_sdk._s2s._protocol import Message, MessageDecoder
@@ -36,7 +36,6 @@ from s2_sdk._types import (
     Retry,
     SeqNum,
     SequencedRecord,
-    StreamConfig,
     StreamPosition,
     TailOffset,
     Timestamp,
@@ -152,7 +151,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         retry: Retry,
         retry_policy: ReadRetryPolicy,
         encryption_key: str | None = None,
-        stream_config: StreamConfig | None = None,
+        stream_config: str | None = None,
     ) -> None:
         # Reject invalid options here rather than when the session first connects.
         read_params(start, limit, until_timestamp, clamp_to_tail, wait)
@@ -169,9 +168,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         if encryption_key is not None:
             self._headers[_S2_ENCRYPTION_KEY_HEADER] = encryption_key
         if stream_config is not None:
-            self._headers[_S2_STREAM_CONFIG_HEADER] = stream_config_header(
-                stream_config
-            )
+            self._headers[_S2_STREAM_CONFIG_HEADER] = stream_config
 
         self._state = _State.OPEN
         self._failure: S2Error | None = None

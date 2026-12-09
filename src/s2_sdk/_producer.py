@@ -4,6 +4,7 @@ import asyncio
 from typing import Self
 
 from s2_sdk._append_session import AppendSession, _encode_input
+from s2_sdk._batching import validate_record
 from s2_sdk._client import HttpClient
 from s2_sdk._exceptions import (
     S2Error,
@@ -22,9 +23,7 @@ from s2_sdk._types import (
     Compression,
     RecordAck,
     Retry,
-    StreamConfig,
-    _check_int,
-    metered_bytes,
+    _snapshot_record,
 )
 
 # Metered size of an empty record: nothing smaller fits in a batch.
@@ -68,7 +67,7 @@ class Producer:
         max_unacked_bytes: int,
         batching: Batching,
         encryption_key: str | None = None,
-        stream_config: StreamConfig | None = None,
+        stream_config: str | None = None,
     ) -> None:
         self._session = AppendSession(
             client=client,
@@ -135,14 +134,8 @@ class Producer:
         """
         session = self._session
         session._check_open()
-        nbytes = metered_bytes((record,))
-        if nbytes > self._batching.max_batch_bytes:
-            raise ValidationError(
-                f"AppendRecord of {nbytes} metered bytes exceeds the batch limit of "
-                f"{self._batching.max_batch_bytes}"
-            )
-        if record.timestamp is not None:
-            _check_int("record timestamp", record.timestamp)
+        record = _snapshot_record(record)
+        nbytes = validate_record(record, self._batching.max_batch_bytes)
         await session._reserve(nbytes)
 
         if (
@@ -151,7 +144,7 @@ class Producer:
         ):
             session._release(nbytes)
             raise ValidationError(
-                "AppendRecord would be matched to a seq num beyond the maximum"
+                "Record would be matched to a seq num beyond the maximum"
             )
 
         if self._lingering and (

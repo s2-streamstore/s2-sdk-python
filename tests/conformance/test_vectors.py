@@ -290,7 +290,11 @@ async def _number_validity(field: str, value: Any) -> str:
         case _:
             pytest.fail(f"no runner for numbers.json field {field}")
     basin = _client().basin("my-basin-1")
-    return await _async_validity(lambda: basin.create_stream("s", config=config))
+    outcomes = {
+        await _async_validity(lambda: basin.create_stream("s", config=config)),
+        _validity(lambda: basin.stream("s", stream_config=config)),
+    }
+    return outcomes.pop() if len(outcomes) == 1 else f"inconsistent: {outcomes}"
 
 
 async def _opens(open_and_close: Callable[[], Awaitable[None]]) -> str:
@@ -467,11 +471,11 @@ async def test_batcher(case: dict[str, Any], variant: str) -> None:
     batches: list[dict[str, Any]] = []
 
     def collect(inp: AppendInput) -> None:
-        batch: dict[str, Any] = {
-            "records": [
-                next(i for i, f in enumerate(fed) if f is r) for r in inp.records
-            ]
-        }
+        # Batches hold snapshots (C10), in the order the records were fed.
+        first = sum(len(b["records"]) for b in batches)
+        indices = list(range(first, first + len(inp.records)))
+        assert inp.records == [fed[i] for i in indices]
+        batch: dict[str, Any] = {"records": indices}
         if inp.match_seq_num is not None:
             batch["match_seq_num"] = str(inp.match_seq_num)
         if inp.fencing_token is not None:

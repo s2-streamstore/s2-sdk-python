@@ -17,6 +17,7 @@ from s2_sdk._types import (
     Batching,
     _check_duration,
     _check_int,
+    _snapshot_record,
     metered_bytes,
 )
 
@@ -133,6 +134,7 @@ class BatchAccumulator:
                 batch, or would be matched to a sequence number beyond the
                 maximum. The buffered batch is left as it was.
         """
+        record = _snapshot_record(record)
         nbytes = validate_record(record, self._max_bytes)
         if self._records and (
             len(self._records) >= self._max_records

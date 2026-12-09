@@ -27,7 +27,6 @@ from s2_sdk._exceptions import (
 )
 from s2_sdk._mappers import (
     append_input_to_proto,
-    stream_config_header,
     validated_append_ack,
 )
 from s2_sdk._retrier import (
@@ -45,7 +44,6 @@ from s2_sdk._types import (
     AppendRetryPolicy,
     Compression,
     Retry,
-    StreamConfig,
     metered_bytes,
 )
 from s2_sdk._validators import validate_append_input
@@ -170,7 +168,7 @@ class AppendSession:
         compression: Compression,
         max_unacked_bytes: int,
         encryption_key: str | None = None,
-        stream_config: StreamConfig | None = None,
+        stream_config: str | None = None,
     ) -> None:
         self._client = client
         self._stream_name = stream_name
@@ -518,9 +516,7 @@ class AppendSession:
         if self._encryption_key is not None:
             headers[_S2_ENCRYPTION_KEY_HEADER] = self._encryption_key
         if self._stream_config is not None:
-            headers[_S2_STREAM_CONFIG_HEADER] = stream_config_header(
-                self._stream_config
-            )
+            headers[_S2_STREAM_CONFIG_HEADER] = self._stream_config
         loop = asyncio.get_running_loop()
         ack_timeout = self._client._request_timeout
         async with self._client.streaming_request(

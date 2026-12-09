@@ -1,7 +1,7 @@
-import base64
 import os
 import uuid
 from collections.abc import AsyncIterator, Awaitable
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Self
 from urllib.parse import quote
@@ -63,11 +63,11 @@ from s2_sdk._types import (
     metered_bytes,
 )
 from s2_sdk._validators import (
+    encryption_key_header,
     validate_access_token,
     validate_access_token_id,
     validate_append_input,
     validate_basin,
-    validate_encryption_key,
     validate_location,
     validate_max_unacked,
     validate_retry,
@@ -135,6 +135,7 @@ class S2:
         validate_access_token(access_token)
         validate_timeout(timeout)
         validate_retry(retry)
+        retry = replace(retry)
         self._endpoints = endpoints
         self._retry = retry
         self._compression = compression
@@ -312,7 +313,7 @@ class S2:
             if location is not None:
                 json["location"] = location
         response = await self._retrier(
-            self._account_client.unary_request, "PUT", f"/v1/basins/{name}", json=json
+            self._account_client.unary_request, "PUT", _basin_path(name), json=json
         )
         return ensured_basin_info_from_json_and_headers(
             response.json(), response.status_code, response.headers
@@ -464,7 +465,7 @@ class S2:
         """
         await _ensure_deleted(
             self._retrier(
-                self._account_client.unary_request, "DELETE", f"/v1/basins/{name}"
+                self._account_client.unary_request, "DELETE", _basin_path(name)
             ),
             "basin_not_found",
         )
@@ -481,7 +482,7 @@ class S2:
             Current configuration of the basin.
         """
         response = await self._retrier(
-            self._account_client.unary_request, "GET", f"/v1/basins/{name}"
+            self._account_client.unary_request, "GET", _basin_path(name)
         )
         return basin_config_from_json(response.json())
 
@@ -508,7 +509,7 @@ class S2:
         response = await self._retrier(
             self._account_client.unary_request,
             "PATCH",
-            f"/v1/basins/{name}",
+            _basin_path(name),
             json=json,
         )
         return basin_config_from_json(response.json())
@@ -993,6 +994,7 @@ class S2Basin:
         name: str,
         *,
         encryption_key: bytes | str | None = None,
+        stream_config: types.StreamConfig | None = None,
     ) -> "S2Stream":
         """Get an :class:`S2Stream` for performing stream-level operations.
 
@@ -1002,8 +1004,12 @@ class S2Basin:
                 them on read. Required when encryption is enabled via
                 :attr:`BasinConfig.stream_cipher` (see :class:`Encryption`
                 for supported algorithms).
-                If ``bytes``, it will get converted to a base64 encoded str.
-                If ``str``, it must be base64 encoded.
+                Either the raw key as ``bytes``, or a ``str`` holding it in
+                standard base64 (surrounding whitespace is ignored).
+            stream_config: Configuration to apply if the stream is created by
+                an append or read on it. Unset fields inherit the basin's
+                default stream configuration. Ignored if the stream already
+                exists. Sent on every append, read and tail check.
 
         Returns:
             An :class:`S2Stream` bound to the given stream name.
@@ -1012,17 +1018,19 @@ class S2Basin:
             Also available via subscript: ``s2["my-basin"]["my-stream"]``.
         """
         validate_stream(name)
-        if isinstance(encryption_key, str):
-            validate_encryption_key(encryption_key)
-        elif isinstance(encryption_key, bytes):
-            encryption_key = base64.b64encode(encryption_key).decode()
-
         return S2Stream(
             name,
             self._client,
             retry=self._retry,
             compression=self._compression,
-            encryption_key=encryption_key,
+            encryption_key=(
+                None
+                if encryption_key is None
+                else encryption_key_header(encryption_key)
+            ),
+            stream_config=(
+                None if stream_config is None else stream_config_header(stream_config)
+            ),
         )
 
     @read_only
@@ -1162,6 +1170,7 @@ class S2Stream:
         "_client",
         "_compression",
         "_encryption_key",
+        "_stream_config",
         "_retry",
         "_retrier",
         "_append_retrier",
@@ -1175,12 +1184,14 @@ class S2Stream:
         retry: Retry,
         compression: Compression,
         encryption_key: str | None = None,
+        stream_config: str | None = None,
     ) -> None:
         self._name = name
         self._client = client
         self._retry = retry
         self._compression = compression
         self._encryption_key = encryption_key
+        self._stream_config = stream_config
         self._retrier = Retrier(
             should_retry_on=http_retry_on,
             max_retries=retry._max_retries(),
@@ -1208,17 +1219,15 @@ class S2Stream:
         return self._name
 
     def _request_headers(
-        self,
-        headers: dict[str, str] | None = None,
-        stream_config: types.StreamConfig | None = None,
+        self, headers: dict[str, str] | None = None, *, encrypted: bool = True
     ) -> dict[str, str] | None:
-        if self._encryption_key is None and stream_config is None:
+        if self._encryption_key is None and self._stream_config is None:
             return headers
         merged = dict(headers or {})
-        if self._encryption_key is not None:
+        if encrypted and self._encryption_key is not None:
             merged[_S2_ENCRYPTION_KEY_HEADER] = self._encryption_key
-        if stream_config is not None:
-            merged[_S2_STREAM_CONFIG_HEADER] = stream_config_header(stream_config)
+        if self._stream_config is not None:
+            merged[_S2_STREAM_CONFIG_HEADER] = self._stream_config
         return merged
 
     @read_only
@@ -1234,6 +1243,7 @@ class S2Stream:
             self._client.unary_request,
             "GET",
             _stream_path(self.name, "/records/tail"),
+            headers=self._request_headers(encrypted=False),
         )
         return tail_from_json(response.json())
 
@@ -1261,7 +1271,6 @@ class S2Stream:
                     "content-type": "application/x-protobuf",
                     "accept": "application/x-protobuf",
                 },
-                inp.stream_config,
             ),
         )
         ack = pb.AppendAck()
@@ -1276,7 +1285,6 @@ class S2Stream:
         self,
         *,
         max_unacked_bytes: int = 5 * ONE_MIB,
-        stream_config: types.StreamConfig | None = None,
     ) -> AppendSession:
         """Open a session for appending batches of records continuously.
 
@@ -1285,10 +1293,6 @@ class S2Stream:
         Args:
             max_unacked_bytes: Maximum total metered bytes of unacknowledged
                 batches before backpressure is applied. Default is 5 MiB.
-            stream_config: Configuration to apply if the stream is created by
-                the session. Unset fields inherit the basin's default stream
-                configuration. Ignored if the stream already exists. Sent
-                whenever the session connects.
 
         Returns:
             An :class:`AppendSession` to use as an async context manager.
@@ -1313,7 +1317,7 @@ class S2Stream:
             compression=self._compression,
             max_unacked_bytes=max_unacked_bytes,
             encryption_key=self._encryption_key,
-            stream_config=stream_config,
+            stream_config=self._stream_config,
         )
 
     @fallible
@@ -1324,7 +1328,6 @@ class S2Stream:
         match_seq_num: int | None = None,
         batching: types.Batching | None = None,
         max_unacked_bytes: int = 5 * ONE_MIB,
-        stream_config: types.StreamConfig | None = None,
     ) -> Producer:
         """Open a producer with per-record submit and auto-batching.
 
@@ -1336,10 +1339,6 @@ class S2Stream:
                 values are used. See :class:`Batching`.
             max_unacked_bytes: Maximum total metered bytes of unacknowledged
                 batches before backpressure is applied. Default is 5 MiB.
-            stream_config: Configuration to apply if the stream is created by
-                the producer. Unset fields inherit the basin's default stream
-                configuration. Ignored if the stream already exists. Sent
-                whenever the underlying session connects.
 
         Returns:
             A :class:`Producer` to use as an async context manager.
@@ -1357,6 +1356,7 @@ class S2Stream:
         """
         if batching is None:
             batching = types.Batching()
+        batching = replace(batching)
         validate_batching(batching)
         validate_max_unacked(max_unacked_bytes, 2 * batching.max_batch_bytes)
         validate_fencing_token(fencing_token)
@@ -1373,7 +1373,7 @@ class S2Stream:
             match_seq_num=match_seq_num,
             max_unacked_bytes=max_unacked_bytes,
             batching=batching,
-            stream_config=stream_config,
+            stream_config=self._stream_config,
         )
 
     @read_only
@@ -1387,7 +1387,6 @@ class S2Stream:
         clamp_to_tail: bool = False,
         wait: int | None = None,
         ignore_command_records: bool = False,
-        stream_config: types.StreamConfig | None = None,
     ) -> types.ReadBatch:
         """Read a batch of records from a stream.
 
@@ -1400,9 +1399,6 @@ class S2Stream:
                 exceeds the tail, instead of raising.
             wait: Number of seconds to wait for records before returning.
             ignore_command_records: Filter out command records from the batch.
-            stream_config: Configuration to apply if the stream is created on
-                read. Unset fields inherit the basin's default stream
-                configuration. Ignored if the stream already exists.
 
         Returns:
             A :class:`ReadBatch` containing sequenced records and an optional
@@ -1416,9 +1412,7 @@ class S2Stream:
             "GET",
             _stream_path(self.name, "/records"),
             params=params,
-            headers=self._request_headers(
-                {"accept": "application/x-protobuf"}, stream_config
-            ),
+            headers=self._request_headers({"accept": "application/x-protobuf"}),
         )
 
         proto_batch = pb.ReadBatch()
@@ -1441,7 +1435,6 @@ class S2Stream:
         clamp_to_tail: bool = False,
         wait: int | None = None,
         retry_policy: types.ReadRetryPolicy = types.ReadRetryPolicy.BUDGETED,
-        stream_config: types.StreamConfig | None = None,
     ) -> ReadSession:
         """Read records from a stream continuously.
 
@@ -1461,10 +1454,6 @@ class S2Stream:
                 reached.
             retry_policy: Whether the session gives up after ``max_attempts``
                 consecutive failed attempts, or keeps retrying.
-            stream_config: Configuration to apply if the stream is created by
-                the session. Unset fields inherit the basin's default stream
-                configuration. Ignored if the stream already exists. Sent
-                whenever the session connects.
 
         Returns:
             A :class:`ReadSession` that yields records.
@@ -1487,7 +1476,7 @@ class S2Stream:
             retry=self._retry,
             retry_policy=retry_policy,
             encryption_key=self._encryption_key,
-            stream_config=stream_config,
+            stream_config=self._stream_config,
         )
         self._client._pool.register_session(session)
         return session
@@ -1499,6 +1488,10 @@ def _s2_request_token() -> str:
 
 def _encode_path_segment(value: str) -> str:
     return quote(value, safe="")
+
+
+def _basin_path(name: str) -> str:
+    return f"/v1/basins/{_encode_path_segment(name)}"
 
 
 def _stream_path(name: str, suffix: str = "") -> str:
