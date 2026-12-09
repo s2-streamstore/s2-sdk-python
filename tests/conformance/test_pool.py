@@ -1,8 +1,12 @@
 import asyncio
+import gc
+import gzip
 import json
 from datetime import timedelta
 
+import h2.connection
 import pytest
+from hyperframe.frame import GoAwayFrame
 
 import s2_sdk._client as client_module
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
@@ -14,12 +18,14 @@ from s2_sdk import (
     Compression,
     ConnectionLostError,
     Endpoints,
+    ReadUnwrittenError,
     Retry,
     SeqNum,
     Timeout,
+    TimeoutError,
 )
 from s2_sdk._s2s._protocol import Message, frame_message
-from tests.conformance._mock_server import MockServer
+from tests.conformance._mock_server import MockRequest, MockServer
 
 
 @pytest.mark.rule("C13b")
@@ -177,4 +183,167 @@ async def test_a_burst_of_requests_dials_its_connections_at_once(
         # 50 requests a connection, and no dial waited for another to finish.
         assert sorted(per_connection.values()) == [20, 50, 50]
         assert most_dialing == 3
+        await client.close()
+
+
+_TAIL = json.dumps({"tail": {"seq_num": 0, "timestamp": 0}}).encode()
+
+
+def _client(server: MockServer, **options: object) -> S2:
+    endpoint = f"http://127.0.0.1:{server.port}"
+    options.setdefault("retry", Retry(max_attempts=1))
+    return S2("token", endpoints=Endpoints(account=endpoint, basin=endpoint), **options)  # type: ignore[arg-type]
+
+
+async def test_request_below_a_goaway_survives_the_idle_reaper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_module, "REAPER_INTERVAL", 0.05)
+    async with MockServer() as server:
+        client = _client(server)
+        stream = client.basin("my-basin-1").stream("s")
+
+        call = asyncio.ensure_future(stream.check_tail())
+        request = await server.next_request()
+        transport = request.conn.transport
+        assert transport is not None
+        # The server will still answer this request, but takes no new ones.
+        transport.write(
+            GoAwayFrame(0, last_stream_id=request.stream_id, error_code=0).serialize()
+        )
+        await asyncio.sleep(0.3)
+        request.respond(200, _TAIL)
+        await asyncio.wait_for(call, 2)
+        await client.close()
+
+
+@pytest.mark.rule("C6")
+async def test_compressed_session_error_response_is_decompressed() -> None:
+    async with MockServer() as server:
+        client = _client(server, compression=Compression.GZIP)
+        stream = client.basin("my-basin-1").stream("s")
+
+        pull = asyncio.ensure_future(stream.read_session(start=SeqNum(5)).__anext__())
+        request = await server.next_request()
+        request.conn.h2.send_headers(
+            request.stream_id, [(":status", "416"), ("content-encoding", "gzip")]
+        )
+        body = json.dumps({"tail": {"seq_num": 3, "timestamp": 1}}).encode()
+        request.send(gzip.compress(body), end=True)
+        with pytest.raises(ReadUnwrittenError) as raised:
+            await asyncio.wait_for(pull, 2)
+        assert raised.value.tail.seq_num == 3
+        await client.close()
+
+
+@pytest.mark.rule("T7b")
+async def test_request_timeout_covers_a_stalled_request_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acknowledge = h2.connection.H2Connection.acknowledge_received_data
+
+    def server_never_acknowledges(
+        self: h2.connection.H2Connection, size: int, stream_id: int
+    ) -> None:
+        if self.config.client_side:
+            acknowledge(self, size, stream_id)
+
+    monkeypatch.setattr(
+        h2.connection.H2Connection,
+        "acknowledge_received_data",
+        server_never_acknowledges,
+    )
+    async with MockServer() as server:
+        client = _client(server, timeout=Timeout(request=timedelta(seconds=0.2)))
+        stream = client.basin("my-basin-1").stream("s")
+        # More than the server's flow-control window, which never reopens.
+        call = stream.append(AppendInput([AppendRecord(bytes(200_000))]))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(call, 3)
+        await client.close()
+
+
+async def test_stream_failure_wakes_a_sender_waiting_for_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        h2.connection.H2Connection,
+        "acknowledge_received_data",
+        lambda self, size, stream_id: None,
+    )
+    monkeypatch.setattr(MockRequest, "_data", lambda self, data: None)
+    async with MockServer() as server:
+        conn = client_module.Connection("127.0.0.1", server.port, None, 1.0)
+        await conn.connect()
+        state = conn.reserve_stream()
+        stream_id = await conn.send_headers(
+            state,
+            [
+                (":method", "POST"),
+                (":path", "/"),
+                (":scheme", "http"),
+                (":authority", "x"),
+            ],
+        )
+        assert conn._h2 is not None
+        await conn.send_data(
+            stream_id, bytes(conn._h2.local_flow_control_window(stream_id))
+        )
+
+        await asyncio.sleep(0.05)  # Let the settings exchange finish.
+
+        # The stream fails after the sender checked it, while it waits to write.
+        await conn._write_lock.acquire()
+        send = asyncio.ensure_future(conn.send_data(stream_id, b"x"))
+        await asyncio.sleep(0)
+        error = ConnectionLostError("failed")
+        conn._fail_stream(state, error)
+        conn._write_lock.release()
+        with pytest.raises(ConnectionLostError, match="failed"):
+            await asyncio.wait_for(send, 2)
+        await conn.close()
+
+
+async def test_abandoned_response_does_not_acknowledge_data_twice() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        stream = client.basin("my-basin-1").stream("s")
+        session = stream.append_session()
+        batches = 300
+        for _ in range(batches):
+            await session.submit(AppendInput([AppendRecord(b"x")]))
+        request = await server.next_request()
+        for _ in range(batches):
+            await asyncio.wait_for(request.inputs.get(), 2)
+        request.respond(200)
+
+        # Every ack in one chunk, so the session closes while reading it.
+        acks = b""
+        for i in range(batches):
+            ack = pb.AppendAck()
+            for position, seq_num in (
+                (ack.start, i),
+                (ack.end, i + 1),
+                (ack.tail, i + 1),
+            ):
+                position.seq_num = seq_num
+                position.timestamp = 2**62
+            acks += frame_message(
+                Message(
+                    ack.SerializeToString(),
+                    terminal=False,
+                    compression=Compression.NONE,
+                )
+            )
+        assert client_module._ACK_THRESHOLD <= len(acks) <= 16384
+        request.send(acks)
+        await asyncio.wait_for(session.close(), 2)
+
+        (pooled,) = (pc for pcs in client._pool._hosts.values() for pc in pcs)
+        assert pooled._conn._h2 is not None
+        window = pooled._conn._h2._inbound_flow_control_window_manager
+        acknowledged = window._bytes_processed
+        gc.collect()
+        await asyncio.sleep(0.05)
+        assert window._bytes_processed == acknowledged
         await client.close()
