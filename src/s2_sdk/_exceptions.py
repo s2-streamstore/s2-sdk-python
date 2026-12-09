@@ -154,7 +154,7 @@ class ConnectionLostError(S2Error):
         return True
 
 
-class TimeoutError(S2Error, builtins.TimeoutError):
+class TimeoutError(S2Error):
     """A response, an ack or a read session heartbeat did not arrive in time."""
 
     @property

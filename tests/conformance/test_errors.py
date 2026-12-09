@@ -46,7 +46,8 @@ def test_every_public_error_is_an_s2_error() -> None:
     ]
     assert len(errors) == 14
     assert all(issubclass(error, s2_sdk.S2Error) for error in errors)
-    assert issubclass(s2_sdk.TimeoutError, builtins.TimeoutError)
+    # asyncio.wait_for() around an SDK call raises the builtin for its own timeout.
+    assert not issubclass(s2_sdk.TimeoutError, builtins.TimeoutError)
     for typed in (
         s2_sdk.SeqNumMismatchError,
         s2_sdk.FencingTokenMismatchError,
