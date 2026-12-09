@@ -121,6 +121,10 @@ class Producer:
         first one."""
         return self._session.last_ack
 
+    @property
+    def _error_scope(self) -> tuple[str | None, str | None]:
+        return self._session._error_scope
+
     @fallible
     async def submit(self, record: AppendRecord) -> RecordSubmitTicket:
         """Submit a record for appending.

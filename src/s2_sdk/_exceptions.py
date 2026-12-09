@@ -39,6 +39,42 @@ class S2Error(Exception):
 
     # Set on an error raised by a call that only reads.
     _read_only = False
+    # What failed, for the message: the operation, the names it acted on, and
+    # the attempts made in the retry budget that ended with this error.
+    _operation: str | None = None
+    _basin: str | None = None
+    _stream: str | None = None
+    _attempts = 1
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self._operation is None:
+            return message
+        scope = self._operation
+        if self._basin is not None:
+            scope += f" basin={self._basin!r}"
+        if self._stream is not None:
+            scope += f" stream={self._stream!r}"
+        if self._attempts > 1:
+            message += f" (after {self._attempts} attempts)"
+        return f"{scope}: {message}"
+
+    def _in(
+        self,
+        operation: str,
+        scope: tuple[str | None, str | None] = (None, None),
+        attempts: int | None = None,
+    ) -> None:
+        """Record what failed, unless a more specific place already did."""
+        if self._operation is None:
+            self._operation = operation
+            self._basin, self._stream = scope
+        if attempts is not None and self._attempts == 1:
+            self._attempts = attempts
+
+    def _wrapping(self, inner: S2Error) -> None:
+        self._operation, self._basin = inner._operation, inner._basin
+        self._stream, self._attempts = inner._stream, inner._attempts
 
     @property
     def has_no_side_effects(self) -> bool:
@@ -141,8 +177,10 @@ class SessionClosedError(S2Error):
 
     def __init__(self, message: str, failure: S2Error | None = None):
         if failure is not None:
-            message = f"{message}: {failure}"
+            message = f"{message}: {Exception.__str__(failure)}"
         super().__init__(message)
+        if failure is not None:
+            self._wrapping(failure)
         self.failure = failure
         self.__cause__ = failure
 
@@ -291,8 +329,9 @@ class IndefiniteAppendError(S2Error):
         self.final_attempt_error = final_attempt_error
         super().__init__(
             "append may have taken effect in an earlier attempt; "
-            f"final attempt failed: {final_attempt_error}"
+            f"final attempt failed: {Exception.__str__(final_attempt_error)}"
         )
+        self._wrapping(final_attempt_error)
         self.__cause__ = final_attempt_error
 
     @property
@@ -396,8 +435,9 @@ def normalize_exception(e: BaseException) -> BaseException:
     return error
 
 
-def _raise_normalized_exception(e: Exception):
+def _raise_normalized_exception(e: Exception, f: Any, args: tuple[Any, ...]):
     normalized = normalize_exception(e)
+    _locate(normalized, f, args)
     if normalized is e:
         raise
     raise normalized from e
@@ -429,13 +469,22 @@ def read_only(f):
     return async_gen_wrapper if isasyncgenfunction(f) else coro_wrapper
 
 
+def _locate(e: Exception, f: Any, args: tuple[Any, ...]) -> None:
+    if isinstance(e, S2Error):
+        owner = args[0] if args else None
+        e._in(
+            f.__qualname__.removesuffix(".__init__"),
+            getattr(owner, "_error_scope", (None, None)),
+        )
+
+
 def fallible(f):
     @wraps(f)
     def sync_wrapper(*args, **kwargs):
         try:
             return f(*args, **kwargs)
         except Exception as e:
-            _raise_normalized_exception(e)
+            _raise_normalized_exception(e, f, args)
 
     @wraps(f)
     async def async_gen_wrapper(*args, **kwargs):
@@ -443,14 +492,14 @@ def fallible(f):
             async for val in f(*args, **kwargs):
                 yield val
         except Exception as e:
-            _raise_normalized_exception(e)
+            _raise_normalized_exception(e, f, args)
 
     @wraps(f)
     async def coro_wrapper(*args, **kwargs):
         try:
             return await f(*args, **kwargs)
         except Exception as e:
-            _raise_normalized_exception(e)
+            _raise_normalized_exception(e, f, args)
 
     if iscoroutinefunction(f):
         return coro_wrapper

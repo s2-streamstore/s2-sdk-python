@@ -34,7 +34,6 @@ from s2_sdk._types import (
     PrefixMatch,
     PublicNetCidrs,
     ReadBatch,
-    ReadLimit,
     Scalar,
     SeqNum,
     SequencedRecord,
@@ -580,32 +579,26 @@ def read_start_params(start: _ReadStart | None) -> dict[str, Any]:
     raise ValidationError("start doesn't match any of the expected types")
 
 
-def read_limit_params(limit: ReadLimit | None) -> dict[str, Any]:
-    params: dict[str, Any] = {}
-    if limit:
-        if limit.count is not None:
-            _check_int("limit.count", limit.count, lo=1)
-            params["count"] = limit.count
-        if limit.bytes is not None:
-            _check_int("limit.bytes", limit.bytes, lo=1)
-            params["bytes"] = limit.bytes
-    return params
-
-
 def read_params(
     start: _ReadStart | None,
-    limit: ReadLimit | None,
-    until_timestamp: int | None,
-    clamp_to_tail: bool,
+    count: int | None,
+    bytes: int | None,
+    until: int | None,
+    clamp: bool,
     wait: int | None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {}
     params.update(read_start_params(start))
-    params.update(read_limit_params(limit))
-    if until_timestamp is not None:
-        _check_int("until_timestamp", until_timestamp)
-        params["until"] = until_timestamp
-    if clamp_to_tail:
+    if count is not None:
+        _check_int("count", count, lo=1)
+        params["count"] = count
+    if bytes is not None:
+        _check_int("bytes", bytes, lo=1)
+        params["bytes"] = bytes
+    if until is not None:
+        _check_int("until", until)
+        params["until"] = until
+    if clamp:
         params["clamp"] = "true"
     if wait is not None:
         _check_int("wait", wait, hi=_U32_MAX)

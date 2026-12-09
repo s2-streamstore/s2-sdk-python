@@ -225,6 +225,7 @@ class S2:
                 request_timeout=self._request_timeout,
                 headers=headers,
                 compression=self._compression,
+                basin=name,
             )
         return self._basin_clients[name]
 
@@ -400,13 +401,16 @@ class S2:
         """
         while True:
             page = await self.list_basins(prefix=prefix, start_after=start_after)
+            last = page.items[-1].name if page.items else None
+            _check_page(last, page.has_more, start_after)
             for info in page.items:
                 if not include_deleted and info.deleted_at is not None:
                     continue
                 yield info
-            if not page.has_more or not page.items:
+            if not page.has_more:
                 break
-            start_after = page.items[-1].name
+            assert last is not None
+            start_after = last
 
     @read_only
     @fallible
@@ -616,11 +620,14 @@ class S2:
         """
         while True:
             page = await self.list_access_tokens(prefix=prefix, start_after=start_after)
+            last = page.items[-1].id if page.items else None
+            _check_page(last, page.has_more, start_after)
             for info in page.items:
                 yield info
-            if not page.has_more or not page.items:
+            if not page.has_more:
                 break
-            start_after = page.items[-1].id
+            assert last is not None
+            start_after = last
 
     @fallible
     async def revoke_access_token(self, id: str) -> None:
@@ -701,11 +708,14 @@ class S2:
             page = await self.list_network_policies(
                 prefix=prefix, start_after=start_after
             )
+            last = page.items[-1].slug if page.items else None
+            _check_page(last, page.has_more, start_after)
             for info in page.items:
                 yield info
-            if not page.has_more or not page.items:
+            if not page.has_more:
                 break
-            start_after = page.items[-1].slug
+            assert last is not None
+            start_after = last
 
     @fallible
     async def create_network_policy(
@@ -908,6 +918,10 @@ class S2Basin:
     def __repr__(self) -> str:
         return f"S2Basin(name={self.name})"
 
+    @property
+    def _error_scope(self) -> tuple[str | None, str | None]:
+        return self._name, None
+
     def __getitem__(self, name: str) -> "S2Stream":
         return self.stream(name)
 
@@ -1097,13 +1111,16 @@ class S2Basin:
         """
         while True:
             page = await self.list_streams(prefix=prefix, start_after=start_after)
+            last = page.items[-1].name if page.items else None
+            _check_page(last, page.has_more, start_after)
             for info in page.items:
                 if not include_deleted and info.deleted_at is not None:
                     continue
                 yield info
-            if not page.has_more or not page.items:
+            if not page.has_more:
                 break
-            start_after = page.items[-1].name
+            assert last is not None
+            start_after = last
 
     @fallible
     async def delete_stream(self, name: str) -> None:
@@ -1212,6 +1229,10 @@ class S2Stream:
 
     def __repr__(self) -> str:
         return f"S2Stream(name={self.name})"
+
+    @property
+    def _error_scope(self) -> tuple[str | None, str | None]:
+        return self._client._basin, self._name
 
     @property
     def name(self) -> str:
@@ -1382,30 +1403,30 @@ class S2Stream:
         self,
         *,
         start: types.SeqNum | types.Timestamp | types.TailOffset,
-        limit: types.ReadLimit | None = None,
-        until_timestamp: int | None = None,
-        clamp_to_tail: bool = False,
+        count: int | None = None,
+        bytes: int | None = None,
+        until: int | None = None,
+        clamp: bool = False,
         wait: int | None = None,
-        ignore_command_records: bool = False,
     ) -> types.ReadBatch:
         """Read a batch of records from a stream.
 
         Args:
             start: Inclusive start position.
-            limit: Maximum number of records or metered bytes to return.
-            until_timestamp: Exclusive upper-bound timestamp. All returned records
+            count: Maximum number of records to return.
+            bytes: Maximum metered bytes of records to return.
+            until: Exclusive upper-bound timestamp. All returned records
                 are guaranteed to have timestamps less than this value.
-            clamp_to_tail: Clamp the start position to the tail when it
+            clamp: Clamp the start position to the tail when it
                 exceeds the tail, instead of raising.
             wait: Number of seconds to wait for records before returning.
-            ignore_command_records: Filter out command records from the batch.
 
         Returns:
             A :class:`ReadBatch` containing sequenced records and an optional
-            tail position. Records can be empty only if ``limit``,
-            ``until_timestamp``, or ``wait`` were provided.
+            tail position. Records can be empty only if ``count``, ``bytes``,
+            ``until``, or ``wait`` were provided.
         """
-        params = read_params(start, limit, until_timestamp, clamp_to_tail, wait)
+        params = read_params(start, count, bytes, until, clamp, wait)
 
         response = await self._retrier(
             self._client.unary_request,
@@ -1413,16 +1434,12 @@ class S2Stream:
             _stream_path(self.name, "/records"),
             params=params,
             headers=self._request_headers({"accept": "application/x-protobuf"}),
+            extra_timeout=float(wait or 0),
         )
 
         proto_batch = pb.ReadBatch()
         proto_batch.ParseFromString(response.content)
         batch = read_batch_from_proto(proto_batch)
-        if ignore_command_records:
-            batch = types.ReadBatch(
-                records=[r for r in batch.records if not r.is_command_record()],
-                tail=batch.tail,
-            )
         return batch
 
     @fallible
@@ -1430,9 +1447,10 @@ class S2Stream:
         self,
         *,
         start: types.SeqNum | types.Timestamp | types.TailOffset | None = None,
-        limit: types.ReadLimit | None = None,
-        until_timestamp: int | None = None,
-        clamp_to_tail: bool = False,
+        count: int | None = None,
+        bytes: int | None = None,
+        until: int | None = None,
+        clamp: bool = False,
         wait: int | None = None,
         retry_policy: types.ReadRetryPolicy = types.ReadRetryPolicy.BUDGETED,
     ) -> ReadSession:
@@ -1444,11 +1462,12 @@ class S2Stream:
         Args:
             start: Inclusive start position. If not specified, the session
                 starts at the tail.
-            limit: Maximum number of records or metered bytes to return across
-                the entire session.
-            until_timestamp: Exclusive upper-bound timestamp. All returned records
+            count: Maximum number of records to return across the entire session.
+            bytes: Maximum metered bytes of records to return across the entire
+                session.
+            until: Exclusive upper-bound timestamp. All returned records
                 are guaranteed to have timestamps less than this value.
-            clamp_to_tail: Clamp the start position to the tail when it
+            clamp: Clamp the start position to the tail when it
                 exceeds the tail, instead of raising.
             wait: Number of seconds to wait for new records when the tail is
                 reached.
@@ -1459,7 +1478,7 @@ class S2Stream:
             A :class:`ReadSession` that yields records.
 
         Note:
-            Sessions without bounds (no ``limit`` or ``until_timestamp``) default
+            Sessions without bounds (no ``count``, ``bytes`` or ``until``) default
             to infinite ``wait``, waiting for new records indefinitely. Sessions with bounds default to zero ``wait``, ending
             when the bounds are met or the tail is reached. Setting a non-zero
             ``wait`` makes a bounded session wait up to that many seconds for
@@ -1469,9 +1488,10 @@ class S2Stream:
             self._client,
             self.name,
             start,
-            limit,
-            until_timestamp,
-            clamp_to_tail,
+            count,
+            bytes,
+            until,
+            clamp,
             wait,
             retry=self._retry,
             retry_policy=retry_policy,
@@ -1488,6 +1508,17 @@ def _s2_request_token() -> str:
 
 def _encode_path_segment(value: str) -> str:
     return quote(value, safe="")
+
+
+def _check_page(last: str | None, has_more: bool, start_after: str) -> None:
+    """Reject a page that would make listing loop forever or go backwards."""
+    if last is None:
+        if has_more:
+            raise ProtocolError("Listing returned an empty page with more to come")
+    elif start_after and last.encode() <= start_after.encode():
+        raise ProtocolError(
+            f"Listing returned {last!r}, which is not after {start_after!r}"
+        )
 
 
 def _basin_path(name: str) -> str:

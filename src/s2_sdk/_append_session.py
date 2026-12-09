@@ -400,9 +400,16 @@ class AppendSession:
             self._send_wake.set()
         return batch
 
+    @property
+    def _error_scope(self) -> tuple[str | None, str | None]:
+        return self._client._basin, self._stream_name
+
     def _close(self, failure: S2Error | None, error: S2Error | None = None) -> None:
         """Close with ``failure``. ``error`` is what ended the last attempt, and
         decides the outcome of each pending batch."""
+        for e in (error, failure):
+            if e is not None:
+                e._in(self._name, self._error_scope, self._retries + 1)
         batches = tuple(self._pending)
         self._pending.clear()
         self._sent = 0

@@ -69,6 +69,7 @@ class HttpClient:
         "_authority",
         "_headers",
         "_compression",
+        "_basin",
     )
 
     def __init__(
@@ -78,7 +79,9 @@ class HttpClient:
         request_timeout: float,
         headers: dict[str, str] | None = None,
         compression: Compression = Compression.NONE,
+        basin: str | None = None,
     ) -> None:
+        self._basin = basin
         self._pool = pool
         self._base_url = base_url
         self._request_timeout = request_timeout
@@ -102,10 +105,13 @@ class HttpClient:
         headers: dict[str, str] | None = None,
         content: bytes | None = None,
         attempt: int = 1,
+        extra_timeout: float = 0.0,
     ) -> Response:
         pc, state = await self._pool.checkout(self._base_url)
         conn = pc._conn
         stream_id: int | None = None
+        status_code: int | None = None
+        loop = asyncio.get_running_loop()
         try:
             url_path = _build_path(path, params)
             h2_headers = self._build_headers(method, url_path, headers, attempt)
@@ -137,10 +143,11 @@ class HttpClient:
                 assert stream_id is not None
                 await conn.send_data(stream_id, body, end_stream=True)
 
-            # Wait for response headers
+            # One deadline covers the whole response, not each part of it.
+            deadline = loop.time() + self._request_timeout + extra_timeout
             resp_headers = await asyncio.wait_for(
                 state.response_headers,
-                timeout=self._request_timeout,
+                timeout=deadline - loop.time(),
             )
             status_code = _status_from_headers(resp_headers)
 
@@ -149,7 +156,7 @@ class HttpClient:
             while True:
                 item = await asyncio.wait_for(
                     state.data_queue.get(),
-                    timeout=self._request_timeout,
+                    timeout=max(0.0, deadline - loop.time()),
                 )
                 if item is None:
                     break
@@ -182,6 +189,9 @@ class HttpClient:
                 pc.retire()
             raise
         except builtins.TimeoutError:
+            if status_code is not None and not 200 <= status_code < 300:
+                # The server did answer; only its error body is missing.
+                raise ServerError(status_code, str(status_code)) from None
             raise TimeoutError("Request timed out") from None
         finally:
             if stream_id is not None:

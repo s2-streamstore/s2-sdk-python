@@ -16,7 +16,6 @@ from s2_sdk import (
     AppendInput,
     AppendRecord,
     Batching,
-    ReadLimit,
     SeqNum,
     StreamConfig,
     TailOffset,
@@ -56,7 +55,7 @@ async def main():
         # ANCHOR: simple-read
         batch = await stream.read(
             start=SeqNum(0),
-            limit=ReadLimit(count=100),
+            count=100,
         )
 
         for record in batch.records:
@@ -166,7 +165,7 @@ async def read_session_until(stream):
     one_hour_ago_ms = int((time.time() - 3600) * 1000)
     async with stream.read_session(
         start=SeqNum(0),
-        until_timestamp=one_hour_ago_ms,
+        until=one_hour_ago_ms,
     ) as session:
         async for record in session:
             print(f"[{record.seq_num}] {record.body}")

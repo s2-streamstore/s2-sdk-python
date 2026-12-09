@@ -25,7 +25,6 @@ from s2_sdk import (
     CommandRecord,
     Compression,
     Endpoints,
-    ReadLimit,
     Retry,
     S2Error,
     SeqNum,
@@ -216,24 +215,18 @@ async def _number_validity(field: str, value: Any) -> str:
         case "read.start.tail_offset":
             return await _async_validity(lambda: stream.read(start=TailOffset(value)))
         case "read.stop.count":
-            return await _async_validity(
-                lambda: stream.read(start=start, limit=ReadLimit(count=value))
-            )
+            return await _async_validity(lambda: stream.read(start=start, count=value))
         case "read.stop.bytes":
-            return await _async_validity(
-                lambda: stream.read(start=start, limit=ReadLimit(bytes=value))
-            )
+            return await _async_validity(lambda: stream.read(start=start, bytes=value))
         case "read.stop.until":
-            return await _async_validity(
-                lambda: stream.read(start=start, until_timestamp=value)
-            )
+            return await _async_validity(lambda: stream.read(start=start, until=value))
         case "read.stop.wait":
             return await _async_validity(lambda: stream.read(start=start, wait=value))
         case "read_session.stop.count" | "read_session.stop.bytes":
-            limit = ReadLimit(**{field.rsplit(".", 1)[1]: value})
+            limit = {field.rsplit(".", 1)[1]: value}
 
             async def read_session() -> None:
-                session = stream.read_session(start=start, limit=limit)
+                session = stream.read_session(start=start, **limit)
                 try:
                     await anext(aiter(session))
                 finally:
@@ -870,7 +863,7 @@ class _ReadStateRunner:
         self.client = client
         start = case["start"]
         stop = case.get("stop", {})
-        options: dict[str, Any] = {"clamp_to_tail": start.get("clamp", False)}
+        options: dict[str, Any] = {"clamp": start.get("clamp", False)}
         for key, cls in (
             ("seq_num", SeqNum),
             ("timestamp", Timestamp),
@@ -878,13 +871,11 @@ class _ReadStateRunner:
         ):
             if key in start:
                 options["start"] = cls(int(start[key]))
-        if "count" in stop or "bytes" in stop:
-            options["limit"] = ReadLimit(
-                count=int(stop["count"]) if "count" in stop else None,
-                bytes=int(stop["bytes"]) if "bytes" in stop else None,
-            )
+        for key in ("count", "bytes"):
+            if key in stop:
+                options[key] = int(stop[key])
         if "until" in stop:
-            options["until_timestamp"] = int(stop["until"])
+            options["until"] = int(stop["until"])
         if "wait" in stop:
             options["wait"] = int(stop["wait"])
         self.session = client.basin("my-basin-1").stream("s").read_session(**options)

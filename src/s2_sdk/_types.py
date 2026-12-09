@@ -392,17 +392,6 @@ class Batching:
 
 
 @dataclass(slots=True)
-class ReadLimit:
-    """Limits for read operations."""
-
-    count: int | None = None
-    """Maximum number of records to return."""
-
-    bytes: int | None = None
-    """Maximum cumulative size of records calculated using :func:`metered_bytes`."""
-
-
-@dataclass(slots=True)
 class SequencedRecord:
     """Record read from a stream."""
 

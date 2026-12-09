@@ -1,4 +1,6 @@
+import asyncio
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -6,15 +8,23 @@ import pytest
 from s2_sdk import (
     S2,
     AccessTokenScope,
+    AppendInput,
+    AppendRecord,
     ConnectError,
+    Endpoints,
     NetworkPolicy,
+    ProtocolError,
     PublicNetCidrs,
     Retry,
+    S2Basin,
     S2Error,
+    SeqNum,
     ServerError,
+    Timeout,
     TimeoutError,
 )
 from s2_sdk._client import HttpClient
+from tests.conformance._mock_server import MockServer
 
 _BASIN = "my-basin-1"
 
@@ -98,3 +108,96 @@ async def test_delete_succeeds_only_on_own_not_found_code(
             with pytest.raises(ServerError) as raised:
                 await delete()
             assert raised.value is error
+
+
+def _mock_client(server: MockServer, **kwargs: Any) -> S2:
+    endpoint = f"http://127.0.0.1:{server.port}"
+    kwargs.setdefault(
+        "retry", Retry(min_base_delay=timedelta(0), max_base_delay=timedelta(0))
+    )
+    return S2("token", endpoints=Endpoints(account=endpoint, basin=endpoint), **kwargs)
+
+
+@pytest.mark.rule("E7")
+async def test_message_names_operation_resources_and_attempts() -> None:
+    async with MockServer() as server:
+        client = _mock_client(server)
+        call = asyncio.ensure_future(client.basin(_BASIN).stream("s").check_tail())
+        for _ in range(3):
+            request = await server.next_request()
+            request.respond(500, b'{"code":"storage","message":"boom"}')
+        with pytest.raises(ServerError) as failed:
+            await call
+        message = str(failed.value)
+        assert "check_tail" in message and "boom" in message
+        assert _BASIN in message and "'s'" in message and "3 attempts" in message
+        assert failed.value.message == "boom"
+        await client.close()
+
+
+@pytest.mark.rule("T7b")
+async def test_request_timeout_bounds_the_whole_response() -> None:
+    async with MockServer() as server:
+        client = _mock_client(
+            server,
+            timeout=Timeout(request=timedelta(seconds=0.3)),
+            retry=Retry(max_attempts=1),
+        )
+        stream = client.basin(_BASIN).stream("s")
+
+        async def trickle(status: int) -> None:
+            request = await server.next_request()
+            request.respond(status)
+            for _ in range(8):
+                await asyncio.sleep(0.1)
+                if request.closed.is_set():
+                    return
+                request.send(b" ")
+
+        # Each chunk arrives within the timeout; the response as a whole does not.
+        server_side = asyncio.ensure_future(trickle(200))
+        with pytest.raises(TimeoutError):
+            await stream.append(AppendInput([AppendRecord(b"x")]))
+        await server_side
+
+        # An error response that never completes is still that error.
+        server_side = asyncio.ensure_future(trickle(404))
+        with pytest.raises(ServerError) as failed:
+            await stream.append(AppendInput([AppendRecord(b"x")]))
+        assert failed.value.status == 404 and failed.value.code is None
+        await server_side
+
+        # A read may take `wait` longer.
+        read = asyncio.ensure_future(stream.read(start=SeqNum(0), wait=1))
+        request = await server.next_request()
+        await asyncio.sleep(0.6)
+        assert not read.done()
+        request.respond(200, b"")
+        assert (await read).records == []
+        await client.close()
+
+
+@pytest.mark.rule("M7")
+async def test_list_all_rejects_pages_that_cannot_advance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def pages(*names: list[str]) -> None:
+        remaining = iter(names)
+
+        async def list_streams(self: Any, **kwargs: Any) -> Any:
+            items = [SimpleNamespace(name=n, deleted_at=None) for n in next(remaining)]
+            return SimpleNamespace(items=items, has_more=True)
+
+        monkeypatch.setattr(S2Basin, "list_streams", list_streams)
+
+    basin = _client().basin(_BASIN)
+    for served, yielded in (
+        ([["a", "b"], []], ["a", "b"]),
+        ([["a", "b"], ["c", "b"]], ["a", "b"]),
+    ):
+        pages(*served)
+        seen = []
+        with pytest.raises(ProtocolError):
+            async for info in basin.list_all_streams():
+                seen.append(info.name)
+        assert seen == yielded

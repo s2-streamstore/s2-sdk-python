@@ -19,7 +19,6 @@ from s2_sdk import (
     Encryption,
     Endpoints,
     FencingTokenMismatchError,
-    ReadLimit,
     ReadUnwrittenError,
     S2Basin,
     S2Stream,
@@ -331,11 +330,11 @@ class TestStreamOperations:
             )
         )
 
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=2))
+        batch = await stream.read(start=SeqNum(0), count=2)
 
         assert len(batch.records) == 2
 
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=20))
+        batch = await stream.read(start=SeqNum(0), bytes=20)
 
         total_bytes = sum(metered_bytes(r) for r in batch.records)
         assert total_bytes <= 20
@@ -360,7 +359,7 @@ class TestStreamOperations:
         assert batch.records[0].body == b"record-3"
         assert batch.records[1].body == b"record-4"
 
-    async def test_read_until_timestamp(self, stream: S2Stream):
+    async def test_read_until(self, stream: S2Stream):
         timestamp_0 = now_ms()
         await asyncio.sleep(0.2)
         timestamp_1 = now_ms()
@@ -377,9 +376,7 @@ class TestStreamOperations:
             )
         )
 
-        batch = await stream.read(
-            start=Timestamp(timestamp_0), until_timestamp=timestamp_2
-        )
+        batch = await stream.read(start=Timestamp(timestamp_0), until=timestamp_2)
         assert len(batch.records) == 2
         assert batch.records[0].timestamp == timestamp_0
         assert batch.records[1].timestamp == timestamp_1
@@ -395,44 +392,42 @@ class TestStreamOperations:
         await stream.append(
             AppendInput(records=[AppendRecord(body=f"r{i}".encode()) for i in range(5)])
         )
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=3))
+        batch = await stream.read(start=SeqNum(0), count=3)
         assert len(batch.records) == 3
 
     async def test_read_count_limit_exact(self, stream: S2Stream):
         await stream.append(
             AppendInput(records=[AppendRecord(body=f"r{i}".encode()) for i in range(3)])
         )
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=3))
+        batch = await stream.read(start=SeqNum(0), count=3)
         assert len(batch.records) == 3
 
     async def test_read_count_limit_exceeds(self, stream: S2Stream):
         await stream.append(
             AppendInput(records=[AppendRecord(body=f"r{i}".encode()) for i in range(3)])
         )
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=100))
+        batch = await stream.read(start=SeqNum(0), count=100)
         assert len(batch.records) == 3
 
     async def test_read_bytes_limit_partial(self, stream: S2Stream):
         await stream.append(
             AppendInput(records=[AppendRecord(body=b"x" * 100) for _ in range(5)])
         )
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=200))
+        batch = await stream.read(start=SeqNum(0), bytes=200)
         total = sum(metered_bytes(r) for r in batch.records)
         assert total <= 200
 
     async def test_read_bytes_limit_exact(self, stream: S2Stream):
         record = AppendRecord(body=b"x" * 100)
         await stream.append(AppendInput(records=[record]))
-        batch = await stream.read(
-            start=SeqNum(0), limit=ReadLimit(bytes=metered_bytes(record))
-        )
+        batch = await stream.read(start=SeqNum(0), bytes=metered_bytes(record))
         assert len(batch.records) == 1
 
     async def test_read_bytes_limit_exceeds(self, stream: S2Stream):
         await stream.append(
             AppendInput(records=[AppendRecord(body=b"x" * 10) for _ in range(3)])
         )
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(bytes=100000))
+        batch = await stream.read(start=SeqNum(0), bytes=100000)
         assert len(batch.records) == 3
 
     async def test_read_count_over_max_clamps(self, stream: S2Stream):
@@ -448,7 +443,7 @@ class TestStreamOperations:
             )
         )
 
-        batch = await stream.read(start=SeqNum(0), limit=ReadLimit(count=2000))
+        batch = await stream.read(start=SeqNum(0), count=2000)
         assert len(batch.records) == 1000
 
     async def test_read_bytes_over_max_clamps(self, stream: S2Stream):
@@ -456,9 +451,7 @@ class TestStreamOperations:
         await stream.append(AppendInput(records=[AppendRecord(body=body)]))
         await stream.append(AppendInput(records=[AppendRecord(body=body)]))
 
-        batch = await stream.read(
-            start=SeqNum(0), limit=ReadLimit(bytes=2 * 1024 * 1024)
-        )
+        batch = await stream.read(start=SeqNum(0), bytes=2 * 1024 * 1024)
         total = sum(metered_bytes(r) for r in batch.records)
         assert total <= 1024 * 1024
         assert len(batch.records) == 1
@@ -475,7 +468,7 @@ class TestStreamOperations:
         assert ack.end.seq_num == 4
 
         bytes_limit = metered_bytes(r1) + metered_bytes(r2)
-        batch = await stream.read(start=SeqNum(1), limit=ReadLimit(bytes=bytes_limit))
+        batch = await stream.read(start=SeqNum(1), bytes=bytes_limit)
         assert len(batch.records) == 2
         assert batch.records[0].seq_num == 1
         assert batch.records[0].body == b"ipsum"
@@ -495,7 +488,7 @@ class TestStreamOperations:
             )
         )
 
-        batch = await stream.read(start=Timestamp(base + 2), limit=ReadLimit(count=1))
+        batch = await stream.read(start=Timestamp(base + 2), count=1)
         assert len(batch.records) == 1
         assert batch.records[0].seq_num == 2
         assert batch.records[0].timestamp == base + 2
@@ -515,9 +508,7 @@ class TestStreamOperations:
         )
 
         bytes_limit = metered_bytes(r1) + 5
-        batch = await stream.read(
-            start=Timestamp(base + 1), limit=ReadLimit(bytes=bytes_limit)
-        )
+        batch = await stream.read(start=Timestamp(base + 1), bytes=bytes_limit)
         assert len(batch.records) == 1
         assert batch.records[0].seq_num == 1
         assert batch.records[0].timestamp == base + 1
@@ -556,20 +547,20 @@ class TestStreamOperations:
         assert batch.tail.seq_num == 0
         assert batch.tail.timestamp == 0
 
-    async def test_read_beyond_tail_with_clamp_to_tail(self, stream: S2Stream):
+    async def test_read_beyond_tail_with_clamp(self, stream: S2Stream):
         await stream.append(AppendInput(records=[AppendRecord(body=b"lorem")]))
 
-        batch = await stream.read(start=SeqNum(10), clamp_to_tail=True)
+        batch = await stream.read(start=SeqNum(10), clamp=True)
         assert batch.records == []
         assert batch.tail is not None
         assert batch.tail.seq_num == 1
 
-    async def test_read_beyond_tail_with_clamp_to_tail_and_wait_returns_empty(
+    async def test_read_beyond_tail_with_clamp_and_wait_returns_empty(
         self, stream: S2Stream
     ):
         await stream.append(AppendInput(records=[AppendRecord(body=b"lorem")]))
 
-        batch = await stream.read(start=SeqNum(10), clamp_to_tail=True, wait=1)
+        batch = await stream.read(start=SeqNum(10), clamp=True, wait=1)
         assert batch.records == []
 
     async def test_read_empty_stream_with_wait_returns_empty(self, stream: S2Stream):
@@ -589,7 +580,7 @@ class TestStreamOperations:
         )
 
         with pytest.raises(ServerError):
-            await stream.read(start=Timestamp(base + 2), until_timestamp=base + 2)
+            await stream.read(start=Timestamp(base + 2), until=base + 2)
 
     async def test_read_nonexistent_stream_errors(self, shared_basin: S2Basin):
         nonexistent = shared_basin.stream("nonexistent-stream-xyz")
@@ -756,9 +747,7 @@ class TestStreamOperations:
             )
         )
 
-        async with stream.read_session(
-            start=SeqNum(0), limit=ReadLimit(count=2)
-        ) as session:
+        async with stream.read_session(start=SeqNum(0), count=2) as session:
             records = [record async for record in session]
             assert not session.is_open
             assert session.next_seq_num == 2
@@ -809,13 +798,13 @@ class TestStreamOperations:
                     async for _ in session:
                         pass
 
-    async def test_read_session_clamp_to_tail_tails(self, stream: S2Stream):
+    async def test_read_session_clamp_tails(self, stream: S2Stream):
         await stream.append(AppendInput(records=[AppendRecord(body=b"data")]))
         received = []
         with pytest.raises(asyncio.TimeoutError):
             async with asyncio.timeout(1):
                 async with stream.read_session(
-                    start=SeqNum(100), clamp_to_tail=True
+                    start=SeqNum(100), clamp=True
                 ) as session:
                     async for record in session:
                         received.append(record)
@@ -860,7 +849,7 @@ class TestAutoCreateStreamConfig:
         elif operation == "read_session":
             async with stream.read_session(
                 start=SeqNum(0),
-                limit=ReadLimit(count=1),
+                count=1,
             ) as session:
                 async for record in session:
                     raise AssertionError(f"unexpected record: {record}")

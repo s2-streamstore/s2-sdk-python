@@ -31,7 +31,6 @@ from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
     ReadBatch,
-    ReadLimit,
     ReadRetryPolicy,
     Retry,
     SeqNum,
@@ -119,7 +118,6 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         "_headers",
         "_idle_since",
         "_last_tail",
-        "_limit",
         "_next_seq_num",
         "_reconnect_limiter",
         "_remaining_bytes",
@@ -131,11 +129,11 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         "_retry_at",
         "_signal",
         "_start",
-        "_clamp_to_tail",
+        "_clamp",
         "_state",
         "_stream_name",
         "_unbounded",
-        "_until_timestamp",
+        "_until",
         "_wait",
     )
 
@@ -144,9 +142,10 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         client: HttpClient,
         stream_name: str,
         start: SeqNum | Timestamp | TailOffset | None,
-        limit: ReadLimit | None,
-        until_timestamp: int | None,
-        clamp_to_tail: bool,
+        count: int | None,
+        bytes: int | None,
+        until: int | None,
+        clamp: bool,
         wait: int | None,
         retry: Retry,
         retry_policy: ReadRetryPolicy,
@@ -154,13 +153,12 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         stream_config: str | None = None,
     ) -> None:
         # Reject invalid options here rather than when the session first connects.
-        read_params(start, limit, until_timestamp, clamp_to_tail, wait)
+        read_params(start, count, bytes, until, clamp, wait)
         self._client = client
         self._stream_name = stream_name
         self._start = start
-        self._limit = limit
-        self._until_timestamp = until_timestamp
-        self._clamp_to_tail = clamp_to_tail
+        self._until = until
+        self._clamp = clamp
         self._wait = wait
         self._retry = retry
         self._unbounded = retry_policy == ReadRetryPolicy.UNBOUNDED
@@ -177,7 +175,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         self._next_seq_num: int | None = None
         # Whether the position to resume from is known.
         self._resolved = False
-        if isinstance(start, SeqNum) and not clamp_to_tail:
+        if isinstance(start, SeqNum) and not clamp:
             self._next_seq_num = start.value
             self._resolved = True
         self._last_tail: StreamPosition | None = None
@@ -188,8 +186,8 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         # Fetched records not delivered yet, and the tail their batch carried.
         self._buffer: deque[SequencedRecord] = deque()
         self._batch_tail: StreamPosition | None = None
-        self._remaining_count = limit.count if limit is not None else None
-        self._remaining_bytes = limit.bytes if limit is not None else None
+        self._remaining_count = count
+        self._remaining_bytes = bytes
         # Whether the buffered records are the last of a count or bytes limit.
         self._exhausted = False
 
@@ -282,6 +280,10 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             self._settle(_State.FINISHED)
         return record
 
+    @property
+    def _error_scope(self) -> tuple[str | None, str | None]:
+        return self._client._basin, self._stream_name
+
     def _ending_of_iteration(self) -> BaseException:
         if self._state is _State.CLOSED:
             return SessionClosedError("ReadSession is closed")
@@ -296,6 +298,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         self._state = state
         if failure is not None:
             failure._read_only = True
+            failure._in("ReadSession", self._error_scope, self._retries + 1)
         self._failure = failure
         self._buffer.clear()
         self._end_attempt()
@@ -378,12 +381,14 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             clamp = False
         else:
             start = self._start
-            clamp = self._clamp_to_tail
-        limit = None
-        if self._limit is not None:
-            limit = ReadLimit(self._remaining_count, self._remaining_bytes)
+            clamp = self._clamp
         return read_params(
-            start, limit, self._until_timestamp, clamp, self._remaining_wait()
+            start,
+            self._remaining_count,
+            self._remaining_bytes,
+            self._until,
+            clamp,
+            self._remaining_wait(),
         )
 
     def _remaining_wait(self) -> int | None:
@@ -540,7 +545,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         if (
             self._remaining_count is None
             and self._remaining_bytes is None
-            and self._until_timestamp is None
+            and self._until is None
             and self._wait is None
         ):
             self._attempt_failed(

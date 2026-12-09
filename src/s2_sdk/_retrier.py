@@ -83,6 +83,8 @@ class Retrier:
                         self.should_retry_on(e),
                         attempt >= max_retries,
                     )
+                    if isinstance(e, S2Error):
+                        e._attempts = attempt + 1
                     raise with_prior_uncertainty(e, prior_uncertainty)
 
 
