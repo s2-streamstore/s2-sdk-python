@@ -145,7 +145,8 @@ A `ReadSession` now yields one `SequencedRecord` at a time instead of a
 
 - `caught_up()` is replaced by `until_caught_up()`, an iterator that yields
   records and ends once the session has caught up to the tail. The session
-  stays open, so you can keep iterating it afterwards.
+  stays open, so you can keep iterating it afterwards. `caught_up()` resolved
+  to the tail position; read `session.last_observed_tail` for it now.
 - `is_caught_up` is a property, not a method.
 - New properties: `next_seq_num`, `last_observed_tail` and `is_open`.
 - Opening a session sends no request. The first request goes out when you
@@ -200,13 +201,19 @@ async for batch in session:
 while True:
     try:
         record = await asyncio.wait_for(anext(session), timeout=15)
-    except asyncio.TimeoutError:
+    except S2Error:
+        raise
+    except TimeoutError:
         await send_keepalive()
         continue
     except StopAsyncIteration:
         break
     await send(record)
 ```
+
+Keep the `except S2Error` clause first. `s2_sdk.TimeoutError` is also a builtin
+`TimeoutError`, so without it a session that failed with a timeout would be
+taken for a quiet stream.
 
 ### Stream configuration and encryption key
 
@@ -234,6 +241,9 @@ async with stream.producer() as producer:
     ...
 ```
 
+`s2[basin][stream]` has no place for `stream_config`, so code that used it and
+needs the configuration switches to `s2[basin].stream(name, stream_config=...)`.
+
 A helper that took `stream_config` next to a stream handle, and passed it on to
 each call, can no longer do that. Set `stream_config` where the handle is
 created and drop the argument from the helper.
@@ -247,7 +257,9 @@ text. An empty key is now a `ValidationError`.
 
 - `Batcher`: an async iterator of `AppendInput` over an async stream of
   records, with `linger`. This is the replacement for `append_inputs()`.
-- `batch_records()`: the same for a plain iterable, with no waiting.
+- `batch_records()`: the same for a plain iterable, with no waiting. Both
+  yield `AppendInput`. `append_record_batches()` yielded a list of records, so
+  code that used it now reads `batch.records`.
 - `BatchAccumulator`: `push()`, `take()` and `clear()`, if you drive batching
   yourself.
 

@@ -1383,7 +1383,11 @@ class S2Stream:
             batching = types.Batching()
         batching = replace(batching)
         validate_batching(batching)
-        validate_max_unacked(max_unacked_bytes, 2 * batching.max_batch_bytes)
+        validate_max_unacked(
+            max_unacked_bytes,
+            2 * batching.max_batch_bytes,
+            "twice Batching.max_batch_bytes",
+        )
         validate_fencing_token(fencing_token)
         if match_seq_num is not None:
             types._check_int("match_seq_num", match_seq_num)
