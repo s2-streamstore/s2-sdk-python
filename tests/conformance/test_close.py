@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -8,9 +9,12 @@ from s2_sdk import (
     AbortedError,
     AppendInput,
     AppendRecord,
+    Batching,
     ClientClosedError,
+    RecordSubmitTicket,
     S2Error,
     SeqNum,
+    SessionClosedError,
 )
 from s2_sdk._client import ConnectionPool
 
@@ -104,3 +108,34 @@ async def test_close_aborts_read_session(monkeypatch: pytest.MonkeyPatch) -> Non
     with pytest.raises(AbortedError) as again:
         await session.__anext__()
     assert again.value is error
+
+
+@pytest.mark.rule("A8c")
+async def test_cancelled_worker_aborts_its_lingering_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = _hang_requests(monkeypatch)
+    async with S2("token") as client:
+        stream = client.basin("my-basin-1").stream("s")
+        producer = stream.producer(batching=Batching(linger=timedelta(minutes=1)))
+        accepted: asyncio.Future[RecordSubmitTicket] = (
+            asyncio.get_running_loop().create_future()
+        )
+
+        async def worker() -> None:
+            async with producer:
+                accepted.set_result(await producer.submit(AppendRecord(b"work")))
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(worker())
+        ticket = await accepted
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        with pytest.raises(SessionClosedError) as unsent:
+            await ticket
+        with pytest.raises(AbortedError) as aborted:
+            await producer.close()
+        assert unsent.value.failure is aborted.value
+        assert isinstance(aborted.value.__cause__, asyncio.CancelledError)
+        assert not started.is_set()
