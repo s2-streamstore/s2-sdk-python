@@ -13,8 +13,8 @@ from s2_sdk import (
     ValidationError,
 )
 
-# The shared `batcher` vectors cover limits, chaining and termination; these
-# cover what vectors cannot script: timing and the accumulator's push contract.
+# The shared vectors cover limits, chaining and source consumption. These
+# tests also exercise Python source errors and the accumulator's push contract.
 
 
 @pytest.mark.asyncio
@@ -51,27 +51,6 @@ async def test_no_input_is_read_while_a_batch_awaits_consumption():
     await asyncio.sleep(0.05)
     assert read == 2
     await batcher.aclose()
-
-
-async def test_closing_after_linger_leaves_later_arrivals_in_the_queue():
-    queue: asyncio.Queue[AppendRecord] = asyncio.Queue()
-
-    async def source() -> AsyncIterator[AppendRecord]:
-        while True:
-            yield await queue.get()
-
-    first, later = AppendRecord(b"first"), AppendRecord(b"later")
-    queue.put_nowait(first)
-    async with aclosing(
-        Batcher(source(), batching=Batching(linger=timedelta(0)))
-    ) as batches:
-        assert list((await anext(batches)).records) == [first]
-
-    queue.put_nowait(later)
-    await asyncio.sleep(0)  # Give any outstanding receive a chance to take it.
-    assert queue.get_nowait() == later
-    with pytest.raises(StopAsyncIteration):
-        await anext(batches)
 
 
 @pytest.mark.parametrize("stop", [False, True], ids=["resume", "stop"])
