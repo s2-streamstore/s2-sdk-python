@@ -541,7 +541,7 @@ class AppendSession:
                 await response.raise_error()
 
             started = loop.time()
-            messages = read_messages(response.aiter_bytes())
+            messages = read_messages(response.aiter_bytes(), self._compression)
             next_message: asyncio.Task[Message | None] | None = None
             try:
                 while self._state is not _State.CLOSED:

@@ -55,11 +55,30 @@ _ACK_THRESHOLD = 10 * 1024  # 10 KiB — ack frequently to keep window open
 
 
 _COMPRESSION_ENCODING = {
+    Compression.NONE: "identity",
     Compression.ZSTD: "zstd",
     Compression.GZIP: "gzip",
 }
 
-_ENCODING_COMPRESSION = {v: k for k, v in _COMPRESSION_ENCODING.items()}
+
+def _decode_body(
+    body: bytes, headers: list[tuple[str, str]], compression: Compression
+) -> bytes | None:
+    """The response body decoded, or ``None`` if it is not in ``identity`` or
+    the configured encoding, or does not decode."""
+    encoding = (_header_value(headers, "content-encoding") or "identity").strip()
+    encoding = encoding.lower()
+    if encoding == "identity":
+        return body
+    if (
+        compression is Compression.NONE
+        or encoding != _COMPRESSION_ENCODING[compression]
+    ):
+        return None
+    try:
+        return decompress(body, compression)
+    except ValueError:
+        return None
 
 
 class HttpClient:
@@ -173,19 +192,17 @@ class HttpClient:
 
             resp_body = b"".join(chunks)
 
-            # Decompress response body
-            content_encoding = _header_value(resp_headers, "content-encoding")
-            if (
-                content_encoding is not None
-                and content_encoding in _ENCODING_COMPRESSION
-            ):
-                resp_body = decompress(
-                    resp_body, _ENCODING_COMPRESSION[content_encoding]
-                )
-
-            response = Response(status_code, resp_body, resp_headers)
+            decoded = _decode_body(resp_body, resp_headers, self._compression)
             if not 200 <= status_code < 300:
-                _raise_response_error(response)
+                # An unreadable error body leaves a plain ServerError (E2).
+                _raise_response_error(
+                    Response(status_code, decoded or b"", resp_headers)
+                )
+            if decoded is None:
+                raise ProtocolError(
+                    "Response body has an unexpected or undecodable content-encoding"
+                )
+            response = Response(status_code, decoded, resp_headers)
         except S2Error as e:
             if isinstance(e, ServerError) and e._retires_connection():
                 pc.retire()
@@ -321,10 +338,7 @@ class HttpClient:
             ("user-agent", _USER_AGENT),
             ("s2-attempt", str(attempt)),
         ]
-        if self._compression != Compression.NONE:
-            headers.append(
-                ("accept-encoding", _COMPRESSION_ENCODING[self._compression])
-            )
+        headers.append(("accept-encoding", _COMPRESSION_ENCODING[self._compression]))
         if self._headers:
             for k, v in self._headers.items():
                 headers.append((k.lower(), v))

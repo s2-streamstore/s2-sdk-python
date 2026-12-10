@@ -369,5 +369,8 @@ Code that still type-checks can behave differently in these ways:
   connection idle for 90 seconds is closed, and a connection with active
   requests that goes quiet is probed with an HTTP/2 PING and dropped if the
   PING is not answered.
+- **Compression.** Every request states the encoding it accepts, `identity`
+  when `compression` is `Compression.NONE`. A response in any other encoding
+  fails with `ProtocolError`; it used to be decompressed whatever the setting.
 - **Records are copied when submitted.** Changing a record, `Retry` or
   `Batching` object after passing it to the SDK has no effect.

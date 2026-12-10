@@ -91,10 +91,12 @@ def deframe_message(data: bytes) -> Message:
 class MessageDecoder:
     """Incrementally decodes a session response body into messages."""
 
-    __slots__ = ("_buf",)
+    __slots__ = ("_accept", "_buf")
 
-    def __init__(self) -> None:
+    def __init__(self, accept: Compression | None = None) -> None:
         self._buf = bytearray()
+        # The compression the session asked for; None accepts any.
+        self._accept = accept
 
     def feed(self, chunk: bytes) -> None:
         self._buf.extend(chunk)
@@ -125,6 +127,11 @@ class MessageDecoder:
 
         body = message.body
         if message.compression != Compression.NONE:
+            if self._accept is not None and message.compression != self._accept:
+                raise ProtocolError(
+                    f"Session message has unexpected compression "
+                    f"{message.compression.value}"
+                )
             try:
                 body = decompress(body, message.compression, _MAX_BODY_LEN)
             except ValueError as e:
@@ -140,13 +147,14 @@ class MessageDecoder:
 
 async def read_messages(
     byte_stream: AsyncIterator[bytes],
+    accept: Compression | None = None,
 ) -> AsyncIterator[Message]:
     """Yield a session's messages, decompressed.
 
     Ends when the byte stream ends between messages. Raises the ``ServerError``
     carried by a terminal message.
     """
-    decoder = MessageDecoder()
+    decoder = MessageDecoder(accept)
     while True:
         try:
             chunk = await byte_stream.__anext__()

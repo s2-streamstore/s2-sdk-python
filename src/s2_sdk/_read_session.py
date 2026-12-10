@@ -30,6 +30,7 @@ from s2_sdk._s2s._protocol import Message, MessageDecoder
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
+    Compression,
     ReadBatch,
     ReadRetryPolicy,
     Retry,
@@ -74,8 +75,8 @@ class _Attempt:
         "task",
     )
 
-    def __init__(self, sent_wait: int | None) -> None:
-        self.decoder = MessageDecoder()
+    def __init__(self, sent_wait: int | None, compression: Compression) -> None:
+        self.decoder = MessageDecoder(compression)
         self.demand = asyncio.Event()
         # When the heartbeat timer expires, while one is running.
         self.deadline: float | None = None
@@ -399,7 +400,9 @@ class ReadSession(AsyncIterator[SequencedRecord]):
 
     def _open_attempt(self) -> _Attempt:
         params = self._request_params()
-        attempt = self._attempt = _Attempt(params.get("wait"))
+        attempt = self._attempt = _Attempt(
+            params.get("wait"), self._client._compression
+        )
         attempt.task = asyncio.get_running_loop().create_task(
             self._run_attempt(attempt, params, self._retries + 1)
         )
