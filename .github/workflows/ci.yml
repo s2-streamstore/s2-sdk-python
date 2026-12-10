@@ -25,6 +25,8 @@ jobs:
           uv sync --all-groups --locked
       - name: Code quality check
         run: uv run poe cq-check
+      - name: Import the SDK with its minimum supported protobuf runtime
+        run: uv run --isolated --no-project --with . --with 'protobuf==6.31.1' python -c 'import s2_sdk'
       - name: Unit tests
         run: uv run pytest tests/ -v -m 'not (account or basin or stream or metrics or correctness)'
       - name: Check docs build

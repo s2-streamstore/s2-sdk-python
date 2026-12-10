@@ -14,7 +14,8 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "grpcio-tools>=1.69.0",
+    # grpcio-tools 1.81 generates code that requires a newer protobuf runtime.
+    "grpcio-tools>=1.69.0,<1.81",
     "mypy>=1.14.1",
     "poethepoet>=0.36.0",
     "ruff>=0.9.1",
