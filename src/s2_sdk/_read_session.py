@@ -230,8 +230,10 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         """Iterate this session's records until it is caught up.
 
         Ends at once, without any I/O, if the session :attr:`is_caught_up`
-        already. Ending or leaving this iteration does not close the session:
-        iterating the session afterwards continues with the next record.
+        already. A session limit or wait expiry can also end iteration, even
+        short of the tail. Check :attr:`is_caught_up` to tell whether the
+        observed tail was reached. If :attr:`is_open` is still true, iterating
+        the session afterwards continues with the next record.
         """
         return _UntilCaughtUp(self)
 

@@ -6,11 +6,13 @@ This release makes the SDK follow the shared
 [S2 SDK specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md),
 so names, errors and session behavior now match the other S2 SDKs.
 
-Most of the changes are renamed or removed names and arguments. Run a type
-checker (`mypy`, `pyright`) first: it reports each of them, including arguments
-that no longer exist. At runtime, a call with a removed argument raises
-`TypeError`. Then read [Behavior changes](#behavior-changes), which a type
-checker cannot find.
+After installing the new SDK, run your type checker on the application.
+With mypy, use `mypy --check-untyped-defs path/to/app` to include the bodies
+of unannotated functions. Annotate the stream parameter of application helpers
+as `S2Stream`. A stream typed as `Any` can hide removed arguments and the
+change to read-session iteration. At runtime, a removed argument raises
+`TypeError`. Exercise the [behavior changes](#behavior-changes) with real
+records, including a fence or trim command if your application filters them.
 
 ### Records and acks
 
@@ -40,16 +42,21 @@ batching = Batching(max_batch_records=100, max_batch_bytes=64 * 1024)
 
 ### Errors
 
-Every error is still an `S2Error`, so `except S2Error` keeps working. The
-classes under it changed:
+You can still catch SDK and service errors with `except S2Error`. The
+subclasses changed:
 
 - `S2ClientError` is removed. Errors the SDK raises itself have their own
   types: `ValidationError`, `ConnectError`, `ConnectionLostError`,
   `TimeoutError`, `ProtocolError`, `ClientClosedError`, `SessionClosedError`
   and `AbortedError`.
-- `S2ServerError` is now `ServerError`. It covers only non-2xx responses and a
-  session's terminal error. `status_code` is now `status`, and `code` is `None`
-  when the response carries no code (it used to be `"unknown"`).
+- `S2ServerError` is now `ServerError`. It covers non-2xx responses and
+  terminal errors reported by the server on a session. `status_code` is now
+  `status`, and `code` is `None` when the response carries no code (it used to
+  be `"unknown"`).
+  The old constructor took `(code, message, status_code)`. Passing those
+  arguments positionally now swaps the status and code. Use keywords in
+  fixtures, e.g.
+  `ServerError(status=404, message="missing", code="stream_not_found")`.
 - `AppendConditionError` is removed. Catch `SeqNumMismatchError` and
   `FencingTokenMismatchError`, which are now direct subclasses of `ServerError`.
 - `SeqNumMismatchError.expected_seq_num` is now `assignable_seq_num`.
@@ -118,6 +125,7 @@ except S2Error as e:
 | `ignore_command_records=True` | removed; skip them with `record.is_command_record()` |
 
 `ReadLimit` is removed. `count` and `bytes` must be at least 1.
+Unary `read()` still returns a `ReadBatch` with a `records` list.
 
 #### Before
 ```python
@@ -144,10 +152,12 @@ batch = await stream.read(
 A `ReadSession` now yields one `SequencedRecord` at a time instead of a
 `ReadBatch`.
 
-- `caught_up()` is replaced by `until_caught_up()`, an iterator that yields
-  records and ends once the session has caught up to the tail. The session
-  stays open, so you can keep iterating it afterwards. `caught_up()` resolved
-  to the tail position; read `session.last_observed_tail` for it now.
+- `caught_up()` is replaced by `until_caught_up()`, which yields records up
+  to the last observed tail. A session bound (`count`, `bytes`, `until` or
+  `wait`) can also end iteration normally, even short of the tail. Check
+  `session.is_caught_up` before declaring replay complete and `session.is_open`
+  to see whether you can keep tailing. A final bounded record can leave the
+  session both caught up and closed.
 - `is_caught_up` is a property, not a method.
 - New properties: `next_seq_num`, `last_observed_tail` and `is_open`.
 - Opening a session sends no request. The first request goes out when you
@@ -157,63 +167,62 @@ A `ReadSession` now yields one `SequencedRecord` at a time instead of a
 - A session with no `count`, `bytes`, `until` or `wait` no longer ends when the
   server closes the response; it reconnects.
 
-- The session no longer yields empty batches when the server sends a
-  heartbeat. If you used them as a signal that the stream is quiet, see
-  [Detecting a quiet stream](#detecting-a-quiet-stream).
-
 #### Before
 ```python
-async with stream.read_session(start=SeqNum(0)) as session:
+async with stream.read_session(start=SeqNum(0), ignore_command_records=True) as session:
     async for batch in session:
         for record in batch.records:
-            handle(record)
+            handle(json.loads(record.body))
         if session.is_caught_up():
             break
 ```
 
 #### After
 ```python
-async with stream.read_session(start=SeqNum(0)) as session:
-    async for record in session.until_caught_up():
-        handle(record)
-    # Caught up. Keep tailing from where it left off:
-    async for record in session:
-        handle(record)
+import json
+
+from s2_sdk import S2Stream, SeqNum
+
+async def replay(stream: S2Stream, count: int | None = None) -> bool:
+    async with stream.read_session(start=SeqNum(0), count=count) as session:
+        async for record in session.until_caught_up():
+            if not record.is_command_record():
+                handle(json.loads(record.body))
+            save_checkpoint(record.seq_num + 1)
+        return session.is_caught_up
 ```
+
+Save the next sequence number after successfully processing or intentionally
+skipping each record. For the tail position formerly returned by
+`caught_up()`, read `session.last_observed_tail`. This is the tail reported
+by the server and can be ahead of the records your application has processed.
 
 #### Detecting a quiet stream
 
-Code that sent a keepalive (for example on a server-sent events response)
-whenever an empty batch arrived can wait for the next record with a timeout
-instead. A timeout does not close the session or skip a record.
+Both versions consume S2 heartbeats internally. In v0.14.0, cancelling a
+pending read closed the session. Now an application can time out a single
+read and continue on the same session without losing a record. For a
+server-sent events handler, keep the session context open for the whole
+request so that disconnecting also releases the S2 response.
 
-##### Before
 ```python
-async for batch in session:
-    if not batch.records:
-        await send_keepalive()
-        continue
-    for record in batch.records:
+async with stream.read_session(start=SeqNum(resume_from)) as session:
+    while True:
+        try:
+            async with asyncio.timeout(15):
+                record = await anext(session)
+        except asyncio.TimeoutError:
+            await send_keepalive()
+            continue
+        except StopAsyncIteration:
+            break
         await send(record)
 ```
 
-##### After
-```python
-while True:
-    try:
-        record = await asyncio.wait_for(anext(session), timeout=15)
-    except asyncio.TimeoutError:
-        await send_keepalive()
-        continue
-    except StopAsyncIteration:
-        break
-    await send(record)
-```
-
-`asyncio.TimeoutError` is the timeout of `wait_for()` itself: no record arrived
-in 15 s and the session is still open. A session that fails raises an
-`S2Error`, including `s2_sdk.TimeoutError`, which this loop does not catch.
-Once a session has failed, every later `anext(session)` raises that same error.
+`asyncio.TimeoutError` here means no record arrived within the handler's
+15-second deadline. An SDK failure, including `s2_sdk.TimeoutError`,
+propagates out of the handler. Subsequent reads from the failed session raise
+the same error.
 
 ### Stream configuration and encryption key
 
@@ -277,12 +286,21 @@ async with stream.append_session() as session:
 
 #### After
 ```python
+from contextlib import aclosing
+
 from s2_sdk import Batcher
 
 async with stream.append_session() as session:
-    async for batch in Batcher(records, match_seq_num=0):
-        await session.submit(batch)
+    async with aclosing(Batcher(records, match_seq_num=0)) as batches:
+        async for batch in batches:
+            await session.submit(batch)
 ```
+
+Use `aclosing` whenever the loop might exit early. A bare `break` leaves the
+batcher open. When linger expires, one receive can remain pending while you
+handle the batch and can take the next record. On a shared queue, that record
+can be discarded at close. Items put into the queue after `aclose()` returns
+remain available to its other consumers.
 
 ### Append sessions and producers
 
@@ -292,17 +310,24 @@ async with stream.append_session() as session:
   `Batching.max_batch_bytes`. With the default `Batching()` that minimum is
   2 MiB, so `producer(max_unacked_bytes=ONE_MIB)`, which used to work, is now a
   `ValidationError`. Raise `max_unacked_bytes` or lower `max_batch_bytes`.
-- With `linger` of zero a `Producer` sends each batch at once. It used to hold
-  records until a batch filled.
+- With `linger=0`, a `Producer` schedules an immediate flush. It used to
+  hold records until a batch filled. Records accepted before the event loop
+  runs the flush can still share a batch.
 - `submit()` on a session or producer that is closing or closed fails with
   `SessionClosedError`. Its `failure` attribute holds the error that closed the
   session, if any.
-- When a session fails, each pending ticket gets its own outcome: the oldest
-  batch gets the error, batches that may have been appended get
-  `IndefiniteAppendError`, and batches never sent get `SessionClosedError`.
-- New: `abort()`, `AppendSession.flush()`, and the properties `is_open`,
-  `unacked_bytes`, `last_ack`, `unacked_batches` / `acked_batches` on a session
-  and `unacked_records` / `acked_records` on a producer.
+- When a session fails, check each pending ticket. The oldest batch can get
+  a definite rejection directly. A batch that may have been appended gets
+  the underlying error if its outcome is already uncertain, or
+  `IndefiniteAppendError` wrapping a definite error. Unsent work behind a
+  rejected batch and records still waiting for linger get `SessionClosedError`.
+- Both types gain `abort()`, and `AppendSession` gains `flush()`. See
+  [Worker shutdown](#worker-shutdown).
+- Call `state()` for a frozen `AppendSessionState` or `ProducerState`.
+  Each snapshot contains `status` (`"open"`, `"closing"`, `"closed"` or
+  `"failed"`), `failure` (set on failure), `unacked_bytes` and `last_ack`.
+  The session counts `unacked_batches` and `acked_batches`. The producer
+  counts `unacked_records` and `acked_records`.
 
 #### Before
 ```python
@@ -313,6 +338,31 @@ session = stream.append_session(max_unacked_bytes=ONE_MIB, max_unacked_batches=1
 ```python
 session = stream.append_session(max_unacked_bytes=ONE_MIB)
 ```
+
+#### Worker shutdown
+
+`await submit(...)` means the SDK accepted the work. Await the returned ticket
+before checkpointing the corresponding source item.
+
+```python
+async with stream.producer() as producer:
+    ticket = await producer.submit(record)
+    await ticket
+    await checkpoint(source_item)
+```
+
+On planned shutdown, stop taking new work and let the producer or append
+session exit its context normally. This calls `close()` and waits for accepted
+work before you close the shared `S2` client. To drain work submitted so far
+while keeping the session open, use `await producer.flush()` or
+`await session.flush()`.
+
+An ordinary `Exception` from the context body still runs `close()` before
+propagating. In v0.14.0 context exit attempted to drain even on task
+cancellation. Now `CancelledError` escaping the context, cancellation during
+context exit, or an explicit `abort()` aborts the session. An unsent record
+still waiting for linger gets `SessionClosedError`. A sent record may already
+have been appended.
 
 ### Deleting
 
