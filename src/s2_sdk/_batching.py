@@ -220,13 +220,15 @@ class Batcher(AsyncIterator[AppendInput]):
 
     A batch is yielded once it is full, the next record does not fit, or
     ``linger`` has passed since its first record arrived. Whatever remains is
-    yielded when ``records`` ends. No record is consumed while a batch waits
-    to be taken. Meant for a single consumer.
+    yielded when ``records`` ends. Meant for a single consumer.
 
     .. code-block:: python
 
-        async for batch in Batcher(records, match_seq_num=0):
-            await session.submit(batch)
+        from contextlib import aclosing
+
+        async with aclosing(Batcher(records, match_seq_num=0)) as batches:
+            async for batch in batches:
+                await session.submit(batch)
 
     Args:
         records: Records to batch.
@@ -237,8 +239,11 @@ class Batcher(AsyncIterator[AppendInput]):
 
     Note:
         If ``records`` raises or yields an invalid record, iteration raises
-        and the partial batch is dropped. Records consumed but not yet yielded
-        are also dropped if iteration is abandoned.
+        and the partial batch is dropped. When linger expires, one pending
+        receive can take a record while the caller handles the yielded batch.
+        Use :func:`contextlib.aclosing` or await :meth:`aclose` when leaving
+        the loop early. Closing discards any record already taken for the
+        next batch.
     """
 
     __slots__ = ("_acc", "_done", "_linger", "_next", "_overflow", "_records")
@@ -309,11 +314,11 @@ class Batcher(AsyncIterator[AppendInput]):
         return batch
 
     async def aclose(self) -> None:
-        """Stop batching, dropping the partial batch."""
+        """Stop batching, cancel any pending receive and discard buffered records."""
         self._done = True
         self._overflow = None
         self._acc.clear()
         task, self._next = self._next, None
-        if task is not None and not task.done():
+        if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

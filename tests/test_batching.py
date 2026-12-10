@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from datetime import timedelta
 
 import pytest
@@ -49,6 +51,51 @@ async def test_no_input_is_read_while_a_batch_awaits_consumption():
     await asyncio.sleep(0.05)
     assert read == 2
     await batcher.aclose()
+
+
+async def test_closing_after_linger_leaves_later_arrivals_in_the_queue():
+    queue: asyncio.Queue[AppendRecord] = asyncio.Queue()
+
+    async def source() -> AsyncIterator[AppendRecord]:
+        while True:
+            yield await queue.get()
+
+    first, later = AppendRecord(b"first"), AppendRecord(b"later")
+    queue.put_nowait(first)
+    async with aclosing(
+        Batcher(source(), batching=Batching(linger=timedelta(0)))
+    ) as batches:
+        assert list((await anext(batches)).records) == [first]
+
+    queue.put_nowait(later)
+    await asyncio.sleep(0)  # Give any outstanding receive a chance to take it.
+    assert queue.get_nowait() == later
+    with pytest.raises(StopAsyncIteration):
+        await anext(batches)
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["resume", "stop"])
+async def test_source_error_arriving_after_a_linger_flush(stop, caplog):
+    fail = asyncio.Event()
+    raised = asyncio.Event()
+
+    async def source() -> AsyncIterator[AppendRecord]:
+        yield AppendRecord(b"first")
+        await fail.wait()
+        raised.set()
+        raise RuntimeError("source failed")
+
+    async with aclosing(
+        Batcher(source(), batching=Batching(linger=timedelta(0)))
+    ) as batches:
+        assert list((await anext(batches)).records) == [AppendRecord(b"first")]
+        fail.set()
+        await asyncio.wait_for(raised.wait(), timeout=1)
+        if not stop:
+            with pytest.raises(RuntimeError, match="source failed"):
+                await anext(batches)
+
+    assert "Task exception was never retrieved" not in caplog.text
 
 
 def test_accumulator_push_leaves_buffer_untouched_on_full_or_error():
