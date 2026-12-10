@@ -18,6 +18,8 @@
 .. autoclass:: AppendSession()
     :members:
 
+.. autoclass:: AppendSessionState()
+    :members:
 
 .. autoclass:: BatchSubmitTicket()
     :members:
@@ -28,6 +30,8 @@
 .. autoclass:: Producer()
     :members:
 
+.. autoclass:: ProducerState()
+    :members:
 
 .. autoclass:: RecordSubmitTicket()
     :members:

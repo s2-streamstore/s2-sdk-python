@@ -20,11 +20,13 @@ from s2_sdk import (
     AppendInput,
     AppendRecord,
     AppendRetryPolicy,
+    AppendSession,
     Batcher,
     Batching,
     CommandRecord,
     Compression,
     Endpoints,
+    Producer,
     Retry,
     S2Error,
     SeqNum,
@@ -612,10 +614,15 @@ async def test_acks(case: dict[str, Any]) -> None:
     assert outcome == expected(case)
 
 
-def _state_fields(session: Any, expect: dict[str, Any]) -> dict[str, Any]:
-    actual = {field: getattr(session, field) for field in expect}
-    if actual.get("last_ack") is not None:
-        actual["last_ack"] = _ack_fields(actual["last_ack"], expect["last_ack"])
+def _state_fields(
+    session: AppendSession | Producer, expect: dict[str, Any]
+) -> dict[str, Any]:
+    state = session.state()
+    actual = {field: getattr(state, field) for field in expect}
+    if state.last_ack is not None and expect.get("last_ack") is not None:
+        actual["last_ack"] = _ack_fields(state.last_ack, expect["last_ack"])
+    if state.failure is not None and expect.get("failure") is not None:
+        actual["failure"] = _chain_fields(state.failure, expect["failure"])
     return actual
 
 
