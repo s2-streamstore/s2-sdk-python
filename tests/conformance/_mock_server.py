@@ -48,11 +48,20 @@ class MockRequest:
         if self._client_ended and self._server_ended:
             self.closed.set()
 
-    def respond(self, status: int, body: bytes | None = None) -> None:
+    def respond(
+        self,
+        status: int,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         """Send response headers, and with ``body`` the whole response."""
         self.conn.h2.send_headers(
             self.stream_id,
-            [(":status", str(status)), ("content-type", "s2s/proto")],
+            [
+                (":status", str(status)),
+                ("content-type", "s2s/proto"),
+                *(headers or {}).items(),
+            ],
         )
         if body is not None:
             self.send(body, end=True)
