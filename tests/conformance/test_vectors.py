@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -490,6 +490,51 @@ async def test_batcher(case: dict[str, Any], variant: str) -> None:
     except Exception as e:
         end = _outcome_of(e)
     assert {"batches": batches, "end": end} == expected(case)
+
+
+@pytest.mark.parametrize("case", vector_params("batcher_state"))
+async def test_batcher_state(case: dict[str, Any]) -> None:
+    queue: asyncio.Queue[bytes] = asyncio.Queue()
+    receives = 0
+
+    # Cancelling a pending receive ends this async generator, so expect_source
+    # uses otherwise_one_of. The caller retains the underlying FIFO after stop.
+    async def records() -> AsyncIterator[AppendRecord]:
+        nonlocal receives
+        while True:
+            receives += 1
+            yield AppendRecord(await queue.get())
+
+    batching = Batching(linger=timedelta(milliseconds=case["options"]["linger_ms"]))
+    receives_at_pause: int | None = None
+    async with asyncio.timeout(STEP_TIMEOUT):
+        async with aclosing(Batcher(records(), batching=batching)) as batcher:
+            for step in case["steps"]:
+                op = step["op"]
+                if op == "offer":
+                    before = queue.qsize()
+                    queue.put_nowait(bytes.fromhex(step["body_hex"]))
+                    # Give an already pending receive a chance to take the offer.
+                    ready = asyncio.Event()
+                    asyncio.get_running_loop().call_soon(ready.set)
+                    await ready.wait()
+                    if "expect" in step:
+                        assert step["expect"] == "unconsumed"
+                        assert queue.qsize() == before + 1
+                elif op == "expect_batch":
+                    batch = await anext(batcher)
+                    receives_at_pause = receives
+                    assert [r.body.hex() for r in batch.records] == step["bodies_hex"]
+                elif op == "stop":
+                    await batcher.aclose()
+                elif op == "expect_source":
+                    remaining = [queue.get_nowait().hex() for _ in range(queue.qsize())]
+                    assert remaining in step["otherwise_one_of"]
+                else:
+                    pytest.fail(f"unknown batcher step {op}")
+                if receives_at_pause is not None:
+                    assert receives == receives_at_pause, "new receive while paused"
+        assert await anext(batcher, None) is None
 
 
 def _error_fields(e: BaseException, expect: dict[str, Any]) -> dict[str, Any]:
