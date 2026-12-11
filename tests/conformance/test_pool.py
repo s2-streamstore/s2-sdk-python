@@ -240,6 +240,35 @@ async def test_settings_sent_just_before_a_goaway_are_acknowledged() -> None:
         await client.close()
 
 
+async def test_dead_connection_is_closed_under_a_paused_read_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_module, "KEEPALIVE_INTERVAL", 0.05)
+    monkeypatch.setattr(client_module, "KEEPALIVE_TIMEOUT", 0.05)
+    monkeypatch.setattr(client_module, "REAPER_INTERVAL", 0.05)
+    async with MockServer() as server:
+        client = _client(server)
+        stream = client.basin("my-basin-1").stream("s")
+
+        session = stream.read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        batch = pb.ReadBatch(records=[pb.SequencedRecord()]).SerializeToString()
+        request.send(
+            frame_message(Message(batch, terminal=False, compression=Compression.NONE))
+        )
+        await asyncio.wait_for(pull, 2)
+
+        # The peer stops answering PINGs while nothing pulls from the session.
+        transport = request.conn.transport
+        assert transport is not None
+        transport.pause_reading()
+        await asyncio.sleep(0.5)
+        assert not any(client._pool._hosts.values())
+        await client.close()
+
+
 @pytest.mark.rule("C6")
 async def test_compressed_session_error_response_is_decompressed() -> None:
     async with MockServer() as server:

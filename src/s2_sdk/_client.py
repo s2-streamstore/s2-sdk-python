@@ -551,9 +551,9 @@ class ConnectionPool:
                 to_close: list[_PooledConnection] = []
                 for pc in conns:
                     if pc.is_retired or not pc._conn.is_available:
-                        # A connection that takes no new requests, as after a
-                        # GOAWAY, still carries the ones it has.
-                        if pc.is_idle:
+                        # A live connection that takes no new requests, as
+                        # after a GOAWAY, still carries the ones it has.
+                        if pc.is_idle or pc._conn.is_dead:
                             to_close.append(pc)
                         continue
 
@@ -1069,6 +1069,11 @@ class Connection:
             and not self._recv_dead
             and not self._send_dead
         )
+
+    @property
+    def is_dead(self) -> bool:
+        """Whether the connection can no longer carry even its open requests."""
+        return self._closed or self._recv_dead or self._send_dead
 
     @property
     def is_retired(self) -> bool:
