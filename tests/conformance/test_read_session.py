@@ -25,10 +25,11 @@ from s2_sdk._s2s._protocol import Message, frame_message
 from tests.conformance._mock_server import MockRequest, MockServer
 
 
-def _client(server: MockServer) -> S2:
+def _client(server: MockServer, compression: Compression = Compression.NONE) -> S2:
     endpoint = f"http://127.0.0.1:{server.port}"
     return S2(
         "token",
+        compression=compression,
         endpoints=Endpoints(account=endpoint, basin=endpoint),
         retry=Retry(min_base_delay=timedelta(0), max_base_delay=timedelta(0)),
     )
@@ -196,6 +197,32 @@ async def test_request_timeout_bounds_a_stalled_error_response() -> None:
         with pytest.raises(ServerError) as failed:
             await asyncio.wait_for(pull, 2)
         assert failed.value.status == 404 and failed.value.code is None
+        await client.close()
+
+
+@pytest.mark.rule("C6", "E2")
+async def test_oversized_decompressed_response_is_rejected() -> None:
+    async with MockServer() as server:
+        client = _client(server, compression=Compression.GZIP)
+        stream = client.basin("my-basin-1").stream("s")
+        encoded = {"content-encoding": "gzip"}
+        # Valid JSON either way, so only the size can fail it.
+        padding = b" " * (9 * 1024 * 1024)
+
+        call = asyncio.ensure_future(stream.check_tail())
+        request = await server.next_request()
+        tail = b'{"tail":{"seq_num":1,"timestamp":1}}'
+        request.respond(200, gzip.compress(tail + padding), encoded)
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(call, 5)
+
+        call = asyncio.ensure_future(stream.check_tail())
+        request = await server.next_request()
+        error = b'{"code":"stream_not_found","message":"not found"}'
+        request.respond(404, gzip.compress(error + padding), encoded)
+        with pytest.raises(ServerError) as failed:
+            await asyncio.wait_for(call, 5)
+        assert (failed.value.status, failed.value.code) == (404, None)
         await client.close()
 
 
