@@ -14,6 +14,48 @@ change to read-session iteration. At runtime, a removed argument raises
 `TypeError`. Exercise the [behavior changes](#behavior-changes) with real
 records, including a fence or trim command if your application filters them.
 
+### Changes a type checker does not catch
+
+Check these first. Code affected by them still type-checks, or type-checks
+again after the obvious fix, and then behaves differently.
+
+- **Cancelling a task drops unsent records.** A `Producer` or `AppendSession`
+  whose task is cancelled is now aborted; it used to drain. Records still
+  waiting for linger are not appended. This is what happens on Ctrl-C under
+  `asyncio.run`, when a `TaskGroup` sibling fails, and in a signal handler
+  that calls `task.cancel()`. To shut down without losing records, signal the
+  worker to stop and let it leave the context normally:
+
+  ```python
+  stop = asyncio.Event()
+  loop = asyncio.get_running_loop()
+  for sig in (signal.SIGINT, signal.SIGTERM):
+      loop.add_signal_handler(sig, stop.set)
+
+  async with stream.producer() as producer:
+      while not stop.is_set():
+          ...  # submit records; do not block here past a shutdown
+  # Leaving the context waited for every accepted record.
+  ```
+
+  See [Worker shutdown](#worker-shutdown).
+- **Do not just delete `ignore_command_records=True`.** Without it, fence and
+  trim records reach your handler, and a read of `count=5` can return fewer
+  than five of your own records. Skip them with `record.is_command_record()`.
+  See [Reading](#reading).
+- **Do not just delete `stream_config=`** from `append()`, `read()` or
+  `producer()`. A stream those calls create then gets the basin's default
+  configuration. Pass `stream_config` to `basin.stream()` instead. See
+  [Stream configuration and encryption key](#stream-configuration-and-encryption-key).
+- **`from s2_sdk import *` replaces the builtin `TimeoutError`** in that
+  module, and `s2_sdk.TimeoutError` is not a builtin `TimeoutError`. A plain
+  `except TimeoutError` there no longer catches `asyncio` timeouts. Import the
+  names you use, or catch `asyncio.TimeoutError`.
+- **`producer(max_unacked_bytes=ONE_MIB)` now raises `ValidationError`** when
+  `producer()` is called. If your writer fences the stream first, it fences
+  out the old writer and then fails. Fix the value, and create the producer
+  before fencing. See [Append sessions and producers](#append-sessions-and-producers).
+
 ### Records and acks
 
 - `Record` is now `AppendRecord`.
@@ -54,8 +96,8 @@ subclasses changed:
   `status`, and `code` is `None` when the response carries no code (it used to
   be `"unknown"`).
   The old constructor took `(code, message, status_code)`. Passing those
-  arguments positionally now swaps the status and code. Use keywords in
-  fixtures, e.g.
+  arguments positionally now raises `TypeError`, because `status` must be an
+  integer. Use keywords in fixtures, e.g.
   `ServerError(status=404, message="missing", code="stream_not_found")`.
 - `AppendConditionError` is removed. Catch `SeqNumMismatchError` and
   `FencingTokenMismatchError`, which are now direct subclasses of `ServerError`.
