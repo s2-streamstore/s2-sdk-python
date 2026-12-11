@@ -19,6 +19,20 @@ def compress(data: bytes, compression: Compression) -> bytes:
             return data
 
 
+def _gunzip(data: bytes, read_size: int) -> bytes:
+    """Every gzip member of ``data``, stopping once ``read_size`` bytes are out."""
+    out = bytearray()
+    while data and len(out) < read_size:
+        member = zlib.decompressobj(wbits=31)
+        out += member.decompress(data, read_size - len(out))
+        if len(out) >= read_size:
+            break
+        if not member.eof:
+            raise zlib.error("truncated gzip data")
+        data = member.unused_data
+    return bytes(out)
+
+
 def decompress(
     data: bytes, compression: Compression, max_size: int | None = None
 ) -> bytes:
@@ -29,7 +43,7 @@ def decompress(
         case Compression.ZSTD:
             # stream_reader handles frames without content size in header.
             try:
-                with _zstd_dctx.stream_reader(data) as reader:
+                with _zstd_dctx.stream_reader(data, read_across_frames=True) as reader:
                     out = reader.read(read_size)
             except zstandard.ZstdError as e:
                 raise ValueError(f"invalid zstd data: {e}") from e
@@ -38,7 +52,7 @@ def decompress(
                 if max_size is None:
                     out = gzip.decompress(data)
                 else:
-                    out = zlib.decompressobj(wbits=31).decompress(data, read_size)
+                    out = _gunzip(data, read_size)
             except (OSError, EOFError, zlib.error) as e:
                 raise ValueError(f"invalid gzip data: {e}") from e
         case _:
