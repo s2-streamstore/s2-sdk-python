@@ -11,6 +11,7 @@ import s2_sdk._generated.s2.v1.s2_pb2 as pb
 import s2_sdk._read_session as read_session_module
 from s2_sdk import (
     S2,
+    AppendRecord,
     Compression,
     Endpoints,
     HeartbeatEvent,
@@ -362,6 +363,15 @@ async def test_on_retry_is_told_of_each_retry_but_not_the_final_error() -> None:
         assert (await asyncio.wait_for(pull, 5)).seq_num == 0
         assert [(e.attempt, e.max_attempts, e.operation) for e in events] == [
             (1, None, "ReadSession")
+        ]
+
+        events.clear()
+        producer = stream.producer()
+        await producer.submit(AppendRecord(body=b"x"))
+        (await server.next_request()).respond(503, busy)
+        await server.next_request()
+        assert [(e.attempt, e.max_attempts, e.operation) for e in events] == [
+            (1, 3, "Producer")
         ]
         await client.close()
 
