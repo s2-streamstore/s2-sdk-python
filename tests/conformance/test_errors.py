@@ -153,3 +153,8 @@ async def test_call_with_bad_arguments_raises_type_error() -> None:
                 pass
     finally:
         await s2.close()
+
+
+def test_server_error_rejects_the_old_positional_order() -> None:
+    with pytest.raises(TypeError):
+        s2_sdk.ServerError("stream_not_found", "missing", 404)  # type: ignore[arg-type]

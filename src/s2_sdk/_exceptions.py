@@ -258,6 +258,9 @@ class ServerError(S2Error):
     """
 
     def __init__(self, status: int, message: str, code: str | None = None):
+        # The old order was (code, message, status_code).
+        if not isinstance(status, int) or isinstance(status, bool):
+            raise TypeError(f"status must be an int, not {type(status).__name__}")
         self.status = status
         self.code = code
         self.message = message
