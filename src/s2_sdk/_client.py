@@ -61,11 +61,20 @@ _COMPRESSION_ENCODING = {
 }
 
 
+# A small compressed body can expand to a very large one.
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_ERROR_RESPONSE_BYTES = 1024 * 1024
+
+
 def _decode_body(
-    body: bytes, headers: list[tuple[str, str]], compression: Compression
+    body: bytes,
+    headers: list[tuple[str, str]],
+    compression: Compression,
+    max_size: int,
 ) -> bytes | None:
     """The response body decoded, or ``None`` if it is not in ``identity`` or
-    the configured encoding, or does not decode."""
+    the configured encoding, does not decode, or decompresses to more than
+    ``max_size`` bytes."""
     encoding = (_header_value(headers, "content-encoding") or "identity").strip()
     encoding = encoding.lower()
     if encoding == "identity":
@@ -76,7 +85,7 @@ def _decode_body(
     ):
         return None
     try:
-        return decompress(body, compression)
+        return decompress(body, compression, max_size)
     except ValueError:
         return None
 
@@ -196,15 +205,22 @@ class HttpClient:
 
             resp_body = b"".join(chunks)
 
-            decoded = _decode_body(resp_body, resp_headers, self._compression)
-            if not 200 <= status_code < 300:
+            ok = 200 <= status_code < 300
+            decoded = _decode_body(
+                resp_body,
+                resp_headers,
+                self._compression,
+                _MAX_RESPONSE_BYTES if ok else _MAX_ERROR_RESPONSE_BYTES,
+            )
+            if not ok:
                 # An unreadable error body leaves a plain ServerError (E2).
                 _raise_response_error(
                     Response(status_code, decoded or b"", resp_headers)
                 )
             if decoded is None:
                 raise ProtocolError(
-                    "Response body has an unexpected or undecodable content-encoding"
+                    "Response body has an unexpected content-encoding, does not "
+                    "decode, or is too large"
                 )
             response = Response(status_code, decoded, resp_headers)
         except S2Error as e:
