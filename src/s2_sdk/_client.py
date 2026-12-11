@@ -61,6 +61,9 @@ _COMPRESSION_ENCODING = {
 }
 
 
+# How long a stream reset or connection close may wait on the socket.
+_CLEANUP_WRITE_TIMEOUT = 5.0
+
 # A small compressed body can expand to a very large one.
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_ERROR_RESPONSE_BYTES = 1024 * 1024
@@ -703,7 +706,12 @@ class StreamingResponse:
         except builtins.TimeoutError:
             body = b""
         # An unreadable error body leaves a plain ServerError (E2).
-        body = _decode_body(body, list(self.headers), self._compression) or b""
+        body = (
+            _decode_body(
+                body, list(self.headers), self._compression, _MAX_ERROR_RESPONSE_BYTES
+            )
+            or b""
+        )
         error = server_error(self.status_code, body)
         error._retry_after = _parse_retry_after_ms(self.headers)
         raise error
@@ -1064,12 +1072,29 @@ class Connection:
 
     async def reset_stream(self, stream_id: int) -> None:
         assert self._h2 is not None
+        h2 = self._h2
+        await self._send_last(lambda: h2.reset_stream(stream_id))
+
+    async def _send_last(self, queue_frame: Callable[[], None]) -> None:
+        """Send a frame that ends a stream or the connection, best effort.
+
+        The caller is past its own deadline or closing, so a socket that no
+        longer accepts writes is aborted, not waited on."""
+
         try:
-            async with self._write_lock:
-                self._h2.reset_stream(stream_id)
-                await self._flush(force=True)
+            async with asyncio.timeout(_CLEANUP_WRITE_TIMEOUT):
+                async with self._write_lock:
+                    queue_frame()
+                    await self._flush(force=True)
+        except builtins.TimeoutError:
+            self._abort_socket()
         except Exception:
-            pass  # Best effort
+            pass
+
+    def _abort_socket(self) -> None:
+        self._send_dead = True
+        if self._writer is not None:
+            self._writer.transport.abort()
 
     def release_stream(
         self, stream_id: int | None, state: _StreamState | None = None
@@ -1118,12 +1143,7 @@ class Connection:
         self._fail_all_streams(ConnectionLostError("Connection closed"))
 
         if self._h2 is not None and self._writer is not None:
-            try:
-                async with self._write_lock:
-                    self._h2.close_connection()
-                    await self._flush(force=True)
-            except Exception:
-                pass
+            await self._send_last(self._h2.close_connection)
 
         if self._recv_task is not None:
             self._recv_task.cancel()
@@ -1136,7 +1156,11 @@ class Connection:
             try:
                 self._send_dead = True
                 self._writer.close()
-                await self._writer.wait_closed()
+                await asyncio.wait_for(
+                    self._writer.wait_closed(), _CLEANUP_WRITE_TIMEOUT
+                )
+            except builtins.TimeoutError:
+                self._abort_socket()
             except Exception:
                 pass
 

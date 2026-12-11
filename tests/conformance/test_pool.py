@@ -367,6 +367,26 @@ async def test_request_timeout_covers_a_stalled_request_body(
         await client.close()
 
 
+@pytest.mark.rule("T7b")
+async def test_timeout_and_close_do_not_wait_on_a_socket_that_stopped_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_module, "_CLEANUP_WRITE_TIMEOUT", 0.05)
+    async with MockServer() as server:
+        client = _client(server, timeout=Timeout(request=timedelta(seconds=0.2)))
+        stream = client.basin("my-basin-1").stream("s")
+        call = asyncio.ensure_future(stream.check_tail())
+        await server.next_request()
+
+        async def never_drains(self: asyncio.StreamWriter) -> None:
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", never_drains)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(call, 3)
+        await asyncio.wait_for(client.close(), 3)
+
+
 async def test_stream_failure_wakes_a_sender_waiting_for_window(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
