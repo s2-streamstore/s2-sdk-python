@@ -1,3 +1,5 @@
+import pytest
+
 from s2_sdk._compression import compress, decompress
 from s2_sdk._types import Compression
 
@@ -16,6 +18,18 @@ class TestCompression:
         assert compressed != data
         decompressed = decompress(compressed, Compression.GZIP)
         assert decompressed == data
+
+    @pytest.mark.parametrize("compression", [Compression.GZIP, Compression.ZSTD])
+    def test_bounded_decompress_reads_every_member(self, compression: Compression):
+        data = compress(b"hello ", compression) + compress(b"world", compression)
+        assert decompress(data, compression, 11) == b"hello world"
+        with pytest.raises(ValueError):
+            decompress(data, compression, 10)
+
+    def test_bounded_decompress_rejects_truncated_gzip(self):
+        data = compress(b"hello world", Compression.GZIP)
+        with pytest.raises(ValueError):
+            decompress(data[:-8], Compression.GZIP, 100)
 
     def test_none_passthrough(self):
         data = b"hello world"
