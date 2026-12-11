@@ -21,6 +21,7 @@ from s2_sdk import (
     ReadUnwrittenError,
     Retry,
     SeqNum,
+    ServerError,
     Timeout,
     TimeoutError,
 )
@@ -233,6 +234,26 @@ async def test_compressed_session_error_response_is_decompressed() -> None:
         with pytest.raises(ReadUnwrittenError) as raised:
             await asyncio.wait_for(pull, 2)
         assert raised.value.tail.seq_num == 3
+        await client.close()
+
+
+@pytest.mark.rule("C6")
+async def test_session_error_response_in_an_unrequested_encoding() -> None:
+    async with MockServer() as server:
+        client = _client(server, compression=Compression.ZSTD)
+        stream = client.basin("my-basin-1").stream("s")
+
+        pull = asyncio.ensure_future(stream.read_session(start=SeqNum(5)).__anext__())
+        request = await server.next_request()
+        request.conn.h2.send_headers(
+            request.stream_id, [(":status", "416"), ("content-encoding", "gzip")]
+        )
+        body = json.dumps({"tail": {"seq_num": 3, "timestamp": 1}}).encode()
+        request.send(gzip.compress(body), end=True)
+        with pytest.raises(ServerError) as raised:
+            await asyncio.wait_for(pull, 2)
+        assert type(raised.value) is ServerError
+        assert raised.value.status == 416
         await client.close()
 
 

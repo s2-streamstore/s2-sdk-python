@@ -299,6 +299,7 @@ class HttpClient:
                 retire_connection=pc.retire,
                 headers=resp_headers,
                 deadline=deadline,
+                compression=self._compression,
             )
             yield response
         except S2Error as e:
@@ -645,6 +646,7 @@ class StreamingResponse:
         "_ack",
         "_retire_connection",
         "_deadline",
+        "_compression",
         "headers",
     )
 
@@ -658,8 +660,10 @@ class StreamingResponse:
         retire_connection: Callable[[], None] | None = None,
         headers: Iterable[tuple[str, str]] = (),
         deadline: float | None = None,
+        compression: Compression = Compression.NONE,
     ) -> None:
         self._deadline = deadline
+        self._compression = compression
         self.status_code = status_code
         self.headers = tuple(headers)
         self._data_queue = data_queue
@@ -679,12 +683,8 @@ class StreamingResponse:
             body = await asyncio.wait_for(self.aread(), timeout)
         except builtins.TimeoutError:
             body = b""
-        encoding = _header_value(self.headers, "content-encoding")
-        if encoding in _ENCODING_COMPRESSION:
-            try:
-                body = decompress(body, _ENCODING_COMPRESSION[encoding])
-            except ValueError:
-                body = b""
+        # An unreadable error body leaves a plain ServerError (E2).
+        body = _decode_body(body, list(self.headers), self._compression) or b""
         error = server_error(self.status_code, body)
         error._retry_after = _parse_retry_after_ms(self.headers)
         raise error
