@@ -1,5 +1,6 @@
 import base64
 import re
+from inspect import iscoroutinefunction
 
 from s2_sdk._batching import validate_fencing_token
 from s2_sdk._exceptions import ValidationError
@@ -83,6 +84,16 @@ def validate_retry(retry: Retry) -> None:
         raise ValidationError(
             "Retry.min_base_delay must not exceed Retry.max_base_delay"
         )
+    on_retry = retry.on_retry
+    if on_retry is not None:
+        if not callable(on_retry):
+            raise ValidationError("Retry.on_retry must be callable")
+        if iscoroutinefunction(on_retry) or iscoroutinefunction(
+            getattr(on_retry, "__call__", None)
+        ):
+            raise ValidationError(
+                "Retry.on_retry must be a plain function, not a coroutine function"
+            )
 
 
 def validate_append_input(inp: AppendInput, num_bytes: int) -> None:

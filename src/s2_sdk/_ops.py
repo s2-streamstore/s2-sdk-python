@@ -157,6 +157,7 @@ class S2:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
             pool=self._pool,
         )
         self._definite_retrier = Retrier(
@@ -164,6 +165,7 @@ class S2:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
             pool=self._pool,
         )
 
@@ -915,6 +917,7 @@ class S2Basin:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
             pool=client._pool,
         )
 
@@ -1218,6 +1221,7 @@ class S2Stream:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
             pool=client._pool,
         )
         self._append_retrier = Retrier(
@@ -1227,6 +1231,7 @@ class S2Stream:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
             track_append_uncertainty=True,
             pool=client._pool,
         )
