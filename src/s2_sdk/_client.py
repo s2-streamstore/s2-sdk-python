@@ -288,7 +288,10 @@ class HttpClient:
 
             async def _ack_stream_data(nbytes: int) -> None:
                 assert stream_id is not None
-                await conn.ack_data(stream_id, nbytes)
+                # A dead connection has no window to refill, and the data
+                # already buffered from it is still delivered.
+                if not conn.is_dead:
+                    await conn.ack_data(stream_id, nbytes)
 
             response = StreamingResponse(
                 status_code=status_code,

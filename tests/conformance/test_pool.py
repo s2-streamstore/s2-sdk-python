@@ -269,6 +269,38 @@ async def test_dead_connection_is_closed_under_a_paused_read_session(
         await client.close()
 
 
+async def test_records_buffered_on_a_closed_connection_are_still_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_module, "REAPER_INTERVAL", 0.05)
+    async with MockServer() as server:
+        client = _client(server)
+        stream = client.basin("my-basin-1").stream("s")
+
+        session = stream.read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        for seq_num in range(5):
+            record = pb.SequencedRecord(seq_num=seq_num, body=bytes(4096))
+            batch = pb.ReadBatch(records=[record]).SerializeToString()
+            request.send(
+                frame_message(
+                    Message(batch, terminal=False, compression=Compression.NONE)
+                )
+            )
+        assert (await asyncio.wait_for(pull, 2)).seq_num == 0
+
+        # The connection drops and is reaped while nothing pulls.
+        request.conn.abort()
+        await asyncio.sleep(0.3)
+        for seq_num in range(1, 5):
+            assert (await asyncio.wait_for(anext(session), 2)).seq_num == seq_num
+        with pytest.raises(ConnectionLostError):
+            await asyncio.wait_for(anext(session), 2)
+        await client.close()
+
+
 @pytest.mark.rule("C6")
 async def test_compressed_session_error_response_is_decompressed() -> None:
     async with MockServer() as server:
