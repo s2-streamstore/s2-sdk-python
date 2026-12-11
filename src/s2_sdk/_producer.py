@@ -21,6 +21,7 @@ from s2_sdk._types import (
     AppendRecord,
     Batching,
     Compression,
+    ProducerState,
     RecordAck,
     Retry,
     _snapshot_record,
@@ -43,7 +44,6 @@ class Producer:
     """
 
     __slots__ = (
-        "_acked_records",
         "_batching",
         "_compression",
         "_fencing_token",
@@ -53,7 +53,6 @@ class Producer:
         "_lingering_futs",
         "_match_seq_num",
         "_session",
-        "_unacked_records",
     )
 
     def __init__(
@@ -91,35 +90,18 @@ class Producer:
         self._lingering_futs: list[asyncio.Future[RecordAck]] = []
         self._lingering_bytes = 0
         self._linger_handle: asyncio.TimerHandle | None = None
-        self._unacked_records = 0
-        self._acked_records = 0
 
-    @property
-    def is_open(self) -> bool:
-        """Whether the producer accepts new records. ``False`` once
-        :meth:`close` is called or the producer has closed."""
-        return self._session.is_open
-
-    @property
-    def unacked_bytes(self) -> int:
-        """Metered bytes held against ``max_unacked_bytes``."""
-        return self._session.unacked_bytes
-
-    @property
-    def unacked_records(self) -> int:
-        """Number of accepted records that have no outcome yet."""
-        return self._unacked_records
-
-    @property
-    def acked_records(self) -> int:
-        """Number of records acknowledged so far."""
-        return self._acked_records
-
-    @property
-    def last_ack(self) -> AppendAck | None:
-        """The most recent batch acknowledgement, or ``None`` before the
-        first one."""
-        return self._session.last_ack
+    def state(self) -> ProducerState:
+        """Return the current lifecycle, pending work, and acknowledgements together."""
+        state = self._session._state
+        return ProducerState(
+            status=state.status,
+            failure=state.failure,
+            unacked_bytes=state.unacked_bytes,
+            unacked_records=state.unacked,
+            acked_records=state.acked,
+            last_ack=state.copy_last_ack(),
+        )
 
     @property
     def _error_scope(self) -> tuple[str | None, str | None]:
@@ -160,7 +142,7 @@ class Producer:
         self._lingering.append(record)
         self._lingering_futs.append(fut)
         self._lingering_bytes += nbytes
-        self._unacked_records += 1
+        session._record_acceptance(nbytes)
         if (
             len(self._lingering) >= self._batching.max_batch_records
             or self._batching.max_batch_bytes - self._lingering_bytes < MIN_RECORD_BYTES
@@ -251,8 +233,6 @@ class Producer:
                 for fut in futs:
                     set_and_retrieve_future_exception(fut, outcome)
                 return
-            self._unacked_records -= len(futs)
-            self._acked_records += len(futs)
             for i, fut in enumerate(futs):
                 fut.set_result(
                     RecordAck(seq_num=outcome.start.seq_num + i, batch=outcome)
@@ -273,7 +253,6 @@ class Producer:
 
     def _session_closed(self, failure: S2Error | None) -> bool:
         """The session closed. Returns whether lingering records were dropped."""
-        self._unacked_records = 0
         _, futs, _ = self._take_lingering()
         for fut in futs:
             set_and_retrieve_future_exception(

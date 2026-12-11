@@ -58,11 +58,15 @@ def validate_access_token_id(id: str) -> None:
     raise ValidationError(f"Invalid access token ID: {id!r}")
 
 
-def validate_max_unacked(max_bytes: int, lo: int = ONE_MIB) -> None:
+def validate_max_unacked(
+    max_bytes: int, lo: int = ONE_MIB, lo_reason: str = ""
+) -> None:
     _check_int("max_unacked_bytes", max_bytes)
     if max_bytes < max(lo, ONE_MIB):
+        reason = f" ({lo_reason})" if lo_reason and lo > ONE_MIB else ""
         raise ValidationError(
-            f"max_unacked_bytes must be at least {max(lo, ONE_MIB)}, got {max_bytes}"
+            f"max_unacked_bytes must be at least {max(lo, ONE_MIB)}{reason}, "
+            f"got {max_bytes}"
         )
 
 

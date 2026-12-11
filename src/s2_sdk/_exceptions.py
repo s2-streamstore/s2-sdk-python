@@ -5,10 +5,22 @@ import builtins
 import json
 from functools import wraps
 from inspect import isasyncgenfunction, iscoroutinefunction
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    NamedTuple,
+    TypeGuard,
+    TypeVar,
+    cast,
+    overload,
+)
 
 if TYPE_CHECKING:
     from s2_sdk._types import StreamPosition
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def set_and_retrieve_future_exception(
@@ -142,7 +154,7 @@ class ConnectionLostError(S2Error):
         return True
 
 
-class TimeoutError(S2Error, builtins.TimeoutError):
+class TimeoutError(S2Error):
     """A response, an ack or a read session heartbeat did not arrive in time."""
 
     @property
@@ -436,6 +448,14 @@ def normalize_exception(e: BaseException) -> BaseException:
 
 
 def _raise_normalized_exception(e: Exception, f: Any, args: tuple[Any, ...]):
+    # A TypeError with no frame below the wrapper came from binding the call's
+    # arguments. It is a bug in the calling code, so it is not turned into an S2Error.
+    if (
+        isinstance(e, TypeError)
+        and e.__traceback__ is not None
+        and e.__traceback__.tb_next is None
+    ):
+        raise
     normalized = normalize_exception(e)
     _locate(normalized, f, args)
     if normalized is e:
@@ -443,7 +463,7 @@ def _raise_normalized_exception(e: Exception, f: Any, args: tuple[Any, ...]):
     raise normalized from e
 
 
-def read_only(f):
+def read_only(f: _F) -> _F:
     """Mark the errors of a call that only reads, which makes them definite.
 
     Apply outside ``fallible``.
@@ -466,7 +486,7 @@ def read_only(f):
             e._read_only = True
             raise
 
-    return async_gen_wrapper if isasyncgenfunction(f) else coro_wrapper
+    return cast(_F, async_gen_wrapper if isasyncgenfunction(f) else coro_wrapper)
 
 
 def _locate(e: Exception, f: Any, args: tuple[Any, ...]) -> None:
@@ -478,7 +498,7 @@ def _locate(e: Exception, f: Any, args: tuple[Any, ...]) -> None:
         )
 
 
-def fallible(f):
+def fallible(f: _F) -> _F:
     @wraps(f)
     def sync_wrapper(*args, **kwargs):
         try:
@@ -502,8 +522,8 @@ def fallible(f):
             _raise_normalized_exception(e, f, args)
 
     if iscoroutinefunction(f):
-        return coro_wrapper
+        return cast(_F, coro_wrapper)
     elif isasyncgenfunction(f):
-        return async_gen_wrapper
+        return cast(_F, async_gen_wrapper)
     else:
-        return sync_wrapper
+        return cast(_F, sync_wrapper)

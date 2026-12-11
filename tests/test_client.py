@@ -370,14 +370,14 @@ async def test_reaper_prunes_empty_host_lists():
         await pool.close()
 
 
-def test_build_headers_omits_accept_encoding_when_compression_disabled():
+def test_build_headers_accepts_identity_when_compression_disabled():
     pool = MagicMock()
 
     client = HttpClient(pool=pool, base_url="https://example.com", request_timeout=30.0)
 
     headers = client._build_headers("GET", "/v1/test")
 
-    assert "accept-encoding" not in {key for key, _ in headers}
+    assert [v for k, v in headers if k == "accept-encoding"] == ["identity"]
 
 
 @pytest.mark.parametrize(

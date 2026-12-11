@@ -30,6 +30,7 @@ from s2_sdk._s2s._protocol import Message, MessageDecoder
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
+    Compression,
     ReadBatch,
     ReadRetryPolicy,
     Retry,
@@ -74,8 +75,8 @@ class _Attempt:
         "task",
     )
 
-    def __init__(self, sent_wait: int | None) -> None:
-        self.decoder = MessageDecoder()
+    def __init__(self, sent_wait: int | None, compression: Compression) -> None:
+        self.decoder = MessageDecoder(compression)
         self.demand = asyncio.Event()
         # When the heartbeat timer expires, while one is running.
         self.deadline: float | None = None
@@ -122,7 +123,6 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         "_reconnect_limiter",
         "_remaining_bytes",
         "_remaining_count",
-        "_reported",
         "_resolved",
         "_retries",
         "_retry",
@@ -170,7 +170,6 @@ class ReadSession(AsyncIterator[SequencedRecord]):
 
         self._state = _State.OPEN
         self._failure: S2Error | None = None
-        self._reported = False
 
         self._next_seq_num: int | None = None
         # Whether the position to resume from is known.
@@ -231,8 +230,10 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         """Iterate this session's records until it is caught up.
 
         Ends at once, without any I/O, if the session :attr:`is_caught_up`
-        already. Ending or leaving this iteration does not close the session:
-        iterating the session afterwards continues with the next record.
+        already. A session limit or wait expiry can also end iteration, even
+        short of the tail. Check :attr:`is_caught_up` to tell whether the
+        observed tail was reached. If :attr:`is_open` is still true, iterating
+        the session afterwards continues with the next record.
         """
         return _UntilCaughtUp(self)
 
@@ -244,7 +245,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             await asyncio.gather(*self._ending, return_exceptions=True)
 
     def _abort(self) -> None:
-        """Close immediately, failing iteration once with :class:`AbortedError`."""
+        """Close immediately, failing iteration with :class:`AbortedError`."""
         self._settle(_State.FAILED, AbortedError("ReadSession was aborted"))
 
     def __aiter__(self) -> Self:
@@ -287,8 +288,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
     def _ending_of_iteration(self) -> BaseException:
         if self._state is _State.CLOSED:
             return SessionClosedError("ReadSession is closed")
-        if self._failure is not None and not self._reported:
-            self._reported = True
+        if self._failure is not None:
             return self._failure
         return StopAsyncIteration()
 
@@ -402,7 +402,9 @@ class ReadSession(AsyncIterator[SequencedRecord]):
 
     def _open_attempt(self) -> _Attempt:
         params = self._request_params()
-        attempt = self._attempt = _Attempt(params.get("wait"))
+        attempt = self._attempt = _Attempt(
+            params.get("wait"), self._client._compression
+        )
         attempt.task = asyncio.get_running_loop().create_task(
             self._run_attempt(attempt, params, self._retries + 1)
         )

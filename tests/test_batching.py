@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from datetime import timedelta
 
 import pytest
@@ -11,8 +13,8 @@ from s2_sdk import (
     ValidationError,
 )
 
-# The shared `batcher` vectors cover limits, chaining and termination; these
-# cover what vectors cannot script: timing and the accumulator's push contract.
+# The shared vectors cover limits, chaining and source consumption. These
+# tests also exercise Python source errors and the accumulator's push contract.
 
 
 @pytest.mark.asyncio
@@ -49,6 +51,30 @@ async def test_no_input_is_read_while_a_batch_awaits_consumption():
     await asyncio.sleep(0.05)
     assert read == 2
     await batcher.aclose()
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["resume", "stop"])
+async def test_source_error_arriving_after_a_linger_flush(stop, caplog):
+    fail = asyncio.Event()
+    raised = asyncio.Event()
+
+    async def source() -> AsyncIterator[AppendRecord]:
+        yield AppendRecord(b"first")
+        await fail.wait()
+        raised.set()
+        raise RuntimeError("source failed")
+
+    async with aclosing(
+        Batcher(source(), batching=Batching(linger=timedelta(0)))
+    ) as batches:
+        assert list((await anext(batches)).records) == [AppendRecord(b"first")]
+        fail.set()
+        await asyncio.wait_for(raised.wait(), timeout=1)
+        if not stop:
+            with pytest.raises(RuntimeError, match="source failed"):
+                await anext(batches)
+
+    assert "Task exception was never retrieved" not in caplog.text
 
 
 def test_accumulator_push_leaves_buffer_untouched_on_full_or_error():

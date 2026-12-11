@@ -3,12 +3,12 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Generic, Iterable, Literal, NamedTuple, TypeVar
 
-from s2_sdk._exceptions import ValidationError, fallible
+from s2_sdk._exceptions import S2Error, ValidationError, fallible
 
 T = TypeVar("T")
 
@@ -362,6 +362,50 @@ class AppendAck:
     tail: StreamPosition
     """Next sequence number to be assigned on the stream, and timestamp of the last record
     on the stream. Can be greater than ``end`` in case of concurrent appends."""
+
+    def _copy(self) -> AppendAck:
+        return AppendAck(replace(self.start), replace(self.end), replace(self.tail))
+
+
+_AppendStatus = Literal["open", "closing", "closed", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class AppendSessionState:
+    """Point-in-time snapshot returned by :meth:`AppendSession.state`."""
+
+    status: _AppendStatus
+    """``open`` accepts batches, ``closing`` drains them, and ``closed`` or
+    ``failed`` is terminal."""
+    failure: S2Error | None
+    """The error raised by :meth:`AppendSession.close` if ``failed``, otherwise ``None``."""
+    unacked_bytes: int
+    """Metered bytes of accepted batches without an outcome."""
+    unacked_batches: int
+    """Number of accepted batches without an outcome."""
+    acked_batches: int
+    """Number of durably acknowledged batches, including after close."""
+    last_ack: AppendAck | None
+    """The most recent batch acknowledgement, or ``None`` before the first ack."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProducerState:
+    """Point-in-time snapshot returned by :meth:`Producer.state`."""
+
+    status: _AppendStatus
+    """``open`` accepts records, ``closing`` drains them, and ``closed`` or
+    ``failed`` is terminal."""
+    failure: S2Error | None
+    """The error raised by :meth:`Producer.close` if ``failed``, otherwise ``None``."""
+    unacked_bytes: int
+    """Metered bytes of accepted records without an outcome, including lingering records."""
+    unacked_records: int
+    """Number of accepted records without an outcome, including lingering records."""
+    acked_records: int
+    """Number of durably acknowledged records, including after close."""
+    last_ack: AppendAck | None
+    """The most recent batch acknowledgement, or ``None`` before the first ack."""
 
 
 @dataclass(slots=True)
