@@ -899,6 +899,9 @@ class Connection:
             return process_input(input_)
 
         machine.process_input = keep_open_on_goaway  # type: ignore[method-assign]
+        # h2 also drops its unsent frames on a GOAWAY, such as the
+        # acknowledgment of a SETTINGS frame that arrived just before it.
+        self._h2.clear_outbound_data_buffer = lambda: None  # type: ignore[method-assign]
         self._h2.initiate_connection()
         self._h2.update_settings(
             {

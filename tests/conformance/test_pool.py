@@ -6,6 +6,7 @@ from datetime import timedelta
 
 import h2.connection
 import pytest
+from h2.settings import SettingCodes
 from hyperframe.frame import GoAwayFrame
 
 import s2_sdk._client as client_module
@@ -213,6 +214,27 @@ async def test_request_below_a_goaway_survives_the_idle_reaper(
             GoAwayFrame(0, last_stream_id=request.stream_id, error_code=0).serialize()
         )
         await asyncio.sleep(0.3)
+        request.respond(200, _TAIL)
+        await asyncio.wait_for(call, 2)
+        await client.close()
+
+
+async def test_settings_sent_just_before_a_goaway_are_acknowledged() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        stream = client.basin("my-basin-1").stream("s")
+
+        call = asyncio.ensure_future(stream.check_tail())
+        request = await server.next_request()
+        conn = request.conn
+        assert conn.transport is not None
+        conn.h2.update_settings({SettingCodes.MAX_CONCURRENT_STREAMS: 10})
+        goaway = GoAwayFrame(0, last_stream_id=request.stream_id, error_code=0)
+        # One write, so the client reads both frames together.
+        conn.transport.write(conn.h2.data_to_send() + goaway.serialize())
+        await asyncio.sleep(0.2)
+        # The server applies its new setting once the client acknowledges it.
+        assert conn.h2.local_settings.max_concurrent_streams == 10
         request.respond(200, _TAIL)
         await asyncio.wait_for(call, 2)
         await client.close()
