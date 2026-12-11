@@ -266,6 +266,21 @@ async with stream.read_session(start=SeqNum(resume_from)) as session:
 propagates out of the handler. Subsequent reads from the failed session raise
 the same error.
 
+To see the heartbeats themselves, call `session.next_event()` in place of
+`anext(session)`. It returns a `RecordEvent`, a `HeartbeatEvent` carrying the
+stream's tail, or `None` once the session has finished. The service sends a
+heartbeat when a session that follows the tail has no records to deliver, so
+one arriving shows the session is alive while the stream is quiet.
+
+```python
+while (event := await session.next_event()) is not None:
+    match event:
+        case RecordEvent(record):
+            await send(record)
+        case HeartbeatEvent(tail):
+            await send_keepalive()
+```
+
 ### Stream configuration and encryption key
 
 `stream_config` (used when an append or read creates the stream) moves from
@@ -435,6 +450,10 @@ integers, and `start` / `end` accept a `datetime` as well as an `int`.
   with a path, query or credentials is a `ValidationError`.
 - After `S2.close()`, calls on the client and on its basins and streams fail
   with `ClientClosedError`.
+- `Retry.on_retry` is a new optional callback. The SDK calls it with a
+  `RetryEvent` (error, attempt, delay, operation, basin and stream) each time a
+  failed attempt of a call or session is about to be retried. Use it to count
+  retries or to notice a session that keeps reconnecting.
 
 ### Behavior changes
 

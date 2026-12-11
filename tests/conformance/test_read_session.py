@@ -13,12 +13,18 @@ from s2_sdk import (
     S2,
     Compression,
     Endpoints,
+    HeartbeatEvent,
     ProtocolError,
+    ReadRetryPolicy,
+    RecordEvent,
     Retry,
+    RetryEvent,
     SeqNum,
     ServerError,
+    StreamPosition,
     Timeout,
     TimeoutError,
+    ValidationError,
 )
 from s2_sdk._compression import compress
 from s2_sdk._s2s._protocol import Message, frame_message
@@ -267,3 +273,99 @@ async def test_only_the_configured_encoding_is_accepted() -> None:
         with pytest.raises(ProtocolError):
             await asyncio.wait_for(pull, 5)
         await client.close()
+
+
+def _heartbeat(tail: int) -> bytes:
+    batch = pb.ReadBatch()
+    batch.tail.seq_num = tail
+    batch.tail.timestamp = 100
+    return frame_message(
+        Message(batch.SerializeToString(), terminal=False, compression=Compression.NONE)
+    )
+
+
+@pytest.mark.rule("R6d")
+async def test_next_event_yields_heartbeats_between_records_and_mixes_with_iteration() -> (
+    None
+):
+    async with MockServer() as server:
+        client = _client(server)
+        session = (
+            client.basin("my-basin-1")
+            .stream("s")
+            .read_session(start=SeqNum(0), count=3)
+        )
+        pull = asyncio.ensure_future(session.next_event())
+        request = await server.next_request()
+        request.respond(200)
+        request.send(_frame(0, tail=1) + _heartbeat(1) + _frame(1) + _frame(2))
+
+        first = await asyncio.wait_for(pull, 5)
+        assert isinstance(first, RecordEvent) and first.record.seq_num == 0
+        assert await asyncio.wait_for(session.next_event(), 5) == HeartbeatEvent(
+            StreamPosition(seq_num=1, timestamp=100)
+        )
+        assert session.is_caught_up
+        # Iteration continues from the same position.
+        assert (await asyncio.wait_for(session.__anext__(), 5)).seq_num == 1
+        last = await asyncio.wait_for(session.next_event(), 5)
+        assert isinstance(last, RecordEvent) and last.record.seq_num == 2
+        # The count limit is reached: a clean end.
+        assert await session.next_event() is None
+        await client.close()
+
+
+@pytest.mark.rule("T11")
+async def test_on_retry_is_told_of_each_retry_but_not_the_final_error() -> None:
+    events: list[RetryEvent] = []
+
+    def on_retry(event: RetryEvent) -> None:
+        events.append(event)
+        raise RuntimeError("ignored")
+
+    busy = b'{"code":"unavailable","message":"busy"}'
+    async with MockServer() as server:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        client = S2(
+            "token",
+            endpoints=Endpoints(account=endpoint, basin=endpoint),
+            retry=Retry(
+                min_base_delay=timedelta(0),
+                max_base_delay=timedelta(0),
+                on_retry=on_retry,
+            ),
+        )
+        stream = client.basin("my-basin-1").stream("s")
+
+        call = asyncio.ensure_future(stream.check_tail())
+        for _ in range(3):
+            (await server.next_request()).respond(503, busy)
+        with pytest.raises(ServerError) as failure:
+            await asyncio.wait_for(call, 5)
+        assert [(e.attempt, e.max_attempts, e.operation) for e in events] == [
+            (1, 3, "S2Stream.check_tail"),
+            (2, 3, "S2Stream.check_tail"),
+        ]
+        assert (events[0].basin, events[0].stream) == ("my-basin-1", "s")
+        assert events[0].error.status == 503  # type: ignore[attr-defined]
+        assert failure.value not in [e.error for e in events]
+
+        events.clear()
+        session = stream.read_session(
+            start=SeqNum(0), retry_policy=ReadRetryPolicy.UNBOUNDED
+        )
+        pull = asyncio.ensure_future(session.__anext__())
+        (await server.next_request()).respond(503, busy)
+        request = await server.next_request()
+        request.respond(200)
+        request.send(_frame(0))
+        assert (await asyncio.wait_for(pull, 5)).seq_num == 0
+        assert [(e.attempt, e.max_attempts, e.operation) for e in events] == [
+            (1, None, "ReadSession")
+        ]
+        await client.close()
+
+    async def coroutine_callback(event: RetryEvent) -> None: ...
+
+    with pytest.raises(ValidationError):
+        S2("token", retry=Retry(on_retry=coroutine_callback))

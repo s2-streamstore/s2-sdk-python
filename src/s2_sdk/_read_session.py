@@ -24,15 +24,23 @@ from s2_sdk._exceptions import (
     normalize_exception,
 )
 from s2_sdk._mappers import read_batch_from_proto, read_params
-from s2_sdk._retrier import AdvisedReconnectLimiter, compute_backoff, requires_reconnect
+from s2_sdk._retrier import (
+    AdvisedReconnectLimiter,
+    compute_backoff,
+    notify_retry,
+    requires_reconnect,
+)
 from s2_sdk._s2s import _stream_records_path
 from s2_sdk._s2s._protocol import Message, MessageDecoder
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
     Compression,
+    HeartbeatEvent,
     ReadBatch,
+    ReadEvent,
     ReadRetryPolicy,
+    RecordEvent,
     Retry,
     SeqNum,
     SequencedRecord,
@@ -254,6 +262,30 @@ class ReadSession(AsyncIterator[SequencedRecord]):
     async def __anext__(self) -> SequencedRecord:
         return await self._pull(until_caught_up=False)
 
+    async def next_event(self) -> ReadEvent | None:
+        """Wait for the next record or heartbeat, or ``None`` once the session
+        has finished.
+
+        Iterating the session hides heartbeats. Use this method to see them,
+        for example to tell a quiet stream from a stalled session. It reads from
+        the same position as iteration, so the two can be mixed without losing
+        or repeating a record. A heartbeat received while iterating is not
+        returned here later.
+
+        Raises what iteration would raise if the session failed or was closed.
+        """
+        while True:
+            if self._buffer:
+                return RecordEvent(self._deliver())
+            if self._state is not _State.OPEN:
+                ending = self._ending_of_iteration()
+                if isinstance(ending, StopAsyncIteration):
+                    return None
+                raise ending
+            heartbeat = await self._advance()
+            if heartbeat is not None:
+                return HeartbeatEvent(heartbeat)
+
     async def __aenter__(self) -> Self:
         return self
 
@@ -316,9 +348,11 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             self._ending.add(task)
             task.add_done_callback(self._ending.discard)
 
-    async def _advance(self) -> None:
+    async def _advance(self) -> StreamPosition | None:
         """Take one step towards the next record: returns once a batch is
-        buffered, a heartbeat was applied or the session is no longer open."""
+        buffered, a heartbeat was applied or the session is no longer open.
+
+        Returns the tail of a heartbeat that was applied."""
         loop = asyncio.get_running_loop()
         while self._state is _State.OPEN:
             self._signal.clear()
@@ -337,8 +371,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
                 message = attempt.decoder.next()
                 if message is not None:
                     attempt.deadline = None
-                    self._handle_message(message, attempt)
-                    return
+                    return self._handle_message(message, attempt)
             except S2Error as e:
                 self._attempt_failed(attempt, e)
                 continue
@@ -365,6 +398,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
                     timeout = None
             attempt.demand.set()
             await self._wait_for_signal(timeout)
+        return None
 
     async def _wait_for_signal(self, timeout: float | None) -> bool:
         """Whether something happened before ``timeout`` elapsed."""
@@ -450,7 +484,10 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             if not attempt.ended:
                 self._signal.set()
 
-    def _handle_message(self, message: Message, attempt: _Attempt) -> None:
+    def _handle_message(
+        self, message: Message, attempt: _Attempt
+    ) -> StreamPosition | None:
+        """Apply a batch or heartbeat. Returns the tail of a heartbeat."""
         proto = pb.ReadBatch()
         try:
             proto.ParseFromString(message.body)
@@ -501,6 +538,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             ):
                 logger.debug("reconnecting read session on server advice")
                 self._end_attempt()
+        return None if batch.records else tail
 
     def _validate(self, batch: ReadBatch) -> None:
         records = batch.records
@@ -603,6 +641,19 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         if retry_after is not None:
             backoff = max(backoff, retry_after)
         logger.debug("retrying read session: error=%s backoff=%.3fs", error, backoff)
+        if self._retry.on_retry is not None:
+            notify_retry(
+                self._retry.on_retry,
+                error,
+                self._retries + 1,
+                None if self._unbounded else self._retry.max_attempts,
+                backoff,
+                "ReadSession",
+                self._error_scope,
+            )
+            # The callback may have closed the session.
+            if self._state is not _State.OPEN:
+                return
         self._retry_at = asyncio.get_running_loop().time() + backoff
         self._retries += 1
 

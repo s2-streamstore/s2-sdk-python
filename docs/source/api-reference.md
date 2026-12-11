@@ -43,7 +43,7 @@
 .. autoclass:: Timeout(request: timedelta = timedelta(seconds=5), connection: timedelta = timedelta(seconds=3))
     :members:
 
-.. autoclass:: Retry(max_attempts: int = 3, min_base_delay: timedelta = timedelta(milliseconds=100), max_base_delay: timedelta = timedelta(seconds=1), append_retry_policy: AppendRetryPolicy = AppendRetryPolicy.ALL)
+.. autoclass:: Retry(max_attempts: int = 3, min_base_delay: timedelta = timedelta(milliseconds=100), max_base_delay: timedelta = timedelta(seconds=1), append_retry_policy: AppendRetryPolicy = AppendRetryPolicy.ALL, on_retry: Callable[[RetryEvent], object] | None = None)
     :members:
 
 .. autoclass:: Batching(max_batch_records: int = 1000, max_batch_bytes: int = 1048576, linger: timedelta = timedelta(milliseconds=5))
@@ -70,6 +70,15 @@
     :members:
 
 .. autoclass:: SequencedRecord()
+    :members:
+
+.. autoclass:: RecordEvent()
+    :members:
+
+.. autoclass:: HeartbeatEvent()
+    :members:
+
+.. autoclass:: RetryEvent()
     :members:
 
 .. autoclass:: SeqNum

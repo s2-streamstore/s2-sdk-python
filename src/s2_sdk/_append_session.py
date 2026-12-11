@@ -31,6 +31,7 @@ from s2_sdk._mappers import (
 from s2_sdk._retrier import (
     AdvisedReconnectLimiter,
     compute_backoff,
+    notify_retry,
     requires_reconnect,
 )
 from s2_sdk._s2s import _stream_records_path
@@ -521,6 +522,19 @@ class AppendSession:
             backoff,
             self._retry._max_retries() - self._retries - 1,
         )
+        if self._retry.on_retry is not None:
+            notify_retry(
+                self._retry.on_retry,
+                error,
+                self._retries + 1,
+                self._retry.max_attempts,
+                backoff,
+                self._name,
+                self._error_scope,
+            )
+            # The callback may have aborted the session.
+            if self._state.ended:
+                return False
         await asyncio.sleep(backoff)
         self._retries += 1
         return True

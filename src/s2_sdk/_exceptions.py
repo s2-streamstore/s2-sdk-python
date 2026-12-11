@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import json
+from contextvars import ContextVar
 from functools import wraps
 from inspect import isasyncgenfunction, iscoroutinefunction
 from typing import (
@@ -501,6 +502,12 @@ def _locate(e: Exception, f: Any, args: tuple[Any, ...]) -> None:
         )
 
 
+# The innermost public call in progress, and its basin and stream.
+current_operation: ContextVar[tuple[str, tuple[str | None, str | None]] | None] = (
+    ContextVar("s2_sdk_operation", default=None)
+)
+
+
 def fallible(f: _F) -> _F:
     @wraps(f)
     def sync_wrapper(*args, **kwargs):
@@ -519,10 +526,16 @@ def fallible(f: _F) -> _F:
 
     @wraps(f)
     async def coro_wrapper(*args, **kwargs):
+        owner = args[0] if args else None
+        token = current_operation.set(
+            (f.__qualname__, getattr(owner, "_error_scope", (None, None)))
+        )
         try:
             return await f(*args, **kwargs)
         except Exception as e:
             _raise_normalized_exception(e, f, args)
+        finally:
+            current_operation.reset(token)
 
     if iscoroutinefunction(f):
         return cast(_F, coro_wrapper)

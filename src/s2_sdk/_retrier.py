@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import random
 import time
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Callable
 
 from s2_sdk._exceptions import (
@@ -13,9 +15,10 @@ from s2_sdk._exceptions import (
     IndefiniteAppendError,
     S2Error,
     ServerError,
+    current_operation,
 )
 from s2_sdk._frame_signal import FrameSignal
-from s2_sdk._types import AppendRetryPolicy
+from s2_sdk._types import AppendRetryPolicy, RetryEvent
 
 if TYPE_CHECKING:
     from s2_sdk._client import ConnectionPool
@@ -35,7 +38,9 @@ class Retrier:
         max_base_delay: float = 1.0,
         track_append_uncertainty: bool = False,
         pool: ConnectionPool | None = None,
+        on_retry: Callable[[RetryEvent], object] | None = None,
     ):
+        self.on_retry = on_retry
         self.pool = pool
         self.should_retry_on = should_retry_on
         self.max_retries = max_retries
@@ -74,6 +79,17 @@ class Retrier:
                         delay,
                         max_retries - attempt - 1,
                     )
+                    if self.on_retry is not None and isinstance(e, S2Error):
+                        operation, scope = current_operation.get() or ("", (None, None))
+                        notify_retry(
+                            self.on_retry,
+                            e,
+                            attempt + 1,
+                            max_retries + 1,
+                            delay,
+                            operation,
+                            scope,
+                        )
                     await asyncio.sleep(delay)
                     attempt += 1
                 else:
@@ -119,6 +135,36 @@ class AdvisedReconnectLimiter:
             and time.monotonic() - self.last_reconnect_at
             <= _RECONNECT_RECENCY_THRESHOLD
         )
+
+
+def notify_retry(
+    on_retry: Callable[[RetryEvent], object],
+    error: S2Error,
+    attempt: int,
+    max_attempts: int | None,
+    delay: float,
+    operation: str,
+    scope: tuple[str | None, str | None],
+) -> None:
+    """Tell ``on_retry`` that a failed attempt is about to be retried."""
+    error._in(operation, scope)
+    event = RetryEvent(
+        error=error,
+        attempt=attempt,
+        max_attempts=max_attempts,
+        delay=timedelta(seconds=delay),
+        operation=operation,
+        basin=scope[0],
+        stream=scope[1],
+    )
+    try:
+        result = on_retry(event)
+    except Exception:
+        logger.debug("on_retry raised", exc_info=True)
+        return
+    if inspect.iscoroutine(result):
+        result.close()
+        logger.debug("on_retry returned a coroutine, which was not awaited")
 
 
 def compute_backoff(
