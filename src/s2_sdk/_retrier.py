@@ -16,6 +16,7 @@ from s2_sdk._exceptions import (
     S2Error,
     ServerError,
     current_operation,
+    operation_scope,
 )
 from s2_sdk._frame_signal import FrameSignal
 from s2_sdk._types import AppendRetryPolicy, RetryEvent
@@ -80,7 +81,7 @@ class Retrier:
                         max_retries - attempt - 1,
                     )
                     if self.on_retry is not None and isinstance(e, S2Error):
-                        operation, scope = current_operation.get() or ("", (None, None))
+                        operation, owner = current_operation.get() or ("", None)
                         notify_retry(
                             self.on_retry,
                             e,
@@ -88,7 +89,7 @@ class Retrier:
                             max_retries + 1,
                             delay,
                             operation,
-                            scope,
+                            operation_scope(owner),
                         )
                     await asyncio.sleep(delay)
                     attempt += 1
