@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
+import functools
 import json as json_lib
 import logging
+import os
 import ssl
 import time
+import weakref
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.metadata import version
-from typing import Any, NamedTuple, Never
+from typing import Any, NamedTuple, Never, Protocol
 from urllib.parse import urlencode, urlsplit
 
 import h2.config
@@ -20,20 +24,16 @@ import h2.settings
 
 from s2_sdk._compression import compress, decompress
 from s2_sdk._exceptions import (
-    UNKNOWN_CODE,
+    AbortedError,
+    ClientClosedError,
     ConnectError,
-    ConnectionClosedError,
-    ConnectionRetiredError,
+    ConnectionLostError,
     ProtocolError,
-    ReadTimeoutError,
-    S2ClientError,
-    S2ServerError,
-    ServerDrainingError,
-    TransportError,
-    UnprocessedRequestError,
-    raise_for_412,
-    raise_for_416,
-    raise_for_503,
+    S2Error,
+    ServerError,
+    TimeoutError,
+    ValidationError,
+    server_error,
     set_and_retrieve_future_exception,
 )
 from s2_sdk._types import Compression
@@ -43,20 +43,54 @@ logger = logging.getLogger(__name__)
 _VERSION = version("s2-sdk")
 _USER_AGENT = f"s2-sdk-python/{_VERSION}"
 
-DEFAULT_MAX_STREAMS_PER_CONN = 100
+DEFAULT_MAX_STREAMS_PER_CONN = 50
 IDLE_TIMEOUT = 90.0
+KEEPALIVE_INTERVAL = 20.0
+KEEPALIVE_TIMEOUT = 10.0
 REAPER_INTERVAL = 30.0
 _MAX_BYTES_BETWEEN_DRAINS = 65536  # 64 KiB (TODO: revisit)
+# Each read from the connection is its own task, so one read takes everything
+# the transport has buffered: up to 256 KiB from one socket read.
+_READ_SIZE = 256 * 1024
 _INITIAL_WINDOW_SIZE = 10 * 1024 * 1024  # 10 MiB — stream-level flow control window
+_CONNECTION_WINDOW_SIZE = 2**31 - 1
 _ACK_THRESHOLD = 10 * 1024  # 10 KiB — ack frequently to keep window open
 
 
 _COMPRESSION_ENCODING = {
+    Compression.NONE: "identity",
     Compression.ZSTD: "zstd",
     Compression.GZIP: "gzip",
 }
 
-_ENCODING_COMPRESSION = {v: k for k, v in _COMPRESSION_ENCODING.items()}
+
+# A small compressed body can expand to a very large one.
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_ERROR_RESPONSE_BYTES = 1024 * 1024
+
+
+def _decode_body(
+    body: bytes,
+    headers: list[tuple[str, str]],
+    compression: Compression,
+    max_size: int,
+) -> bytes | None:
+    """The response body decoded, or ``None`` if it is not in ``identity`` or
+    the configured encoding, does not decode, or decompresses to more than
+    ``max_size`` bytes."""
+    encoding = (_header_value(headers, "content-encoding") or "identity").strip()
+    encoding = encoding.lower()
+    if encoding == "identity":
+        return body
+    if (
+        compression is Compression.NONE
+        or encoding != _COMPRESSION_ENCODING[compression]
+    ):
+        return None
+    try:
+        return decompress(body, compression, max_size)
+    except ValueError:
+        return None
 
 
 class HttpClient:
@@ -68,6 +102,7 @@ class HttpClient:
         "_authority",
         "_headers",
         "_compression",
+        "_basin",
     )
 
     def __init__(
@@ -77,17 +112,18 @@ class HttpClient:
         request_timeout: float,
         headers: dict[str, str] | None = None,
         compression: Compression = Compression.NONE,
+        basin: str | None = None,
     ) -> None:
+        self._basin = basin
         self._pool = pool
         self._base_url = base_url
         self._request_timeout = request_timeout
         origin = _origin(base_url)
         self._scheme = origin.scheme
         default_port = 443 if origin.scheme == "https" else 80
+        host = f"[{origin.host}]" if ":" in origin.host else origin.host
         self._authority = (
-            origin.host
-            if origin.port == default_port
-            else f"{origin.host}:{origin.port}"
+            host if origin.port == default_port else f"{host}:{origin.port}"
         )
         self._headers = headers
         self._compression = compression
@@ -101,13 +137,17 @@ class HttpClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         content: bytes | None = None,
+        attempt: int = 1,
+        extra_timeout: float = 0.0,
     ) -> Response:
         pc, state = await self._pool.checkout(self._base_url)
         conn = pc._conn
         stream_id: int | None = None
+        status_code: int | None = None
+        loop = asyncio.get_running_loop()
         try:
             url_path = _build_path(path, params)
-            h2_headers = self._build_headers(method, url_path, headers)
+            h2_headers = self._build_headers(method, url_path, headers, attempt)
 
             # Build body
             body: bytes | None = None
@@ -136,10 +176,11 @@ class HttpClient:
                 assert stream_id is not None
                 await conn.send_data(stream_id, body, end_stream=True)
 
-            # Wait for response headers
+            # One deadline covers the whole response, not each part of it.
+            deadline = loop.time() + self._request_timeout + extra_timeout
             resp_headers = await asyncio.wait_for(
                 state.response_headers,
-                timeout=self._request_timeout,
+                timeout=deadline - loop.time(),
             )
             status_code = _status_from_headers(resp_headers)
 
@@ -148,7 +189,7 @@ class HttpClient:
             while True:
                 item = await asyncio.wait_for(
                     state.data_queue.get(),
-                    timeout=self._request_timeout,
+                    timeout=max(0.0, deadline - loop.time()),
                 )
                 if item is None:
                     break
@@ -163,27 +204,35 @@ class HttpClient:
 
             resp_body = b"".join(chunks)
 
-            # Decompress response body
-            content_encoding = _header_value(resp_headers, "content-encoding")
-            if (
-                content_encoding is not None
-                and content_encoding in _ENCODING_COMPRESSION
-            ):
-                resp_body = decompress(
-                    resp_body, _ENCODING_COMPRESSION[content_encoding]
+            ok = 200 <= status_code < 300
+            decoded = _decode_body(
+                resp_body,
+                resp_headers,
+                self._compression,
+                _MAX_RESPONSE_BYTES if ok else _MAX_ERROR_RESPONSE_BYTES,
+            )
+            if not ok:
+                # An unreadable error body leaves a plain ServerError (E2).
+                _raise_response_error(
+                    Response(status_code, decoded or b"", resp_headers)
                 )
-
-            response = Response(status_code, resp_body, resp_headers)
-            if not 200 <= status_code < 300:
-                retry_after_ms = _header_value(resp_headers, "retry-after-ms")
-                _raise_response_error(response, retry_after_ms=retry_after_ms)
-        except ServerDrainingError:
+            if decoded is None:
+                raise ProtocolError(
+                    "Response body has an unexpected content-encoding, does not "
+                    "decode, or is too large"
+                )
+            response = Response(status_code, decoded, resp_headers)
+        except S2Error as e:
+            if isinstance(e, ServerError) and e._retires_connection():
+                pc.retire()
+            raise
+        except builtins.TimeoutError:
+            # A stalled connection would also stall the retry (T7).
             pc.retire()
-            raise
-        except TransportError:
-            raise
-        except asyncio.TimeoutError:
-            raise ReadTimeoutError("Request timed out")
+            if status_code is not None and not 200 <= status_code < 300:
+                # The server did answer; only its error body is missing.
+                raise ServerError(status_code, str(status_code)) from None
+            raise TimeoutError("Request timed out") from None
         finally:
             if stream_id is not None:
                 try:
@@ -208,6 +257,7 @@ class HttpClient:
         headers: dict[str, str] | None = None,
         content: Any = None,
         frame_signal: Any = None,
+        attempt: int = 1,
     ) -> AsyncGenerator[StreamingResponse, None]:
         pc, state = await self._pool.checkout(self._base_url)
         conn = pc._conn
@@ -215,7 +265,7 @@ class HttpClient:
         send_task: asyncio.Task[None] | None = None
         try:
             url_path = _build_path(path, params)
-            h2_headers = self._build_headers(method, url_path, headers)
+            h2_headers = self._build_headers(method, url_path, headers, attempt)
 
             has_body = content is not None
             stream_id = await conn.send_headers(
@@ -243,7 +293,7 @@ class HttpClient:
                 assert send_task is not None
                 send_task.add_done_callback(_on_send_done)
 
-            # Wait for response headers
+            deadline = asyncio.get_running_loop().time() + self._request_timeout
             resp_headers = await asyncio.wait_for(
                 state.response_headers,
                 timeout=self._request_timeout,
@@ -261,15 +311,17 @@ class HttpClient:
                 stream_state=state,
                 ack=_ack_stream_data,
                 retire_connection=pc.retire,
+                headers=resp_headers,
+                deadline=deadline,
             )
             yield response
-        except ServerDrainingError:
+        except S2Error as e:
+            if isinstance(e, ServerError) and e._retires_connection():
+                pc.retire()
+            raise
+        except builtins.TimeoutError:
             pc.retire()
-            raise
-        except TransportError:
-            raise
-        except asyncio.TimeoutError:
-            raise ReadTimeoutError("Streaming request timed out")
+            raise TimeoutError("Streaming request timed out") from None
         finally:
             if send_task is not None and not send_task.done():
                 send_task.cancel()
@@ -295,6 +347,7 @@ class HttpClient:
         method: str,
         url_path: str,
         extra_headers: dict[str, str] | None = None,
+        attempt: int = 1,
     ) -> list[tuple[str, str]]:
         headers = [
             (":method", method),
@@ -302,11 +355,9 @@ class HttpClient:
             (":scheme", self._scheme),
             (":authority", self._authority),
             ("user-agent", _USER_AGENT),
+            ("s2-attempt", str(attempt)),
         ]
-        if self._compression != Compression.NONE:
-            headers.append(
-                ("accept-encoding", _COMPRESSION_ENCODING[self._compression])
-            )
+        headers.append(("accept-encoding", _COMPRESSION_ENCODING[self._compression]))
         if self._headers:
             for k, v in self._headers.items():
                 headers.append((k.lower(), v))
@@ -316,55 +367,127 @@ class HttpClient:
         return headers
 
 
+class _Abortable(Protocol):
+    def _abort(self) -> None: ...
+
+
+class _Call:
+    """Scope of one unary call, retries included. Closing the client while the
+    call is inside it fails the call with :class:`AbortedError`."""
+
+    __slots__ = ("_aborted", "_cancelling", "_pool", "_task")
+
+    def __init__(self, pool: ConnectionPool) -> None:
+        self._pool = pool
+        self._aborted = False
+
+    def __enter__(self) -> None:
+        self._pool.check_open()
+        task = asyncio.current_task()
+        assert task is not None
+        self._task = task
+        self._cancelling = task.cancelling()
+        self._pool._calls.add(self)
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._pool._calls.discard(self)
+        if not self._aborted:
+            return
+        # Same accounting as asyncio.timeout(): the cancellation is ours unless
+        # the caller has canceled the task as well.
+        ours = self._task.uncancel() <= self._cancelling
+        if exc is None or not (ours or isinstance(exc, Exception)):
+            return
+        raise AbortedError("Client was closed while the call was in flight") from exc
+
+    def _abort(self) -> None:
+        self._aborted = True
+        self._task.cancel()
+
+
 class ConnectionPool:
     __slots__ = (
+        "_calls",
         "_closed",
+        "_sessions",
         "_connect_timeout",
-        "_checkout_new_conn_tasks",
         "_hosts",
-        "_host_locks",
+        "_dials",
         "_reaper_task",
         "_ssl_context",
     )
 
     def __init__(self, connect_timeout: float) -> None:
         self._connect_timeout = connect_timeout
-        self._checkout_new_conn_tasks: set[asyncio.Task[_Checkout]] = set()
         self._hosts: dict[str, list[_PooledConnection]] = {}
-        self._host_locks: dict[str, asyncio.Lock] = {}
+        self._dials: dict[str, list[_Dial]] = {}
         self._reaper_task: asyncio.Task[None] | None = None
         self._closed = False
+        self._calls: set[_Call] = set()
+        self._sessions: weakref.WeakSet[_Abortable] = weakref.WeakSet()
         self._ssl_context = ssl.create_default_context()
         self._ssl_context.set_alpn_protocols(["h2"])
 
     async def checkout(self, base_url: str) -> _Checkout:
-        if self._closed:
-            raise S2ClientError("Pool is closed")
-
-        self._ensure_reaper()
-
-        checkout = self._try_checkout(base_url)
-        if checkout is not None:
-            return checkout
-
-        lock = self._host_locks.get(base_url)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._host_locks[base_url] = lock
-
-        async with lock:
+        while True:
             if self._closed:
-                raise S2ClientError("Pool is closed")
+                raise ClientClosedError("Client is closed")
+
+            self._ensure_reaper()
+
             checkout = self._try_checkout(base_url)
             if checkout is not None:
                 return checkout
 
-            checkout_task = asyncio.create_task(self._checkout_new_conn(base_url))
-            self._checkout_new_conn_tasks.add(checkout_task)
-            checkout_task.add_done_callback(self._checkout_new_conn_tasks.discard)
-            return await checkout_task
+            # Callers share a dial up to the requests its connection can
+            # carry; the rest dial further connections at the same time.
+            dials = self._dials.setdefault(base_url, [])
+            dial = next(
+                (d for d in dials if d.joined < DEFAULT_MAX_STREAMS_PER_CONN), None
+            )
+            if dial is None:
+                dial = _Dial(asyncio.create_task(self._dial(base_url)))
+                dials.append(dial)
+                dial.task.add_done_callback(
+                    functools.partial(self._dial_done, base_url, dial)
+                )
+            dial.joined += 1
+            dial.waiting += 1
+            try:
+                pc = await asyncio.shield(dial.task)
+            except asyncio.CancelledError:
+                if self._closed and dial.task.cancelled():
+                    raise ClientClosedError("Client is closed") from None
+                raise
+            finally:
+                dial.waiting -= 1
+                if dial.waiting == 0 and not dial.task.done():
+                    dial.task.cancel()
 
-    async def _checkout_new_conn(self, base_url: str) -> _Checkout:
+            conn = pc._conn
+            if not pc.is_retired and conn.is_available:
+                if conn.open_stream_count < conn.max_concurrent_streams:
+                    return _Checkout(pc, conn.reserve_stream())
+            elif not pc.is_retired and conn.open_stream_count == 0:
+                # Fail rather than dial in a loop against a peer that drops
+                # each new connection.
+                raise ConnectError(
+                    f"Connection to {base_url} closed before a request could be sent"
+                )
+
+    def _dial_done(
+        self, base_url: str, dial: _Dial, _task: asyncio.Task[_PooledConnection]
+    ) -> None:
+        dials = self._dials.get(base_url)
+        if dials is not None:
+            dials.remove(dial)
+            if not dials:
+                del self._dials[base_url]
+        if not dial.task.cancelled():
+            # Every waiter may have left; the failure is theirs to report.
+            dial.task.exception()
+
+    async def _dial(self, base_url: str) -> _PooledConnection:
         scheme, host, port = _origin(base_url)
         use_ssl = self._ssl_context if scheme == "https" else None
         conn = Connection(
@@ -384,7 +507,7 @@ class ConnectionPool:
                     conn._settings_received.wait(),
                     timeout=self._connect_timeout,
                 )
-            except asyncio.TimeoutError:
+            except builtins.TimeoutError:
                 pass  # Proceed with h2 defaults
 
             if conn._goaway_received:
@@ -403,13 +526,13 @@ class ConnectionPool:
                     "advertised zero concurrent streams"
                 )
             if self._closed:
-                raise S2ClientError("Pool is closed")
+                raise ClientClosedError("Client is closed")
 
             pc = _PooledConnection(conn)
-            state = conn.reserve_stream()
+            pc.touch_idle()
             self._hosts.setdefault(base_url, []).append(pc)
             owned_by_pool = True
-            return _Checkout(pc, state)
+            return pc
         finally:
             if not owned_by_pool:
                 await conn.close()
@@ -434,9 +557,6 @@ class ConnectionPool:
             await asyncio.sleep(REAPER_INTERVAL)
             empty_hosts: list[str] = []
             for base_url, conns in tuple(self._hosts.items()):
-                num_usable_conns = sum(
-                    not pc.is_retired and pc._conn.is_available for pc in conns
-                )
                 to_close: list[_PooledConnection] = []
                 for pc in conns:
                     if pc.is_retired:
@@ -446,13 +566,8 @@ class ConnectionPool:
 
                     if not pc._conn.is_available:
                         to_close.append(pc)
-                    elif (
-                        pc.is_idle
-                        and pc.idle_for() > IDLE_TIMEOUT
-                        and num_usable_conns > 1
-                    ):
+                    elif pc.is_idle and pc.idle_for() > IDLE_TIMEOUT:
                         to_close.append(pc)
-                        num_usable_conns -= 1
                 for pc in to_close:
                     conns.remove(pc)
                 for pc in to_close:
@@ -461,27 +576,41 @@ class ConnectionPool:
                     empty_hosts.append(base_url)
             for base_url in empty_hosts:
                 self._hosts.pop(base_url, None)
-                lock = self._host_locks.get(base_url)
-                if lock is not None and not lock.locked():
-                    self._host_locks.pop(base_url, None)
+
+    def check_open(self) -> None:
+        if self._closed:
+            raise ClientClosedError("Client is closed")
+
+    def call(self) -> _Call:
+        return _Call(self)
+
+    def register_session(self, session: _Abortable) -> None:
+        """Have :meth:`close` abort ``session`` for as long as it is alive."""
+        self.check_open()
+        self._sessions.add(session)
 
     async def close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
+        for call in tuple(self._calls):
+            call._abort()
+        for session in tuple(self._sessions):
+            session._abort()
+        self._sessions.clear()
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             await asyncio.gather(self._reaper_task, return_exceptions=True)
 
-        checkout_tasks = tuple(self._checkout_new_conn_tasks)
-        for task in checkout_tasks:
-            if not task.cancelling():
-                task.cancel()
-        await asyncio.gather(*checkout_tasks, return_exceptions=True)
+        dial_tasks = [dial.task for dials in self._dials.values() for dial in dials]
+        for task in dial_tasks:
+            task.cancel()
+        await asyncio.gather(*dial_tasks, return_exceptions=True)
 
         for conns in tuple(self._hosts.values()):
             for pc in conns:
                 await pc.close()
         self._hosts.clear()
-        self._host_locks.clear()
 
 
 def _on_reaper_done(task: asyncio.Task[None]) -> None:
@@ -489,7 +618,7 @@ def _on_reaper_done(task: asyncio.Task[None]) -> None:
         return
     error = task.exception()
     if error is not None:
-        logger.warning(
+        logger.debug(
             "connection pool reaper failed; it will restart on the next pool operation",
             exc_info=(type(error), error, error.__traceback__),
         )
@@ -525,6 +654,8 @@ class StreamingResponse:
         "_buf",
         "_ack",
         "_retire_connection",
+        "_deadline",
+        "headers",
     )
 
     def __init__(
@@ -535,8 +666,12 @@ class StreamingResponse:
         stream_state: Any,
         ack: Callable[[int], Any] | None = None,
         retire_connection: Callable[[], None] | None = None,
+        headers: Iterable[tuple[str, str]] = (),
+        deadline: float | None = None,
     ) -> None:
+        self._deadline = deadline
         self.status_code = status_code
+        self.headers = tuple(headers)
         self._data_queue = data_queue
         self._ended = ended
         self._stream_state = stream_state
@@ -544,9 +679,27 @@ class StreamingResponse:
         self._ack = ack
         self._retire_connection = retire_connection
 
+    async def raise_error(self) -> Never:
+        """Raise the ``ServerError`` of a non-2xx response."""
+        timeout = None
+        if self._deadline is not None:
+            # request_timeout covers a non-2xx response through its last byte.
+            timeout = max(0.0, self._deadline - asyncio.get_running_loop().time())
+        try:
+            body = await asyncio.wait_for(self.aread(), timeout)
+        except builtins.TimeoutError:
+            body = b""
+        error = server_error(self.status_code, body)
+        error._retry_after = _parse_retry_after_ms(self.headers)
+        raise error
+
     def retire_connection(self) -> None:
         if self._retire_connection is not None:
             self._retire_connection()
+
+    def has_buffered(self) -> bool:
+        """Whether response data, or the response's end, arrived and is unread."""
+        return not self._data_queue.empty()
 
     async def aread(self) -> bytes:
         chunks: list[bytes] = []
@@ -677,6 +830,7 @@ class Connection:
         "_send_dead",
         "_settings_received",
         "_bytes_since_drain",
+        "_ping_deadline",
     )
 
     def __init__(
@@ -704,6 +858,8 @@ class Connection:
         self._send_dead = False
         self._settings_received = asyncio.Event()
         self._bytes_since_drain = 0
+        # Set while a keep-alive PING awaits its acknowledgment.
+        self._ping_deadline: float | None = None
 
     async def connect(self) -> None:
         try:
@@ -715,7 +871,7 @@ class Connection:
                 ),
                 timeout=self._connect_timeout,
             )
-        except asyncio.TimeoutError:
+        except builtins.TimeoutError:
             raise ConnectError(f"Connection to {self._host}:{self._port} timed out")
         except OSError as e:
             raise ConnectError(str(e)) from e
@@ -740,11 +896,14 @@ class Connection:
             }
         )
         self._h2.increment_flow_control_window(
-            _INITIAL_WINDOW_SIZE - 65535,  # delta from RFC default
+            # A read session that is not being iterated holds up to a full
+            # stream window unacknowledged. The connection window is as large
+            # as HTTP/2 allows so that it cannot starve the other requests.
+            _CONNECTION_WINDOW_SIZE - 65535,  # delta from RFC default
         )
         try:
             await self._flush(force=True)
-        except ConnectionClosedError as e:
+        except ConnectionLostError as e:
             raise ConnectError(str(e)) from e
         self._recv_task = asyncio.get_running_loop().create_task(self._recv_loop())
 
@@ -757,7 +916,9 @@ class Connection:
         if self._retired:
             return
         self._retired = True
-        error = ConnectionRetiredError("Connection is retired")
+        error = ConnectionLostError(
+            "Connection is retired", unprocessed=True, retired=True
+        )
         for state in self._pending_streams.values():
             self._fail_stream(state, error)
 
@@ -769,17 +930,20 @@ class Connection:
     ) -> int:
         assert self._h2 is not None
         async with self._write_lock:
-            if isinstance(state.error, UnprocessedRequestError):
+            if isinstance(state.error, S2Error) and state.error.has_no_side_effects:
                 raise state.error
             if state.error is not None:
-                raise UnprocessedRequestError(
-                    f"Stream failed before the request was sent: {state.error}"
+                raise ConnectionLostError(
+                    f"Stream failed before the request was sent: {state.error}",
+                    unprocessed=True,
                 ) from state.error
             if self._send_dead:
-                raise UnprocessedRequestError("Connection is closed")
+                raise ConnectionLostError("Connection is closed", unprocessed=True)
             pending_state = self._pending_streams.pop(id(state), None)
             if pending_state is None:
-                raise UnprocessedRequestError("Stream reservation missing")
+                raise ConnectionLostError(
+                    "Stream reservation missing", unprocessed=True
+                )
             stream_id = self._h2.get_next_available_stream_id()
             self._streams[stream_id] = state
             try:
@@ -902,7 +1066,7 @@ class Connection:
         advertised = self._h2.remote_settings.max_concurrent_streams
         if advertised is None:
             return DEFAULT_MAX_STREAMS_PER_CONN
-        return int(advertised)
+        return min(DEFAULT_MAX_STREAMS_PER_CONN, int(advertised))
 
     @property
     def open_stream_count(self) -> int:
@@ -913,7 +1077,7 @@ class Connection:
         if self._closed:
             return
         self._closed = True
-        self._fail_all_streams(ConnectionClosedError("Connection closed"))
+        self._fail_all_streams(ConnectionLostError("Connection closed"))
 
         if self._h2 is not None and self._writer is not None:
             try:
@@ -942,7 +1106,7 @@ class Connection:
         assert self._h2 is not None
         assert self._writer is not None
         if self._send_dead:
-            raise ConnectionClosedError("Connection is closed")
+            raise ConnectionLostError("Connection is closed")
 
         try:
             data = self._h2.data_to_send()
@@ -957,17 +1121,34 @@ class Connection:
             self._bytes_since_drain = 0
         except OSError as e:
             self._send_dead = True
-            raise ConnectionClosedError(str(e)) from e
+            raise ConnectionLostError(str(e)) from e
 
     async def _recv_loop(self) -> None:
         assert self._reader is not None
         assert self._h2 is not None
+        loop = asyncio.get_running_loop()
+        read: asyncio.Task[bytes] | None = None
         try:
             while not self._closed:
-                data = await self._reader.read(65535)
+                if read is None:
+                    read = loop.create_task(self._reader.read(_READ_SIZE))
+                if self._ping_deadline is None:
+                    timeout = KEEPALIVE_INTERVAL
+                else:
+                    timeout = max(0.0, self._ping_deadline - loop.time())
+                done, _ = await asyncio.wait((read,), timeout=timeout)
+                if not done:
+                    if self._ping_deadline is not None or not await self._ping():
+                        self._send_dead = True
+                        self._fail_all_streams(
+                            ConnectionLostError("Keep-alive PING was not acknowledged")
+                        )
+                        return
+                    continue
+                data, read = read.result(), None
                 if not data:
                     self._fail_all_streams(
-                        ConnectionClosedError("Connection closed by remote")
+                        ConnectionLostError("Connection closed by remote")
                     )
                     return
 
@@ -981,12 +1162,37 @@ class Connection:
                     await self._flush()
         except Exception as e:
             if not self._closed:
-                self._fail_all_streams(ConnectionClosedError(f"recv_loop error: {e}"))
+                self._fail_all_streams(ConnectionLostError(f"recv_loop error: {e}"))
         finally:
             self._recv_dead = True
+            if read is not None:
+                read.cancel()
+
+    async def _ping(self) -> bool:
+        """Send a keep-alive PING if any request is active. False if it cannot be sent."""
+        assert self._h2 is not None
+        if not self._streams and not self._pending_streams:
+            return True
+        try:
+            # A sender stalled on a dead peer may hold the lock indefinitely.
+            await asyncio.wait_for(self._write_lock.acquire(), KEEPALIVE_TIMEOUT)
+        except builtins.TimeoutError:
+            return False
+        try:
+            self._h2.ping(os.urandom(8))
+            await asyncio.wait_for(self._flush(force=True), KEEPALIVE_TIMEOUT)
+        except (builtins.TimeoutError, ConnectionLostError):
+            return False
+        finally:
+            self._write_lock.release()
+        self._ping_deadline = asyncio.get_running_loop().time() + KEEPALIVE_TIMEOUT
+        return True
 
     def _handle_event(self, event: h2.events.Event) -> None:
-        if isinstance(event, h2.events.ResponseReceived):
+        if isinstance(event, h2.events.PingAckReceived):
+            self._ping_deadline = None
+
+        elif isinstance(event, h2.events.ResponseReceived):
             state = self._streams.get(event.stream_id)
             if state and not state.response_headers.done():
                 # h2 returns str tuples when header_encoding is set,
@@ -1023,9 +1229,9 @@ class Connection:
                 message = f"Stream reset with error code {event.error_code}"
                 self._fail_stream(
                     state,
-                    UnprocessedRequestError(message)
+                    ConnectionLostError(message, unprocessed=True)
                     if event.error_code == h2.errors.ErrorCodes.REFUSED_STREAM
-                    else ProtocolError(message),
+                    else ConnectionLostError(message),
                 )
 
         elif isinstance(event, h2.events.ConnectionTerminated):
@@ -1036,14 +1242,14 @@ class Connection:
             )
             # Only fail streams the server never processed.
             if event.last_stream_id is not None:
-                unprocessed = UnprocessedRequestError(message)
+                unprocessed = ConnectionLostError(message, unprocessed=True)
                 for stream_id, state in self._streams.items():
                     if stream_id > event.last_stream_id:
                         self._fail_stream(state, unprocessed)
                 for state in self._pending_streams.values():
                     self._fail_stream(state, unprocessed)
             else:
-                self._fail_all_streams(ProtocolError(message))
+                self._fail_all_streams(ConnectionLostError(message))
 
         elif isinstance(event, h2.events.RemoteSettingsChanged):
             self._settings_received.set()
@@ -1087,47 +1293,41 @@ def _queue_item_parts(item: tuple[bytes, int] | bytes) -> tuple[bytes, int]:
     return item, len(item)
 
 
-def _parse_retry_after_ms(raw: str | None) -> float | None:
-    if raw is None:
+_MAX_RETRY_AFTER_MS = 60_000
+
+
+def _parse_retry_after_ms(headers: Iterable[tuple[str, str]]) -> float | None:
+    """Delay in seconds asked for by a single, all-digit ``retry-after-ms`` header,
+    capped at 60 s. Anything else, including a repeated header, is ignored."""
+    values = [v for k, v in headers if k == "retry-after-ms"]
+    if len(values) != 1:
         return None
-    try:
-        return int(raw) / 1000.0
-    except (ValueError, TypeError):
+    digits = values[0].strip(" \t")
+    if not digits or not digits.isascii() or not digits.isdigit():
         return None
+    digits = digits.lstrip("0")
+    # Comparing lengths first keeps an arbitrarily long value from being parsed.
+    if len(digits) > len(str(_MAX_RETRY_AFTER_MS)):
+        return _MAX_RETRY_AFTER_MS / 1000.0
+    return min(int(digits or "0"), _MAX_RETRY_AFTER_MS) / 1000.0
 
 
-def _raise_response_error(
-    response: Response,
-    *,
-    retry_after_ms: str | None = None,
-) -> Never:
-    status = response.status_code
-    retry_after = _parse_retry_after_ms(retry_after_ms)
+def _raise_response_error(response: Response) -> Never:
+    error = server_error(response.status_code, response.content)
+    error._retry_after = _parse_retry_after_ms(response.headers)
+    raise error
 
-    body: Any | None
-    try:
-        body = response.json()
-    except Exception:
-        body = None
 
-    if isinstance(body, dict):
-        code = body.get("code", UNKNOWN_CODE)
-        message = body.get("message", response.text)
-    else:
-        code = UNKNOWN_CODE
-        message = response.text
+class _Dial:
+    """A connection being established, and the checkouts waiting for it."""
 
-    try:
-        if status == 412 and isinstance(body, dict):
-            raise_for_412(body, code)
-        if status == 416 and isinstance(body, dict):
-            raise_for_416(body, code)
-        if status == 503:
-            raise_for_503(message, code)
-        raise S2ServerError(code, message, status)
-    except S2ServerError as error:
-        error._retry_after = retry_after
-        raise
+    __slots__ = ("joined", "task", "waiting")
+
+    def __init__(self, task: asyncio.Task[_PooledConnection]) -> None:
+        self.task = task
+        # Checkouts that ever joined, and those still waiting.
+        self.joined = 0
+        self.waiting = 0
 
 
 class _Checkout(NamedTuple):
@@ -1146,18 +1346,18 @@ def _origin(base_url: str) -> _Origin:
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
-        raise S2ClientError(f"Unsupported URL scheme: {parsed.scheme!r}")
+        raise ValidationError(f"Unsupported URL scheme: {parsed.scheme!r}")
     if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
-        raise S2ClientError("Endpoint URL must be an origin without path or query")
+        raise ValidationError("Endpoint URL must be an origin without path or query")
     if parsed.username is not None or parsed.password is not None:
-        raise S2ClientError("Endpoint URL must not include userinfo")
+        raise ValidationError("Endpoint URL must not include userinfo")
     if parsed.hostname is None:
-        raise S2ClientError("Endpoint URL must include a host")
+        raise ValidationError("Endpoint URL must include a host")
     default_port = 443 if scheme == "https" else 80
     try:
         port = parsed.port if parsed.port is not None else default_port
     except ValueError as e:
-        raise S2ClientError(f"Invalid endpoint URL: {e}") from e
+        raise ValidationError(f"Invalid endpoint URL: {e}") from e
     return _Origin(scheme, parsed.hostname, port)
 
 
@@ -1172,7 +1372,7 @@ def _status_from_headers(headers: list[tuple[str, str]]) -> int:
     for name, value in headers:
         if name == ":status":
             return int(value)
-    raise TransportError("No :status header in response")
+    raise ProtocolError("No :status header in response")
 
 
 def _header_value(headers: list[tuple[str, str]], name: str) -> str | None:

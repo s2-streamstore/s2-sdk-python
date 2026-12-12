@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: true
       - name: Install uv
         uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
         with:
@@ -23,6 +25,8 @@ jobs:
           uv sync --all-groups --locked
       - name: Code quality check
         run: uv run poe cq-check
+      - name: Import the SDK with its minimum supported protobuf runtime
+        run: uv run --isolated --no-project --with . --with 'protobuf==6.31.1' python -c 'import s2_sdk'
       - name: Unit tests
         run: uv run pytest tests/ -v -m 'not (account or basin or stream or metrics or correctness)'
       - name: Check docs build
@@ -44,7 +48,7 @@ jobs:
       - name: Run integration tests
         env:
           S2_ACCESS_TOKEN: ${{ secrets.S2_ACCESS_TOKEN }}
-        run: uv run pytest tests/ -v -s -m 'account or basin or stream or metrics'
+        run: uv run pytest tests/ --ignore=tests/conformance -v -s -m 'account or basin or stream or metrics'
 
   build-s2-lite:
     name: Build s2-lite
@@ -66,6 +70,6 @@ jobs:
             "ref": "${{ github.ref }}",
             "lang": "python",
             "uv-version": "0.11.6",
-            "test_cmd": "uv run pytest tests/ -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+            "test_cmd": "uv run pytest tests/ --ignore=tests/conformance -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           }
         ]

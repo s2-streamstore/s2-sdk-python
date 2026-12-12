@@ -1,19 +1,28 @@
-import base64
+import os
 import uuid
-from collections.abc import AsyncIterator
-from datetime import datetime
+from collections.abc import AsyncIterator, Awaitable
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from typing import Any, Self
 from urllib.parse import quote
+
+from google.protobuf.message import DecodeError
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk import _types as types
 from s2_sdk._append_session import AppendSession
+from s2_sdk._batching import validate_batching, validate_fencing_token
 from s2_sdk._client import ConnectionPool, HttpClient
-from s2_sdk._exceptions import S2ServerError, fallible
+from s2_sdk._exceptions import (
+    ProtocolError,
+    ServerError,
+    ValidationError,
+    fallible,
+    read_only,
+)
 from s2_sdk._mappers import (
     access_token_info_from_json,
     access_token_info_to_json,
-    append_ack_from_proto,
     append_input_to_proto,
     basin_config_from_json,
     basin_config_to_json,
@@ -26,19 +35,23 @@ from s2_sdk._mappers import (
     network_policy_info_from_json,
     network_policy_to_json,
     read_batch_from_proto,
-    read_limit_params,
-    read_start_params,
+    read_params,
     stream_config_from_json,
     stream_config_header,
     stream_config_to_json,
     stream_info_from_json,
     stream_reconfiguration_to_json,
     tail_from_json,
+    validated_append_ack,
 )
 from s2_sdk._producer import Producer
-from s2_sdk._read_session import ReadSession
-from s2_sdk._retrier import Retrier, http_retry_on, is_safe_to_retry_unary
-from s2_sdk._s2s._read_session import run_read_session
+from s2_sdk._read_session import ReadBatchSession, ReadSession
+from s2_sdk._retrier import (
+    Retrier,
+    definite_retry_on,
+    http_retry_on,
+    is_safe_to_retry_unary,
+)
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
@@ -50,15 +63,16 @@ from s2_sdk._types import (
     metered_bytes,
 )
 from s2_sdk._validators import (
+    encryption_key_header,
+    validate_access_token,
     validate_access_token_id,
     validate_append_input,
     validate_basin,
-    validate_batching,
-    validate_encryption_key,
     validate_location,
     validate_max_unacked,
     validate_retry,
     validate_stream,
+    validate_timeout,
 )
 
 
@@ -99,6 +113,7 @@ class S2:
         "_request_timeout",
         "_retry",
         "_retrier",
+        "_definite_retrier",
     )
 
     @fallible
@@ -117,7 +132,10 @@ class S2:
             timeout = Timeout()
         if retry is None:
             retry = Retry()
-        validate_retry(retry.max_attempts)
+        validate_access_token(access_token)
+        validate_timeout(timeout)
+        validate_retry(retry)
+        retry = replace(retry)
         self._endpoints = endpoints
         self._retry = retry
         self._compression = compression
@@ -139,6 +157,43 @@ class S2:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
+            pool=self._pool,
+        )
+        self._definite_retrier = Retrier(
+            should_retry_on=definite_retry_on,
+            max_retries=retry._max_retries(),
+            min_base_delay=retry.min_base_delay.total_seconds(),
+            max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
+            pool=self._pool,
+        )
+
+    @classmethod
+    @fallible
+    def from_env(
+        cls,
+        *,
+        timeout: Timeout | None = None,
+        retry: Retry | None = None,
+        compression: Compression = Compression.NONE,
+    ) -> Self:
+        """Construct a client from the environment.
+
+        Reads the access token from ``S2_ACCESS_TOKEN``, and the endpoints from
+        ``S2_ACCOUNT_ENDPOINT`` and ``S2_BASIN_ENDPOINT``. The endpoint variables
+        must be set together; when neither is set, the public cloud endpoints
+        are used. An empty endpoint variable counts as unset.
+        """
+        access_token = os.getenv("S2_ACCESS_TOKEN")
+        if access_token is None:
+            raise ValidationError("S2_ACCESS_TOKEN is not set")
+        return cls(
+            access_token,
+            endpoints=Endpoints._from_env(),
+            timeout=timeout,
+            retry=retry,
+            compression=compression,
         )
 
     async def __aenter__(self) -> Self:
@@ -152,7 +207,13 @@ class S2:
         return self.basin(name)
 
     async def close(self) -> None:
-        """Close all open connections to S2 service endpoints."""
+        """Close the client.
+
+        Sessions opened from it are aborted, calls in flight fail with
+        :class:`AbortedError`, and its connections are closed. Afterwards, every
+        call on the client or its basins and streams fails with
+        :class:`ClientClosedError`. Closing again has no effect.
+        """
         await self._pool.close()
 
     def _get_basin_client(self, name: str) -> HttpClient:
@@ -166,6 +227,7 @@ class S2:
                 request_timeout=self._request_timeout,
                 headers=headers,
                 compression=self._compression,
+                basin=name,
             )
         return self._basin_clients[name]
 
@@ -254,7 +316,7 @@ class S2:
             if location is not None:
                 json["location"] = location
         response = await self._retrier(
-            self._account_client.unary_request, "PUT", f"/v1/basins/{name}", json=json
+            self._account_client.unary_request, "PUT", _basin_path(name), json=json
         )
         return ensured_basin_info_from_json_and_headers(
             response.json(), response.status_code, response.headers
@@ -281,6 +343,7 @@ class S2:
             compression=self._compression,
         )
 
+    @read_only
     @fallible
     async def list_basins(
         self,
@@ -302,6 +365,7 @@ class S2:
         Tip:
             See :meth:`list_all_basins` for automatic pagination.
         """
+        types._check_int("limit", limit)
         params: dict[str, Any] = {}
         if prefix:
             params["prefix"] = prefix
@@ -319,6 +383,7 @@ class S2:
             has_more=data["has_more"],
         )
 
+    @read_only
     @fallible
     async def list_all_basins(
         self,
@@ -339,14 +404,18 @@ class S2:
         """
         while True:
             page = await self.list_basins(prefix=prefix, start_after=start_after)
+            last = page.items[-1].name if page.items else None
+            _check_page(last, page.has_more, start_after)
             for info in page.items:
                 if not include_deleted and info.deleted_at is not None:
                     continue
                 yield info
-            if not page.has_more or not page.items:
+            if not page.has_more:
                 break
-            start_after = page.items[-1].name
+            assert last is not None
+            start_after = last
 
+    @read_only
     @fallible
     async def list_locations(self) -> list[types.LocationInfo]:
         """List locations available to the account.
@@ -359,6 +428,7 @@ class S2:
         )
         return [location_info_from_json(loc) for loc in response.json()]
 
+    @read_only
     @fallible
     async def get_default_location(self) -> types.LocationInfo:
         """Get the account's default location.
@@ -391,23 +461,23 @@ class S2:
         return location_info_from_json(response.json())
 
     @fallible
-    async def delete_basin(self, name: str, *, ignore_not_found: bool = False) -> None:
-        """Delete a basin.
+    async def delete_basin(self, name: str) -> None:
+        """Delete a basin. Succeeds if the basin does not exist.
 
         Args:
             name: Name of the basin to delete.
-            ignore_not_found: If ``True``, do not raise on 404.
 
         Note:
             Basin deletion is asynchronous and may take several minutes to complete.
         """
-        await _maybe_not_found(
+        await _ensure_deleted(
             self._retrier(
-                self._account_client.unary_request, "DELETE", f"/v1/basins/{name}"
+                self._account_client.unary_request, "DELETE", _basin_path(name)
             ),
-            ignore=ignore_not_found,
+            "basin_not_found",
         )
 
+    @read_only
     @fallible
     async def get_basin_config(self, name: str) -> types.BasinConfig:
         """Get basin configuration.
@@ -419,7 +489,7 @@ class S2:
             Current configuration of the basin.
         """
         response = await self._retrier(
-            self._account_client.unary_request, "GET", f"/v1/basins/{name}"
+            self._account_client.unary_request, "GET", _basin_path(name)
         )
         return basin_config_from_json(response.json())
 
@@ -446,7 +516,7 @@ class S2:
         response = await self._retrier(
             self._account_client.unary_request,
             "PATCH",
-            f"/v1/basins/{name}",
+            _basin_path(name),
             json=json,
         )
         return basin_config_from_json(response.json())
@@ -480,7 +550,7 @@ class S2:
         json = access_token_info_to_json(
             id, scope, auto_prefix_streams, expires_at, network_policy
         )
-        response = await self._retrier(
+        response = await self._definite_retrier(
             self._account_client.unary_request,
             "POST",
             "/v1/access-tokens",
@@ -488,6 +558,7 @@ class S2:
         )
         return response.json()["access_token"]
 
+    @read_only
     @fallible
     async def list_access_tokens(
         self,
@@ -511,6 +582,7 @@ class S2:
         Tip:
             See :meth:`list_all_access_tokens` for automatic pagination.
         """
+        types._check_int("limit", limit)
         params: dict[str, Any] = {}
         if prefix:
             params["prefix"] = prefix
@@ -531,6 +603,7 @@ class S2:
             has_more=data["has_more"],
         )
 
+    @read_only
     @fallible
     async def list_all_access_tokens(
         self,
@@ -551,11 +624,14 @@ class S2:
         """
         while True:
             page = await self.list_access_tokens(prefix=prefix, start_after=start_after)
+            last = page.items[-1].id if page.items else None
+            _check_page(last, page.has_more, start_after)
             for info in page.items:
                 yield info
-            if not page.has_more or not page.items:
+            if not page.has_more:
                 break
-            start_after = page.items[-1].id
+            assert last is not None
+            start_after = last
 
     @fallible
     async def revoke_access_token(self, id: str) -> None:
@@ -564,10 +640,14 @@ class S2:
         Args:
             id: Identifier of the token to revoke.
         """
-        await self._retrier(
-            self._account_client.unary_request, "DELETE", _access_token_path(id)
+        await _ensure_deleted(
+            self._retrier(
+                self._account_client.unary_request, "DELETE", _access_token_path(id)
+            ),
+            "access_token_not_found",
         )
 
+    @read_only
     @fallible
     async def list_network_policies(
         self,
@@ -589,6 +669,7 @@ class S2:
         Tip:
             See :meth:`list_all_network_policies` for automatic pagination.
         """
+        types._check_int("limit", limit)
         params: dict[str, Any] = {}
         if prefix:
             params["prefix"] = prefix
@@ -611,6 +692,7 @@ class S2:
             has_more=data["has_more"],
         )
 
+    @read_only
     @fallible
     async def list_all_network_policies(
         self,
@@ -631,11 +713,14 @@ class S2:
             page = await self.list_network_policies(
                 prefix=prefix, start_after=start_after
             )
+            last = page.items[-1].slug if page.items else None
+            _check_page(last, page.has_more, start_after)
             for info in page.items:
                 yield info
-            if not page.has_more or not page.items:
+            if not page.has_more:
                 break
-            start_after = page.items[-1].slug
+            assert last is not None
+            start_after = last
 
     @fallible
     async def create_network_policy(
@@ -658,7 +743,7 @@ class S2:
         Returns:
             Information about the created policy.
         """
-        response = await self._retrier(
+        response = await self._definite_retrier(
             self._account_client.unary_request,
             "POST",
             "/v1/network-policies",
@@ -666,6 +751,7 @@ class S2:
         )
         return network_policy_info_from_json(response.json())
 
+    @read_only
     @fallible
     async def get_network_policy(self, id: str) -> types.NetworkPolicyInfo:
         """Get a network policy.
@@ -685,17 +771,21 @@ class S2:
         Args:
             id: Slug, or full ``<slug>.<nonce>`` reference.
         """
-        await self._retrier(
-            self._account_client.unary_request, "DELETE", _network_policy_path(id)
+        await _ensure_deleted(
+            self._retrier(
+                self._account_client.unary_request, "DELETE", _network_policy_path(id)
+            ),
+            "network_policy_not_found",
         )
 
+    @read_only
     @fallible
     async def account_metrics(
         self,
         *,
         set: types.AccountMetricSet,
-        start: int | None = None,
-        end: int | None = None,
+        start: datetime | int | None = None,
+        end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
     ) -> list[
         types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
@@ -723,14 +813,15 @@ class S2:
         )
         return metric_set_from_json(response.json())
 
+    @read_only
     @fallible
     async def basin_metrics(
         self,
         basin: str,
         *,
         set: types.BasinMetricSet,
-        start: int | None = None,
-        end: int | None = None,
+        start: datetime | int | None = None,
+        end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
     ) -> list[
         types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
@@ -755,6 +846,7 @@ class S2:
         )
         return metric_set_from_json(response.json())
 
+    @read_only
     @fallible
     async def stream_metrics(
         self,
@@ -762,8 +854,8 @@ class S2:
         stream: str,
         *,
         set: types.StreamMetricSet,
-        start: int | None = None,
-        end: int | None = None,
+        start: datetime | int | None = None,
+        end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
     ) -> list[
         types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
@@ -825,10 +917,16 @@ class S2Basin:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
+            pool=client._pool,
         )
 
     def __repr__(self) -> str:
         return f"S2Basin(name={self.name})"
+
+    @property
+    def _error_scope(self) -> tuple[str | None, str | None]:
+        return self._name, None
 
     def __getitem__(self, name: str) -> "S2Stream":
         return self.stream(name)
@@ -916,6 +1014,7 @@ class S2Basin:
         name: str,
         *,
         encryption_key: bytes | str | None = None,
+        stream_config: types.StreamConfig | None = None,
     ) -> "S2Stream":
         """Get an :class:`S2Stream` for performing stream-level operations.
 
@@ -925,8 +1024,12 @@ class S2Basin:
                 them on read. Required when encryption is enabled via
                 :attr:`BasinConfig.stream_cipher` (see :class:`Encryption`
                 for supported algorithms).
-                If ``bytes``, it will get converted to a base64 encoded str.
-                If ``str``, it must be base64 encoded.
+                Either the raw key as ``bytes``, or a ``str`` holding it in
+                standard base64 (surrounding whitespace is ignored).
+            stream_config: Configuration to apply if the stream is created by
+                an append or read on it. Unset fields inherit the basin's
+                default stream configuration. Ignored if the stream already
+                exists. Sent on every append, read and tail check.
 
         Returns:
             An :class:`S2Stream` bound to the given stream name.
@@ -935,19 +1038,22 @@ class S2Basin:
             Also available via subscript: ``s2["my-basin"]["my-stream"]``.
         """
         validate_stream(name)
-        if isinstance(encryption_key, str):
-            validate_encryption_key(encryption_key)
-        elif isinstance(encryption_key, bytes):
-            encryption_key = base64.b64encode(encryption_key).decode()
-
         return S2Stream(
             name,
             self._client,
             retry=self._retry,
             compression=self._compression,
-            encryption_key=encryption_key,
+            encryption_key=(
+                None
+                if encryption_key is None
+                else encryption_key_header(encryption_key)
+            ),
+            stream_config=(
+                None if stream_config is None else stream_config_header(stream_config)
+            ),
         )
 
+    @read_only
     @fallible
     async def list_streams(
         self,
@@ -971,6 +1077,7 @@ class S2Basin:
         Tip:
             See :meth:`list_all_streams` for automatic pagination.
         """
+        types._check_int("limit", limit)
         params: dict[str, Any] = {}
         if prefix:
             params["prefix"] = prefix
@@ -988,6 +1095,7 @@ class S2Basin:
             has_more=data["has_more"],
         )
 
+    @read_only
     @fallible
     async def list_all_streams(
         self,
@@ -1010,30 +1118,33 @@ class S2Basin:
         """
         while True:
             page = await self.list_streams(prefix=prefix, start_after=start_after)
+            last = page.items[-1].name if page.items else None
+            _check_page(last, page.has_more, start_after)
             for info in page.items:
                 if not include_deleted and info.deleted_at is not None:
                     continue
                 yield info
-            if not page.has_more or not page.items:
+            if not page.has_more:
                 break
-            start_after = page.items[-1].name
+            assert last is not None
+            start_after = last
 
     @fallible
-    async def delete_stream(self, name: str, *, ignore_not_found: bool = False) -> None:
-        """Delete a stream.
+    async def delete_stream(self, name: str) -> None:
+        """Delete a stream. Succeeds if the stream does not exist.
 
         Args:
             name: Name of the stream to delete.
-            ignore_not_found: If ``True``, do not raise on 404.
 
         Note:
             Stream deletion is asynchronous and may take several minutes to complete.
         """
-        await _maybe_not_found(
+        await _ensure_deleted(
             self._retrier(self._client.unary_request, "DELETE", _stream_path(name)),
-            ignore=ignore_not_found,
+            "stream_not_found",
         )
 
+    @read_only
     @fallible
     async def get_stream_config(self, name: str) -> types.StreamConfig:
         """Get stream configuration.
@@ -1083,6 +1194,7 @@ class S2Stream:
         "_client",
         "_compression",
         "_encryption_key",
+        "_stream_config",
         "_retry",
         "_retrier",
         "_append_retrier",
@@ -1096,17 +1208,21 @@ class S2Stream:
         retry: Retry,
         compression: Compression,
         encryption_key: str | None = None,
+        stream_config: str | None = None,
     ) -> None:
         self._name = name
         self._client = client
         self._retry = retry
         self._compression = compression
         self._encryption_key = encryption_key
+        self._stream_config = stream_config
         self._retrier = Retrier(
             should_retry_on=http_retry_on,
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
+            pool=client._pool,
         )
         self._append_retrier = Retrier(
             should_retry_on=lambda e: is_safe_to_retry_unary(
@@ -1115,11 +1231,17 @@ class S2Stream:
             max_retries=retry._max_retries(),
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
             track_append_uncertainty=True,
+            pool=client._pool,
         )
 
     def __repr__(self) -> str:
         return f"S2Stream(name={self.name})"
+
+    @property
+    def _error_scope(self) -> tuple[str | None, str | None]:
+        return self._client._basin, self._name
 
     @property
     def name(self) -> str:
@@ -1127,19 +1249,18 @@ class S2Stream:
         return self._name
 
     def _request_headers(
-        self,
-        headers: dict[str, str] | None = None,
-        stream_config: types.StreamConfig | None = None,
+        self, headers: dict[str, str] | None = None, *, encrypted: bool = True
     ) -> dict[str, str] | None:
-        if self._encryption_key is None and stream_config is None:
+        if self._encryption_key is None and self._stream_config is None:
             return headers
         merged = dict(headers or {})
-        if self._encryption_key is not None:
+        if encrypted and self._encryption_key is not None:
             merged[_S2_ENCRYPTION_KEY_HEADER] = self._encryption_key
-        if stream_config is not None:
-            merged[_S2_STREAM_CONFIG_HEADER] = stream_config_header(stream_config)
+        if self._stream_config is not None:
+            merged[_S2_STREAM_CONFIG_HEADER] = self._stream_config
         return merged
 
+    @read_only
     @fallible
     async def check_tail(self) -> types.StreamPosition:
         """Check the tail of a stream.
@@ -1152,6 +1273,7 @@ class S2Stream:
             self._client.unary_request,
             "GET",
             _stream_path(self.name, "/records/tail"),
+            headers=self._request_headers(encrypted=False),
         )
         return tail_from_json(response.json())
 
@@ -1165,7 +1287,7 @@ class S2Stream:
         Returns:
             Acknowledgement with assigned sequence numbers and tail position.
         """
-        validate_append_input(len(inp.records), metered_bytes(inp.records))
+        validate_append_input(inp, metered_bytes(inp.records))
         proto = append_input_to_proto(inp)
         body = proto.SerializeToString()
 
@@ -1179,20 +1301,20 @@ class S2Stream:
                     "content-type": "application/x-protobuf",
                     "accept": "application/x-protobuf",
                 },
-                inp.stream_config,
             ),
         )
         ack = pb.AppendAck()
-        ack.ParseFromString(response.content)
-        return append_ack_from_proto(ack)
+        try:
+            ack.ParseFromString(response.content)
+        except DecodeError as e:
+            raise ProtocolError(f"Append ack could not be decoded: {e}") from e
+        return validated_append_ack(ack, len(inp.records), inp.match_seq_num)
 
     @fallible
     def append_session(
         self,
         *,
         max_unacked_bytes: int = 5 * ONE_MIB,
-        max_unacked_batches: int | None = None,
-        stream_config: types.StreamConfig | None = None,
     ) -> AppendSession:
         """Open a session for appending batches of records continuously.
 
@@ -1201,12 +1323,6 @@ class S2Stream:
         Args:
             max_unacked_bytes: Maximum total metered bytes of unacknowledged
                 batches before backpressure is applied. Default is 5 MiB.
-            max_unacked_batches: Maximum number of unacknowledged batches
-                before backpressure is applied. If ``None``, no limit is applied.
-            stream_config: Configuration to apply if the stream is created by
-                the session. Unset fields inherit the basin's default stream
-                configuration. Ignored if the stream already exists. Sent
-                whenever the session connects.
 
         Returns:
             An :class:`AppendSession` to use as an async context manager.
@@ -1222,16 +1338,16 @@ class S2Stream:
             If not using a context manager, call :meth:`AppendSession.close` to
             ensure all submitted batches are appended.
         """
-        validate_max_unacked(max_unacked_bytes, max_unacked_batches)
+        validate_max_unacked(max_unacked_bytes)
+        self._client._pool.check_open()
         return AppendSession(
             client=self._client,
             stream_name=self.name,
             retry=self._retry,
             compression=self._compression,
             max_unacked_bytes=max_unacked_bytes,
-            max_unacked_batches=max_unacked_batches,
             encryption_key=self._encryption_key,
-            stream_config=stream_config,
+            stream_config=self._stream_config,
         )
 
     @fallible
@@ -1242,7 +1358,6 @@ class S2Stream:
         match_seq_num: int | None = None,
         batching: types.Batching | None = None,
         max_unacked_bytes: int = 5 * ONE_MIB,
-        stream_config: types.StreamConfig | None = None,
     ) -> Producer:
         """Open a producer with per-record submit and auto-batching.
 
@@ -1254,10 +1369,6 @@ class S2Stream:
                 values are used. See :class:`Batching`.
             max_unacked_bytes: Maximum total metered bytes of unacknowledged
                 batches before backpressure is applied. Default is 5 MiB.
-            stream_config: Configuration to apply if the stream is created by
-                the producer. Unset fields inherit the basin's default stream
-                configuration. Ignored if the stream already exists. Sent
-                whenever the underlying session connects.
 
         Returns:
             A :class:`Producer` to use as an async context manager.
@@ -1266,7 +1377,7 @@ class S2Stream:
             Use as an async context manager::
 
                 async with stream.producer() as p:
-                    ticket = await p.submit(Record(body=b"hello"))
+                    ticket = await p.submit(AppendRecord(body=b"hello"))
                     ack = await ticket
 
         Warning:
@@ -1275,8 +1386,17 @@ class S2Stream:
         """
         if batching is None:
             batching = types.Batching()
-        validate_max_unacked(max_unacked_bytes)
-        validate_batching(batching.max_records, batching.max_bytes)
+        batching = replace(batching)
+        validate_batching(batching)
+        validate_max_unacked(
+            max_unacked_bytes,
+            2 * batching.max_batch_bytes,
+            "twice Batching.max_batch_bytes",
+        )
+        validate_fencing_token(fencing_token)
+        if match_seq_num is not None:
+            types._check_int("match_seq_num", match_seq_num)
+        self._client._pool.check_open()
         return Producer(
             client=self._client,
             stream_name=self.name,
@@ -1287,69 +1407,52 @@ class S2Stream:
             match_seq_num=match_seq_num,
             max_unacked_bytes=max_unacked_bytes,
             batching=batching,
-            stream_config=stream_config,
+            stream_config=self._stream_config,
         )
 
+    @read_only
     @fallible
     async def read(
         self,
         *,
         start: types.SeqNum | types.Timestamp | types.TailOffset,
-        limit: types.ReadLimit | None = None,
-        until_timestamp: int | None = None,
-        clamp_to_tail: bool = False,
+        count: int | None = None,
+        bytes: int | None = None,
+        until: int | None = None,
+        clamp: bool = False,
         wait: int | None = None,
-        ignore_command_records: bool = False,
-        stream_config: types.StreamConfig | None = None,
     ) -> types.ReadBatch:
         """Read a batch of records from a stream.
 
         Args:
             start: Inclusive start position.
-            limit: Maximum number of records or metered bytes to return.
-            until_timestamp: Exclusive upper-bound timestamp. All returned records
+            count: Maximum number of records to return.
+            bytes: Maximum metered bytes of records to return.
+            until: Exclusive upper-bound timestamp. All returned records
                 are guaranteed to have timestamps less than this value.
-            clamp_to_tail: Clamp the start position to the tail when it
+            clamp: Clamp the start position to the tail when it
                 exceeds the tail, instead of raising.
             wait: Number of seconds to wait for records before returning.
-            ignore_command_records: Filter out command records from the batch.
-            stream_config: Configuration to apply if the stream is created on
-                read. Unset fields inherit the basin's default stream
-                configuration. Ignored if the stream already exists.
 
         Returns:
             A :class:`ReadBatch` containing sequenced records and an optional
-            tail position. Records can be empty only if ``limit``,
-            ``until_timestamp``, or ``wait`` were provided.
+            tail position. Records can be empty only if ``count``, ``bytes``,
+            ``until``, or ``wait`` were provided.
         """
-        params: dict[str, Any] = {}
-        params.update(read_start_params(start))
-        params.update(read_limit_params(limit))
-        if until_timestamp is not None:
-            params["until"] = until_timestamp
-        if clamp_to_tail:
-            params["clamp"] = "true"
-        if wait is not None:
-            params["wait"] = wait
+        params = read_params(start, count, bytes, until, clamp, wait)
 
         response = await self._retrier(
             self._client.unary_request,
             "GET",
             _stream_path(self.name, "/records"),
             params=params,
-            headers=self._request_headers(
-                {"accept": "application/x-protobuf"}, stream_config
-            ),
+            headers=self._request_headers({"accept": "application/x-protobuf"}),
+            extra_timeout=float(wait or 0),
         )
 
         proto_batch = pb.ReadBatch()
         proto_batch.ParseFromString(response.content)
         batch = read_batch_from_proto(proto_batch)
-        if ignore_command_records:
-            batch = types.ReadBatch(
-                records=[r for r in batch.records if not r.is_command_record()],
-                tail=batch.tail,
-            )
         return batch
 
     @fallible
@@ -1357,56 +1460,95 @@ class S2Stream:
         self,
         *,
         start: types.SeqNum | types.Timestamp | types.TailOffset,
-        limit: types.ReadLimit | None = None,
-        until_timestamp: int | None = None,
-        clamp_to_tail: bool = False,
+        count: int | None = None,
+        bytes: int | None = None,
+        until: int | None = None,
+        clamp: bool = False,
         wait: int | None = None,
-        ignore_command_records: bool = False,
-        stream_config: types.StreamConfig | None = None,
+        retry_policy: types.ReadRetryPolicy = types.ReadRetryPolicy.BUDGETED,
     ) -> ReadSession:
-        """Read batches of records from a stream continuously.
+        """Read records from a stream continuously.
+
+        Opening the session sends no request: the first one is sent when the
+        first record is awaited.
 
         Args:
             start: Inclusive start position.
-            limit: Maximum number of records or metered bytes to return across
-                the entire session.
-            until_timestamp: Exclusive upper-bound timestamp. All returned records
+            count: Maximum number of records to return across the entire session.
+            bytes: Maximum metered bytes of records to return across the entire
+                session.
+            until: Exclusive upper-bound timestamp. All returned records
                 are guaranteed to have timestamps less than this value.
-            clamp_to_tail: Clamp the start position to the tail when it
+            clamp: Clamp the start position to the tail when it
                 exceeds the tail, instead of raising.
             wait: Number of seconds to wait for new records when the tail is
                 reached.
-            ignore_command_records: Filter out command records from batches.
-            stream_config: Configuration to apply if the stream is created by
-                the session. Unset fields inherit the basin's default stream
-                configuration. Ignored if the stream already exists. Sent
-                whenever the session connects.
+            retry_policy: Whether the session gives up after ``max_attempts``
+                consecutive failed attempts, or keeps retrying.
 
         Returns:
-            A :class:`ReadSession` that yields batches of records.
+            A :class:`ReadSession` that yields records.
 
         Note:
-            Sessions without bounds (no ``limit`` or ``until_timestamp``) default
+            Sessions without bounds (no ``count``, ``bytes`` or ``until``) default
             to infinite ``wait``, waiting for new records indefinitely. Sessions with bounds default to zero ``wait``, ending
             when the bounds are met or the tail is reached. Setting a non-zero
             ``wait`` makes a bounded session wait up to that many seconds for
             new records before ending.
         """
-        return ReadSession(
-            run_read_session(
-                self._client,
-                self.name,
-                start,
-                limit,
-                until_timestamp,
-                clamp_to_tail,
-                wait,
-                retry=self._retry,
-                encryption_key=self._encryption_key,
-                stream_config=stream_config,
-            ),
-            ignore_command_records=ignore_command_records,
+        session = ReadSession(
+            self._client,
+            self.name,
+            start,
+            count,
+            bytes,
+            until,
+            clamp,
+            wait,
+            retry=self._retry,
+            retry_policy=retry_policy,
+            encryption_key=self._encryption_key,
+            stream_config=self._stream_config,
         )
+        self._client._pool.register_session(session)
+        return session
+
+    @fallible
+    def read_batch_session(
+        self,
+        *,
+        start: types.SeqNum | types.Timestamp | types.TailOffset,
+        count: int | None = None,
+        bytes: int | None = None,
+        until: int | None = None,
+        clamp: bool = False,
+        wait: int | None = None,
+        retry_policy: types.ReadRetryPolicy = types.ReadRetryPolicy.BUDGETED,
+    ) -> ReadBatchSession:
+        """Read records from a stream continuously, a batch at a time.
+
+        Takes the same arguments as :meth:`read_session` and behaves the same
+        way, but yields each batch of records the service sends as a whole.
+
+        Returns:
+            A :class:`ReadBatchSession` that yields non-empty batches.
+        """
+        session = ReadBatchSession(
+            self._client,
+            self.name,
+            start,
+            count,
+            bytes,
+            until,
+            clamp,
+            wait,
+            retry=self._retry,
+            retry_policy=retry_policy,
+            encryption_key=self._encryption_key,
+            stream_config=self._stream_config,
+        )
+        self._client._pool.register_session(session)
+        return session
 
 
 def _s2_request_token() -> str:
@@ -1415,6 +1557,21 @@ def _s2_request_token() -> str:
 
 def _encode_path_segment(value: str) -> str:
     return quote(value, safe="")
+
+
+def _check_page(last: str | None, has_more: bool, start_after: str) -> None:
+    """Reject a page that would make listing loop forever or go backwards."""
+    if last is None:
+        if has_more:
+            raise ProtocolError("Listing returned an empty page with more to come")
+    elif start_after and last.encode() <= start_after.encode():
+        raise ProtocolError(
+            f"Listing returned {last!r}, which is not after {start_after!r}"
+        )
+
+
+def _basin_path(name: str) -> str:
+    return f"/v1/basins/{_encode_path_segment(name)}"
 
 
 def _stream_path(name: str, suffix: str = "") -> str:
@@ -1429,26 +1586,41 @@ def _network_policy_path(id: str) -> str:
     return f"/v1/network-policies/{_encode_path_segment(id)}"
 
 
+_EPOCH = datetime.fromtimestamp(0, timezone.utc)
+
+
+def _metrics_timestamp(name: str, value: datetime | int) -> int:
+    """Whole Unix seconds, flooring a datetime's fraction of a second."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValidationError(f"{name} must be a timezone-aware datetime")
+        value = (value - _EPOCH) // timedelta(seconds=1)
+    types._check_int(name, value, hi=types._U32_MAX)
+    return value
+
+
 def _metrics_params(
     set_value: str,
-    start: int | None,
-    end: int | None,
+    start: datetime | int | None,
+    end: datetime | int | None,
     interval: types.TimeseriesInterval | None,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {"set": set_value}
     if start is not None:
-        params["start"] = start
+        params["start"] = _metrics_timestamp("start", start)
     if end is not None:
-        params["end"] = end
+        params["end"] = _metrics_timestamp("end", end)
     if interval is not None:
         params["interval"] = interval.value
     return params
 
 
-async def _maybe_not_found(coro, *, ignore: bool) -> None:
+async def _ensure_deleted(coro: Awaitable[Any], not_found_code: str) -> None:
+    """Deleting something already gone succeeds, but only on the resource's own
+    not-found code: any other 404 (a missing parent, a proxy) is a real failure."""
     try:
         await coro
-    except S2ServerError as e:
-        if ignore and e.status_code == 404:
+    except ServerError as e:
+        if e.status == 404 and e.code == not_found_code:
             return
         raise

@@ -1,15 +1,18 @@
 import json
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
+from s2_sdk._exceptions import ProtocolError, ValidationError
 from s2_sdk._types import (
+    _U32_MAX,
     AccessTokenInfo,
     AccessTokenScope,
     Accumulation,
     AppendAck,
     AppendInput,
+    AppendRecord,
     AwsPrivateNet,
     AwsPrivateNetPolicy,
     BasinConfig,
@@ -31,8 +34,6 @@ from s2_sdk._types import (
     PrefixMatch,
     PublicNetCidrs,
     ReadBatch,
-    ReadLimit,
-    Record,
     Scalar,
     SeqNum,
     SequencedRecord,
@@ -45,6 +46,7 @@ from s2_sdk._types import (
     Timestamping,
     TimestampingMode,
     Unknown,
+    _check_int,
 )
 
 _ReadStart = SeqNum | Timestamp | TailOffset
@@ -128,6 +130,7 @@ def stream_config_to_json(config: StreamConfig | None) -> dict[str, Any] | None:
             ts["uncapped"] = config.timestamping.uncapped
         result["timestamping"] = ts
     if config.delete_on_empty_min_age is not None:
+        _check_int("delete_on_empty_min_age", config.delete_on_empty_min_age)
         result["delete_on_empty"] = {"min_age_secs": config.delete_on_empty_min_age}
     return result
 
@@ -137,7 +140,7 @@ def stream_reconfiguration_to_json(config: StreamConfig) -> dict[str, Any]:
 
 
 def stream_config_header(config: StreamConfig) -> str:
-    return json.dumps(stream_config_to_json(config) or {})
+    return json.dumps(stream_config_to_json(config) or {}, separators=(",", ":"))
 
 
 def stream_config_from_json(data: dict[str, Any]) -> StreamConfig:
@@ -173,6 +176,7 @@ def _retention_policy_to_json(
         return {"infinite": {}}
     if isinstance(rp, Unknown):
         return rp.kind
+    _check_int("retention_policy", rp)
     return {"age": rp}
 
 
@@ -414,6 +418,16 @@ def network_policy_info_from_json(data: dict[str, Any]) -> NetworkPolicyInfo:
     )
 
 
+def _datapoints(values: list[Any]) -> list[tuple[datetime, float]]:
+    try:
+        return [
+            (datetime.fromtimestamp(int(v[0]), timezone.utc), float(v[1]))
+            for v in values
+        ]
+    except (OverflowError, OSError, ValueError) as e:
+        raise ProtocolError(f"Metric timestamp is out of range: {e}") from e
+
+
 def metric_set_from_json(
     data: dict[str, Any],
 ) -> list[Scalar | Accumulation | Gauge | Label | Unknown]:
@@ -436,7 +450,7 @@ def metric_set_from_json(
                     name=a["name"],
                     unit=MetricUnit(a["unit"]),
                     interval=TimeseriesInterval(bl) if bl else None,
-                    values=[(int(v[0]), float(v[1])) for v in a["values"]],
+                    values=_datapoints(a["values"]),
                 )
             )
         elif "gauge" in metric:
@@ -445,7 +459,7 @@ def metric_set_from_json(
                 Gauge(
                     name=g["name"],
                     unit=MetricUnit(g["unit"]),
-                    values=[(int(v[0]), float(v[1])) for v in g["values"]],
+                    values=_datapoints(g["values"]),
                 )
             )
         elif "label" in metric:
@@ -466,7 +480,7 @@ def tail_from_json(data: dict[str, Any]) -> StreamPosition:
     return StreamPosition(seq_num=tail["seq_num"], timestamp=tail["timestamp"])
 
 
-def append_record_to_proto(record: Record) -> pb.AppendRecord:
+def append_record_to_proto(record: AppendRecord) -> pb.AppendRecord:
     headers = [pb.Header(name=name, value=value) for (name, value) in record.headers]
     return pb.AppendRecord(
         timestamp=record.timestamp, headers=headers, body=record.body
@@ -482,12 +496,52 @@ def append_input_to_proto(inp: AppendInput) -> pb.AppendInput:
     )
 
 
-def append_ack_from_proto(ack: pb.AppendAck) -> AppendAck:
-    return AppendAck(
-        start=StreamPosition(ack.start.seq_num, ack.start.timestamp),
-        end=StreamPosition(ack.end.seq_num, ack.end.timestamp),
-        tail=StreamPosition(ack.tail.seq_num, ack.tail.timestamp),
-    )
+def validated_append_ack(
+    ack: pb.AppendAck,
+    num_records: int,
+    match_seq_num: int | None = None,
+    prev: AppendAck | None = None,
+) -> AppendAck:
+    """Convert the ack for a batch of ``num_records`` records, checking that it
+    is consistent with the batch and with ``prev``, the session's previous ack.
+
+    Raises:
+        ProtocolError: The ack is not one the service can have sent for it.
+    """
+    for field in ("start", "end", "tail"):
+        if not ack.HasField(field):
+            raise ProtocolError(f"Invalid ack: no {field} position")
+    start = StreamPosition(ack.start.seq_num, ack.start.timestamp)
+    end = StreamPosition(ack.end.seq_num, ack.end.timestamp)
+    tail = StreamPosition(ack.tail.seq_num, ack.tail.timestamp)
+    if end.seq_num != start.seq_num + num_records:
+        raise ProtocolError(
+            f"Invalid ack: covers seq nums {start.seq_num} to {end.seq_num} "
+            f"for a batch of {num_records} records"
+        )
+    if match_seq_num is not None and start.seq_num != match_seq_num:
+        raise ProtocolError(
+            f"Invalid ack: starts at seq num {start.seq_num}, "
+            f"but the batch matched {match_seq_num}"
+        )
+    if start.timestamp > end.timestamp or (
+        num_records == 1 and start.timestamp != end.timestamp
+    ):
+        raise ProtocolError("Invalid ack: inconsistent start and end timestamps")
+    if (
+        tail.seq_num < end.seq_num
+        or tail.timestamp < end.timestamp
+        or (tail.seq_num == end.seq_num and tail.timestamp != end.timestamp)
+    ):
+        raise ProtocolError("Invalid ack: tail is inconsistent with end")
+    if prev is not None and (
+        start.seq_num < prev.end.seq_num
+        or start.timestamp < prev.end.timestamp
+        or tail.seq_num < prev.tail.seq_num
+        or tail.timestamp < prev.tail.timestamp
+    ):
+        raise ProtocolError("Invalid ack: goes back from the previous ack")
+    return AppendAck(start=start, end=end, tail=tail)
 
 
 def read_batch_from_proto(batch: pb.ReadBatch) -> ReadBatch:
@@ -510,23 +564,43 @@ def sequenced_record_from_proto(sr: pb.SequencedRecord) -> SequencedRecord:
     )
 
 
-def read_start_params(start: _ReadStart) -> dict[str, Any]:
+def read_start_params(start: _ReadStart | None) -> dict[str, Any]:
+    if start is None:
+        return {}
     if isinstance(start, SeqNum):
+        _check_int("start seq_num", start.value)
         return {"seq_num": start.value}
     elif isinstance(start, Timestamp):
+        _check_int("start timestamp", start.value)
         return {"timestamp": start.value}
     elif isinstance(start, TailOffset):
+        _check_int("start tail_offset", start.value)
         return {"tail_offset": start.value}
-    from s2_sdk._exceptions import S2ClientError
-
-    raise S2ClientError("start doesn't match any of the expected types")
+    raise ValidationError("start doesn't match any of the expected types")
 
 
-def read_limit_params(limit: ReadLimit | None) -> dict[str, Any]:
+def read_params(
+    start: _ReadStart | None,
+    count: int | None,
+    bytes: int | None,
+    until: int | None,
+    clamp: bool,
+    wait: int | None,
+) -> dict[str, Any]:
     params: dict[str, Any] = {}
-    if limit:
-        if limit.count is not None:
-            params["count"] = limit.count
-        if limit.bytes is not None:
-            params["bytes"] = limit.bytes
+    params.update(read_start_params(start))
+    if count is not None:
+        _check_int("count", count, lo=1)
+        params["count"] = count
+    if bytes is not None:
+        _check_int("bytes", bytes, lo=1)
+        params["bytes"] = bytes
+    if until is not None:
+        _check_int("until", until)
+        params["until"] = until
+    if clamp:
+        params["clamp"] = "true"
+    if wait is not None:
+        _check_int("wait", wait, hi=_U32_MAX)
+        params["wait"] = wait
     return params

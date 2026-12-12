@@ -1,67 +1,58 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
-from contextlib import suppress
-from dataclasses import dataclass
 from typing import Self
 
-from s2_sdk._append_session import AppendSession, BatchSubmitTicket
-from s2_sdk._batching import BatchAccumulator
+import s2_sdk._generated.s2.v1.s2_pb2 as pb
+from s2_sdk._append_session import AppendSession, _encode_proto
+from s2_sdk._batching import validate_record
 from s2_sdk._client import HttpClient
 from s2_sdk._exceptions import (
-    S2ClientError,
+    S2Error,
+    SessionClosedError,
+    ValidationError,
     fallible,
-    normalize_exception,
-    retrieve_task_exception_if_present,
+    fallible_local,
     set_and_retrieve_future_exception,
 )
 from s2_sdk._types import (
+    _U64_MAX,
+    MIN_RECORD_BYTES,
     AppendAck,
-    AppendInput,
+    AppendRecord,
     Batching,
     Compression,
-    IndexedAppendAck,
-    Record,
+    ProducerState,
+    RecordAck,
     Retry,
-    StreamConfig,
 )
 
-
-@dataclass(slots=True)
-class _UnackedBatch:
-    ticket: BatchSubmitTicket
-    indexed_ack_futs: tuple[asyncio.Future[IndexedAppendAck], ...]
-    indexed_acks_resolved_fut: asyncio.Future[None]
+# Metered size of an empty record: nothing smaller fits in a batch.
 
 
 class Producer:
     """High-level interface for submitting individual records.
 
-    Handles batching into :class:`AppendInput` automatically and uses an
-    append session internally.
+    Groups records into batches and appends them through an append session it
+    owns, whether or not anything is awaiting it.
 
-    Use it as an async context manager, or call :meth:`close` explicitly to close the producer.
+    Use it as an async context manager, or call :meth:`close` explicitly to
+    wait for everything submitted to be appended.
 
     Caution:
         Returned by :meth:`S2Stream.producer`. Do not instantiate directly.
     """
 
     __slots__ = (
-        "_accumulator",
-        "_indexed_ack_futs",
-        "_last_batch_indexed_acks_resolved_fut",
-        "_drain_task",
-        "_drain_task_wakeup",
-        "_batch_submit_lock",
-        "_final_batch_submit_done",
+        "_batching",
+        "_compression",
         "_fencing_token",
-        "_linger_task",
+        "_linger_handle",
+        "_lingering",
+        "_lingering_bytes",
+        "_lingering_futs",
         "_match_seq_num",
-        "_unacked",
         "_session",
-        "_closed",
-        "_error",
     )
 
     def __init__(
@@ -75,7 +66,7 @@ class Producer:
         max_unacked_bytes: int,
         batching: Batching,
         encryption_key: str | None = None,
-        stream_config: StreamConfig | None = None,
+        stream_config: str | None = None,
     ) -> None:
         self._session = AppendSession(
             client=client,
@@ -83,204 +74,222 @@ class Producer:
             retry=retry,
             compression=compression,
             max_unacked_bytes=max_unacked_bytes,
-            max_unacked_batches=None,
             encryption_key=encryption_key,
             stream_config=stream_config,
         )
+        self._session._name = "Producer"
+        self._session._owner = self
+        self._compression = compression
         self._fencing_token = fencing_token
+        # For the next batch, lingering records not counted.
         self._match_seq_num = match_seq_num
-        self._accumulator = BatchAccumulator(batching)
+        self._batching = batching
 
-        self._indexed_ack_futs: list[asyncio.Future[IndexedAppendAck]] = []
-        self._batch_submit_lock = asyncio.Lock()
-        self._last_batch_indexed_acks_resolved_fut: asyncio.Future[None] | None = None
-        self._linger_task: asyncio.Task[None] | None = None
-        self._unacked: deque[_UnackedBatch] = deque()
-        self._drain_task_wakeup = asyncio.Event()
-        self._drain_task = asyncio.get_running_loop().create_task(self._drain_acks())
-        self._closed = False
-        self._final_batch_submit_done = False
-        self._error: BaseException | None = None
+        # The partial batch: accepted records not yet submitted to the session.
+        self._lingering: list[pb.AppendRecord] = []
+        self._lingering_futs: list[asyncio.Future[RecordAck]] = []
+        self._lingering_bytes = 0
+        self._linger_handle: asyncio.TimerHandle | None = None
 
-    @fallible
-    async def submit(self, record: Record) -> RecordSubmitTicket:
+    def state(self) -> ProducerState:
+        """Return the current lifecycle, pending work, and acknowledgements together."""
+        state = self._session._state
+        return ProducerState(
+            status=state.status,
+            failure=state.failure,
+            unacked_bytes=state.unacked_bytes,
+            unacked_records=state.unacked,
+            acked_records=state.acked,
+            last_ack=state.copy_last_ack(),
+        )
+
+    @property
+    def _error_scope(self) -> tuple[str | None, str | None]:
+        return self._session._error_scope
+
+    @fallible_local
+    async def submit(self, record: AppendRecord) -> RecordSubmitTicket:
         """Submit a record for appending.
 
-        Waits when backpressure limits are reached.
+        Waits when backpressure limits are reached. Returns once the record is
+        accepted; await the ticket for the acknowledgement.
+
+        Raises:
+            SessionClosedError: The producer is closing or closed. Nothing was
+                accepted.
         """
-        if self._closed:
-            raise S2ClientError("Producer is closed")
-        if self._error is not None:
-            raise self._error
+        session = self._session
+        session._check_open()
+        nbytes = validate_record(record, self._batching.max_batch_bytes)
+        encoded = _snapshot_as_proto(record)
+        # Most records need no wait, and a coroutine for each one is costly.
+        if not session._reserve_now(nbytes):
+            await session._reserve(nbytes)
 
         if (
-            not self._accumulator.is_empty()
-            and self._accumulator.would_exceed_max_bytes(record)
+            self._match_seq_num is not None
+            and self._match_seq_num + len(self._lingering) + 1 > _U64_MAX
         ):
-            await self._submit_batch_now()
+            session._release(nbytes)
+            raise ValidationError(
+                "Record would be matched to a seq num beyond the maximum"
+            )
 
+        if self._lingering and (
+            self._lingering_bytes + nbytes > self._batching.max_batch_bytes
+        ):
+            self._submit_lingering()
         loop = asyncio.get_running_loop()
-        ack_fut: asyncio.Future[IndexedAppendAck] = loop.create_future()
-        self._indexed_ack_futs.append(ack_fut)
-
-        first_in_batch = self._accumulator.is_empty()
-        self._accumulator.add(record)
-        if self._accumulator.is_full():
-            await self._submit_batch_now()
-        elif first_in_batch and self._accumulator.linger > 0:
-            linger_task = loop.create_task(self._submit_batch_after_linger())
-            linger_task.add_done_callback(retrieve_task_exception_if_present)
-            self._linger_task = linger_task
-
-        return RecordSubmitTicket(ack_fut)
+        fut: asyncio.Future[RecordAck] = loop.create_future()
+        self._lingering.append(encoded)
+        self._lingering_futs.append(fut)
+        self._lingering_bytes += nbytes
+        session._record_acceptance(nbytes)
+        if (
+            len(self._lingering) >= self._batching.max_batch_records
+            or self._batching.max_batch_bytes - self._lingering_bytes < MIN_RECORD_BYTES
+        ):
+            self._submit_lingering()
+        elif len(self._lingering) == 1:
+            self._linger_handle = loop.call_later(
+                self._batching.linger.total_seconds(), self._submit_lingering
+            )
+        return RecordSubmitTicket(fut)
 
     @fallible
     async def flush(self) -> None:
-        """Wait for all submitted records to be appended."""
-        if self._closed:
-            raise S2ClientError("Producer is closed")
-        if self._error is not None:
-            raise self._error
+        """Wait for every record submitted before this call to be acknowledged.
 
-        await self._submit_batch_now()
-        indexed_acks_resolved_fut = self._last_batch_indexed_acks_resolved_fut
-        if indexed_acks_resolved_fut is not None:
-            await asyncio.shield(indexed_acks_resolved_fut)
+        Records still waiting to fill a batch are sent right away.
+
+        Raises:
+            S2Error: The producer's failure, if one of those records was not
+                acknowledged.
+        """
+        self._submit_lingering()
+        await self._session._flush()
 
     @fallible
     async def close(self) -> None:
-        """Close the producer and wait for all submitted records to be appended."""
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            await self._submit_batch_now()
-            await self._session.close()
-        finally:
-            self._final_batch_submit_done = True
-            self._drain_task_wakeup.set()
-            await self._drain_task
-        if self._error is not None:
-            raise self._error
+        """Stop accepting records and wait for all submitted records to be
+        appended.
+
+        Raises:
+            S2Error: The producer's failure, if it did not close cleanly. Every
+                call reports the same result.
+        """
+        self._submit_lingering()
+        await self._session.close()
+
+    def abort(self) -> None:
+        """Close the producer immediately, without waiting for pending records.
+
+        Pending records that were sent fail with :class:`AbortedError`, since
+        they may still be appended; the rest fail with
+        :class:`SessionClosedError`. Has no effect on a closed producer.
+        """
+        self._session.abort()
 
     async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
-        await self.close()
+        if exc_val is not None and not isinstance(exc_val, Exception):
+            self._session._abort(exc_val)
+            return False
+        try:
+            await self.close()
+        except asyncio.CancelledError as e:
+            self._session._abort(e)
+            raise
+        except S2Error:
+            if exc_val is None:
+                raise
         return False
 
-    async def _submit_batch_now(self) -> None:
-        await self._cancel_linger_task()
-        await self._submit_accumulated_records()
+    def _has_lingering(self) -> bool:
+        return bool(self._lingering)
 
-    async def _submit_accumulated_records(self) -> None:
-        async with self._batch_submit_lock:
-            if self._accumulator.is_empty():
-                return
+    def _take_lingering(
+        self,
+    ) -> tuple[list[pb.AppendRecord], list[asyncio.Future[RecordAck]], int]:
+        taken = self._lingering, self._lingering_futs, self._lingering_bytes
+        self._lingering, self._lingering_futs, self._lingering_bytes = [], [], 0
+        if self._linger_handle is not None:
+            self._linger_handle.cancel()
+            self._linger_handle = None
+        return taken
 
-            records = self._accumulator.take()
-            indexed_ack_futs = tuple(self._indexed_ack_futs)
-            self._indexed_ack_futs.clear()
-
-            batch = AppendInput(
-                records=records,
-                fencing_token=self._fencing_token,
-                match_seq_num=self._match_seq_num,
-            )
-            if self._match_seq_num is not None:
-                self._match_seq_num += len(records)
-
-            try:
-                ticket = await self._session.submit(batch)
-            except BaseException as e:
-                e = normalize_exception(e)
-                self._error = e
-                for ack_fut in indexed_ack_futs:
-                    set_and_retrieve_future_exception(ack_fut, e)
-                raise e
-
-            indexed_acks_resolved_fut: asyncio.Future[None] = (
-                asyncio.get_running_loop().create_future()
-            )
-            self._unacked.append(
-                _UnackedBatch(
-                    ticket=ticket,
-                    indexed_ack_futs=indexed_ack_futs,
-                    indexed_acks_resolved_fut=indexed_acks_resolved_fut,
-                )
-            )
-            self._last_batch_indexed_acks_resolved_fut = indexed_acks_resolved_fut
-            self._drain_task_wakeup.set()
-
-    async def _cancel_linger_task(self) -> None:
-        linger_task = self._linger_task
-        if linger_task is None:
+    def _submit_lingering(self) -> None:
+        """Hand the partial batch to the session, which already holds its
+        capacity."""
+        if not self._lingering:
             return
-        self._linger_task = None
-        if linger_task is asyncio.current_task():
-            return
-        linger_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await linger_task
+        records, futs, nbytes = self._take_lingering()
+        match_seq_num = self._match_seq_num
+        if match_seq_num is not None:
+            self._match_seq_num = match_seq_num + len(records)
 
-    async def _drain_acks(self) -> None:
-        while True:
-            while not self._unacked:
-                if self._closed and self._final_batch_submit_done:
-                    return
-                self._drain_task_wakeup.clear()
-                if self._unacked:
-                    break
-                await self._drain_task_wakeup.wait()
-
-            unacked = self._unacked.popleft()
-            try:
-                ack: AppendAck = await unacked.ticket  # type: ignore[assignment]
-                for i, ack_fut in enumerate(unacked.indexed_ack_futs):
-                    if not ack_fut.done():
-                        ack_fut.set_result(
-                            IndexedAppendAck(
-                                seq_num=ack.start.seq_num + i,
-                                batch=ack,
-                            )
-                        )
-                if not unacked.indexed_acks_resolved_fut.done():
-                    unacked.indexed_acks_resolved_fut.set_result(None)
-            except BaseException as e:
-                e = normalize_exception(e)
-                self._error = e
-                for ack_fut in unacked.indexed_ack_futs:
-                    set_and_retrieve_future_exception(ack_fut, e)
-                set_and_retrieve_future_exception(unacked.indexed_acks_resolved_fut, e)
-                unacked_batches = tuple(self._unacked)
-                self._unacked.clear()
-                for batch in unacked_batches:
-                    for ack_fut in batch.indexed_ack_futs:
-                        set_and_retrieve_future_exception(ack_fut, e)
-                    set_and_retrieve_future_exception(
-                        batch.indexed_acks_resolved_fut, e
-                    )
-                await asyncio.gather(
-                    *(batch.ticket for batch in unacked_batches),
-                    return_exceptions=True,
-                )
+        def settle(outcome: AppendAck | S2Error) -> None:
+            if isinstance(outcome, S2Error):
+                for fut in futs:
+                    set_and_retrieve_future_exception(fut, outcome)
                 return
+            for i, fut in enumerate(futs):
+                fut.set_result(
+                    RecordAck(seq_num=outcome.start.seq_num + i, batch=outcome)
+                )
 
-    async def _submit_batch_after_linger(self) -> None:
-        assert self._accumulator.linger is not None
-        await asyncio.sleep(self._accumulator.linger)
-        self._linger_task = None
-        await self._submit_accumulated_records()
+        inp = pb.AppendInput(
+            records=records,
+            match_seq_num=match_seq_num,
+            fencing_token=self._fencing_token,
+        )
+        self._session._accept(
+            _encode_proto(inp, self._compression),
+            len(records),
+            nbytes,
+            match_seq_num,
+            settle,
+        )
+
+    def _session_closed(self, failure: S2Error | None) -> bool:
+        """The session closed. Returns whether lingering records were dropped."""
+        _, futs, _ = self._take_lingering()
+        for fut in futs:
+            set_and_retrieve_future_exception(
+                fut, SessionClosedError("Producer is closed", failure)
+            )
+        return bool(futs)
+
+
+def _snapshot_as_proto(record: AppendRecord) -> pb.AppendRecord:
+    """The encoded form of ``record``, which later changes by the caller
+    cannot reach. Encoding at once saves making a separate copy first."""
+    headers = record.headers
+    return pb.AppendRecord(
+        timestamp=record.timestamp,
+        headers=[
+            pb.Header(name=bytes(name), value=bytes(value)) for name, value in headers
+        ]
+        if headers
+        else None,
+        body=bytes(record.body),
+    )
 
 
 class RecordSubmitTicket:
-    """Awaitable that resolves to an :class:`IndexedAppendAck` once the record is appended."""
+    """Awaitable that resolves to an :class:`RecordAck` once the record
+    is appended.
+
+    Awaiting it again gives the same outcome.
+    """
 
     __slots__ = ("_ack_fut",)
 
-    def __init__(self, ack_fut: asyncio.Future[IndexedAppendAck]) -> None:
+    def __init__(self, ack_fut: asyncio.Future[RecordAck]) -> None:
         self._ack_fut = ack_fut
 
     def __await__(self):
-        return self._ack_fut.__await__()
+        # Shielded, so canceling one wait leaves the outcome for the next.
+        return asyncio.shield(self._ack_fut).__await__()

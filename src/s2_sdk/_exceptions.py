@@ -1,12 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
+import json
+from contextvars import ContextVar
 from functools import wraps
 from inspect import isasyncgenfunction, iscoroutinefunction
-from typing import TYPE_CHECKING, Any, NamedTuple, Never, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    NamedTuple,
+    TypeGuard,
+    TypeVar,
+    cast,
+    overload,
+)
 
 if TYPE_CHECKING:
     from s2_sdk._types import StreamPosition
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def set_and_retrieve_future_exception(
@@ -33,14 +48,160 @@ def retrieve_task_exception_if_present(task: asyncio.Task[Any]) -> None:
 
 
 class S2Error(Exception):
-    """Base class for all S2 related exceptions."""
+    """Base class of every error raised by the SDK."""
+
+    # Set on an error raised by a call that only reads.
+    _read_only = False
+    # What failed, for the message: the operation, the names it acted on, and
+    # the attempts made in the retry budget that ended with this error.
+    _operation: str | None = None
+    _basin: str | None = None
+    _stream: str | None = None
+    _attempts = 1
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self._operation is None:
+            return message
+        scope = self._operation
+        if self._basin is not None:
+            scope += f" basin={self._basin!r}"
+        if self._stream is not None:
+            scope += f" stream={self._stream!r}"
+        if self._attempts > 1:
+            message += f" (after {self._attempts} attempts)"
+        return f"{scope}: {message}"
+
+    def _in(
+        self,
+        operation: str,
+        scope: tuple[str | None, str | None] = (None, None),
+        attempts: int | None = None,
+    ) -> None:
+        """Record what failed, unless a more specific place already did."""
+        if self._operation is None:
+            self._operation = operation
+            self._basin, self._stream = scope
+        if attempts is not None and self._attempts == 1:
+            self._attempts = attempts
+
+    def _wrapping(self, inner: S2Error) -> None:
+        self._operation, self._basin = inner._operation, inner._basin
+        self._stream, self._attempts = inner._stream, inner._attempts
+
+    @property
+    def has_no_side_effects(self) -> bool:
+        """Whether the failed call certainly had no side effects.
+
+        When ``True``, no records were appended and no requested change took effect.
+        Always ``True`` for a call that only reads.
+        """
+        return self._read_only or self._definite()
+
+    def _definite(self) -> bool:
+        return False
+
+    @property
+    def is_retryable(self) -> bool:
+        """Whether the cause may be transient, so repeating the call might succeed.
+
+        Whether repeating it is safe depends on :attr:`has_no_side_effects`.
+        """
+        return False
+
+    def root_cause(self) -> S2Error:
+        """The innermost error, unwrapping :class:`SessionClosedError` and
+        :class:`IndefiniteAppendError`.
+
+        The predicates of the returned error describe that error, not this one.
+        """
+        return self
 
 
-class S2ClientError(S2Error):
-    """Error originating from the client."""
+class ValidationError(S2Error):
+    """An input failed validation. Nothing was sent."""
+
+    def _definite(self) -> bool:
+        return True
 
 
-UNKNOWN_CODE = "unknown"
+class ConnectError(S2Error):
+    """A connection could not be established. No request bytes were sent."""
+
+    def _definite(self) -> bool:
+        return True
+
+    @property
+    def is_retryable(self) -> bool:
+        return True
+
+
+class ConnectionLostError(S2Error):
+    """A request or connection broke, or a response ended prematurely."""
+
+    def __init__(
+        self, message: str, *, unprocessed: bool = False, retired: bool = False
+    ):
+        super().__init__(message)
+        self._unprocessed = unprocessed
+        # The connection stopped accepting requests, so a retry needs another one.
+        self._retired = retired
+
+    def _definite(self) -> bool:
+        return self._unprocessed
+
+    @property
+    def is_retryable(self) -> bool:
+        return True
+
+
+class TimeoutError(S2Error):
+    """A response, an ack or a read session heartbeat did not arrive in time."""
+
+    @property
+    def is_retryable(self) -> bool:
+        return True
+
+
+class ProtocolError(S2Error):
+    """A response or session message could not be decoded, was malformed, or
+    failed an SDK check."""
+
+
+class ClientClosedError(S2Error):
+    """A call was made on a closed client."""
+
+    def _definite(self) -> bool:
+        return True
+
+
+class AbortedError(S2Error):
+    """A session was aborted, a call was canceled, or the client closed while a
+    call was in flight."""
+
+
+class SessionClosedError(S2Error):
+    """The session closed, or began closing, before handling the call, and never
+    will handle it.
+
+    Attributes:
+        failure: The session's failure, or ``None`` if it closed cleanly.
+    """
+
+    def __init__(self, message: str, failure: S2Error | None = None):
+        if failure is not None:
+            message = f"{message}: {Exception.__str__(failure)}"
+        super().__init__(message)
+        if failure is not None:
+            self._wrapping(failure)
+        self.failure = failure
+        self.__cause__ = failure
+
+    def _definite(self) -> bool:
+        return True
+
+    def root_cause(self) -> S2Error:
+        return self if self.failure is None else self.failure.root_cause()
 
 
 class _ErrorCodeInfo(NamedTuple):
@@ -49,7 +210,7 @@ class _ErrorCodeInfo(NamedTuple):
     no_side_effects: bool
 
 
-# Error codes documented at https://s2.dev/docs/api/error-codes.
+# Copy of s2-specs/s2/v1/error-codes.json; tests/conformance checks they match.
 _ERROR_CODES: dict[str, _ErrorCodeInfo] = {
     "access_token_not_found": _ErrorCodeInfo(404, False, True),
     "authn": _ErrorCodeInfo(401, False, True),
@@ -65,6 +226,9 @@ _ERROR_CODES: dict[str, _ErrorCodeInfo] = {
     "decryption_failed": _ErrorCodeInfo(400, False, True),
     "hot_server": _ErrorCodeInfo(502, True, True),
     "invalid": _ErrorCodeInfo(422, False, True),
+    "network_policy_denied": _ErrorCodeInfo(403, False, True),
+    "network_policy_in_use": _ErrorCodeInfo(409, False, True),
+    "network_policy_not_found": _ErrorCodeInfo(404, False, True),
     "not_implemented": _ErrorCodeInfo(501, False, True),
     "other": _ErrorCodeInfo(500, True, False),
     "permission_denied": _ErrorCodeInfo(403, False, True),
@@ -83,191 +247,178 @@ _ERROR_CODES: dict[str, _ErrorCodeInfo] = {
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 
-class S2ServerError(S2Error):
-    """Error originating from the server.
+class ServerError(S2Error):
+    """A non-2xx response from the server.
 
     Attributes:
-        code: Error code from the server. See `error codes <https://s2.dev/docs/api/error-codes#standard-errors>`_ for possible values.
-        message: Human-readable error message.
-        status_code: HTTP status code.
+        status: HTTP status code.
+        code: Error code from the server, or ``None`` if the response had none. See
+            `error codes <https://s2.dev/docs/api/error-codes#standard-errors>`_
+            for possible values.
+        message: Human-readable message. Do not parse it.
     """
 
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        status_code: int,
-    ):
+    def __init__(self, status: int, message: str, code: str | None = None):
+        # The old order was (code, message, status_code).
+        if not isinstance(status, int) or isinstance(status, bool):
+            raise TypeError(f"status must be an int, not {type(status).__name__}")
+        self.status = status
         self.code = code
         self.message = message
-        self.status_code = status_code
         self._retry_after: float | None = None
         super().__init__(message)
 
-    def _is_retryable(self) -> bool:
-        info = _ERROR_CODES.get(self.code)
-        if info is None:
-            return self.status_code in _RETRYABLE_STATUSES
-        return info.status == self.status_code and info.retryable
+    def _code_info(self) -> _ErrorCodeInfo | None:
+        # A code only counts at the status documented for it.
+        info = _ERROR_CODES.get(self.code) if self.code is not None else None
+        return info if info is not None and info.status == self.status else None
 
-    def _has_no_side_effects(self) -> bool:
-        # 412 is only used for append condition failures, which reject the append.
-        if self.status_code == 412:
+    def _definite(self) -> bool:
+        # The server checks append conditions before changing the stream.
+        if self.status == 412:
             return True
-        info = _ERROR_CODES.get(self.code)
-        return (
-            info is not None
-            and info.status == self.status_code
-            and info.no_side_effects
+        info = self._code_info()
+        return info is not None and info.no_side_effects
+
+    @property
+    def is_retryable(self) -> bool:
+        info = self._code_info()
+        if info is None:
+            return self.status in _RETRYABLE_STATUSES
+        return info.retryable
+
+    def _is_server_draining(self) -> bool:
+        return self.status == 503 and self.code == "server_draining"
+
+    def _retires_connection(self) -> bool:
+        """Whether the connection that got this must take no further requests."""
+        return self._is_server_draining() or (
+            self.status == 502 and self.code == "hot_server"
         )
 
 
-class ServerDrainingError(S2ServerError):
-    """The server is draining, so the associated connection should be retired."""
-
-
-class AppendIndefiniteFailureError(S2Error):
-    """The final append attempt failed definitively, but an earlier attempt may have
-    taken effect, so the entire append operation is indefinite.
+class SeqNumMismatchError(ServerError):
+    """The append's ``match_seq_num`` did not match.
 
     Attributes:
-        final_attempt_error: The definite error raised by the final attempt.
+        assignable_seq_num: The sequence number the stream will assign next.
     """
 
-    def __init__(self, final_attempt_error: Exception):
-        self.final_attempt_error = normalize_exception(final_attempt_error)
-        super().__init__(
-            "append may have taken effect in an earlier attempt; "
-            f"final attempt failed: {final_attempt_error}"
-        )
-        self.__cause__ = self.final_attempt_error
+    def __init__(self, message: str, assignable_seq_num: int):
+        self.assignable_seq_num = assignable_seq_num
+        super().__init__(412, message)
 
 
-class AppendConditionError(S2ServerError):
-    """Append condition was not met."""
-
-
-class FencingTokenMismatchError(AppendConditionError):
-    """Fencing token did not match.
+class FencingTokenMismatchError(ServerError):
+    """The append's fencing token did not match.
 
     Attributes:
-        expected_fencing_token: The fencing token the server expected.
+        current_fencing_token: The stream's current fencing token.
     """
 
-    def __init__(
-        self, code: str, message: str, status_code: int, expected_fencing_token: str
-    ):
-        self.expected_fencing_token = expected_fencing_token
-        super().__init__(code, message, status_code)
+    def __init__(self, message: str, current_fencing_token: str):
+        self.current_fencing_token = current_fencing_token
+        super().__init__(412, message)
 
 
-class SeqNumMismatchError(AppendConditionError):
-    """Sequence number did not match.
-
-    Attributes:
-        expected_seq_num: The sequence number the server expected.
-    """
-
-    def __init__(
-        self, code: str, message: str, status_code: int, expected_seq_num: int
-    ):
-        self.expected_seq_num = expected_seq_num
-        super().__init__(code, message, status_code)
-
-
-class ReadUnwrittenError(S2ServerError):
+class ReadUnwrittenError(ServerError):
     """Read from an unwritten position.
 
     Attributes:
         tail: The tail position of the stream.
     """
 
-    def __init__(self, code: str, message: str, status_code: int, tail: StreamPosition):
+    def __init__(self, message: str, tail: StreamPosition):
         self.tail = tail
-        super().__init__(code, message, status_code)
+        super().__init__(416, message)
 
 
-def raise_for_412(body: dict, code: str) -> Never:
-    if "fencing_token_mismatch" in body:
-        info = body["fencing_token_mismatch"]
-        expected = (
-            info if isinstance(info, str) else info.get("expected_fencing_token", "")
+class IndefiniteAppendError(S2Error):
+    """The final append attempt failed without side effects, but an earlier attempt
+    may have appended the batch.
+
+    Attributes:
+        final_attempt_error: The error raised by the final attempt.
+    """
+
+    def __init__(self, final_attempt_error: S2Error):
+        self.final_attempt_error = final_attempt_error
+        super().__init__(
+            "append may have taken effect in an earlier attempt; "
+            f"final attempt failed: {Exception.__str__(final_attempt_error)}"
         )
-        raise FencingTokenMismatchError(
-            code,
-            f"Fencing token mismatch: {info}",
-            412,
-            expected_fencing_token=str(expected),
-        )
-    elif "seq_num_mismatch" in body:
-        info = body["seq_num_mismatch"]
-        expected = info if isinstance(info, int) else info.get("expected_seq_num", 0)
-        raise SeqNumMismatchError(
-            code,
-            f"Sequence number mismatch: {info}",
-            412,
-            expected_seq_num=int(expected),
-        )
-    raise AppendConditionError(code, str(body), 412)
+        self._wrapping(final_attempt_error)
+        self.__cause__ = final_attempt_error
+
+    @property
+    def is_retryable(self) -> bool:
+        return self.final_attempt_error.is_retryable
+
+    def root_cause(self) -> S2Error:
+        return self.final_attempt_error.root_cause()
 
 
-def raise_for_416(body: dict, code: str) -> Never:
+_U64_MAX = (1 << 64) - 1
+
+
+def _is_u64(value: Any) -> TypeGuard[int]:
+    return type(value) is int and 0 <= value <= _U64_MAX
+
+
+def server_error(status: int, body: bytes) -> ServerError:
+    """The error for a non-2xx response, or for a session's terminal message."""
     from s2_sdk._types import StreamPosition
 
-    tail = body.get("tail", {})
-    raise ReadUnwrittenError(
-        code,
-        "Read from unwritten position",
-        416,
-        tail=StreamPosition(
-            seq_num=tail.get("seq_num", 0),
-            timestamp=tail.get("timestamp", 0),
-        ),
-    )
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        text = ""
+    text = text or str(status)
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        return ServerError(status, text)
+
+    if status == 412:
+        seq_num = parsed.get("seq_num_mismatch")
+        if _is_u64(seq_num):
+            return SeqNumMismatchError(text, assignable_seq_num=seq_num)
+        if isinstance(token := parsed.get("fencing_token_mismatch"), str):
+            return FencingTokenMismatchError(text, current_fencing_token=token)
+    if status == 416 and isinstance(tail := parsed.get("tail"), dict):
+        if _is_u64(tail.get("seq_num")) and _is_u64(tail.get("timestamp")):
+            return ReadUnwrittenError(
+                text,
+                tail=StreamPosition(
+                    seq_num=tail["seq_num"], timestamp=tail["timestamp"]
+                ),
+            )
+
+    code, message = parsed.get("code"), parsed.get("message")
+    if isinstance(code, str) and isinstance(message, str):
+        return ServerError(status, message, code)
+    return ServerError(status, text)
 
 
-def raise_for_503(message: str, code: str) -> Never:
-    if code == "server_draining":
-        raise ServerDrainingError(code, message, 503)
-    raise S2ServerError(code, message, 503)
-
-
-S2Error.__module__ = "s2_sdk"
-S2ClientError.__module__ = "s2_sdk"
-S2ServerError.__module__ = "s2_sdk"
-AppendConditionError.__module__ = "s2_sdk"
-FencingTokenMismatchError.__module__ = "s2_sdk"
-SeqNumMismatchError.__module__ = "s2_sdk"
-ReadUnwrittenError.__module__ = "s2_sdk"
-AppendIndefiniteFailureError.__module__ = "s2_sdk"
-
-
-class TransportError(Exception):
-    """Network-level error (connection reset, timeout, protocol)."""
-
-
-class UnprocessedRequestError(TransportError):
-    """The server did not process the request, so it had no side effects."""
-
-
-class ConnectError(UnprocessedRequestError):
-    """Could not get a connection ready for a request. No request bytes were sent."""
-
-
-class ReadTimeoutError(TransportError):
-    """Timed out waiting for data."""
-
-
-class ConnectionClosedError(TransportError):
-    """Connection closed unexpectedly."""
-
-
-class ConnectionRetiredError(UnprocessedRequestError):
-    """A retired connection cannot accept a new stream."""
-
-
-class ProtocolError(TransportError):
-    """HTTP/2 protocol error (RST_STREAM, GOAWAY)."""
+for _error in (
+    S2Error,
+    ValidationError,
+    ConnectError,
+    ConnectionLostError,
+    TimeoutError,
+    ProtocolError,
+    ClientClosedError,
+    AbortedError,
+    SessionClosedError,
+    ServerError,
+    SeqNumMismatchError,
+    FencingTokenMismatchError,
+    ReadUnwrittenError,
+    IndefiniteAppendError,
+):
+    _error.__module__ = "s2_sdk"
 
 
 def _maybe_unwrap_exception_group(e: BaseException) -> BaseException:
@@ -288,25 +439,89 @@ def normalize_exception(e: BaseException) -> BaseException:
     if isinstance(e, S2Error):
         return e
 
-    client_error = S2ClientError(e)
-    client_error.__cause__ = e
-    return client_error
+    error: S2Error
+    if isinstance(e, builtins.TimeoutError):
+        error = TimeoutError(str(e) or "timed out")
+    elif isinstance(e, OSError):
+        error = ConnectionLostError(str(e))
+    else:
+        # Unclassified failures are neither known to be safe nor worth repeating.
+        error = ProtocolError(f"{type(e).__name__}: {e}")
+    error.__cause__ = e
+    return error
 
 
-def _raise_normalized_exception(e: Exception):
+def _raise_normalized_exception(e: Exception, f: Any, args: tuple[Any, ...]):
+    # A TypeError with no frame below the wrapper came from binding the call's
+    # arguments. It is a bug in the calling code, so it is not turned into an S2Error.
+    if (
+        isinstance(e, TypeError)
+        and e.__traceback__ is not None
+        and e.__traceback__.tb_next is None
+    ):
+        raise
     normalized = normalize_exception(e)
+    _locate(normalized, f, args)
     if normalized is e:
         raise
     raise normalized from e
 
 
-def fallible(f):
+def read_only(f: _F) -> _F:
+    """Mark the errors of a call that only reads, which makes them definite.
+
+    Apply outside ``fallible``.
+    """
+
+    @wraps(f)
+    async def async_gen_wrapper(*args, **kwargs):
+        try:
+            async for val in f(*args, **kwargs):
+                yield val
+        except S2Error as e:
+            e._read_only = True
+            raise
+
+    @wraps(f)
+    async def coro_wrapper(*args, **kwargs):
+        try:
+            return await f(*args, **kwargs)
+        except S2Error as e:
+            e._read_only = True
+            raise
+
+    return cast(_F, async_gen_wrapper if isasyncgenfunction(f) else coro_wrapper)
+
+
+def _locate(e: Exception, f: Any, args: tuple[Any, ...]) -> None:
+    if isinstance(e, S2Error):
+        owner = args[0] if args else None
+        e._in(
+            f.__qualname__.removesuffix(".__init__"),
+            operation_scope(owner),
+        )
+
+
+# The innermost public call in progress and the object it was called on. The
+# object's basin and stream are looked up only when an error or retry needs
+# them, since this is set on every call.
+current_operation: ContextVar[tuple[str, Any] | None] = ContextVar(
+    "s2_sdk_operation", default=None
+)
+
+
+def operation_scope(owner: Any) -> tuple[str | None, str | None]:
+    """The basin and stream that ``owner``'s calls act on."""
+    return getattr(owner, "_error_scope", (None, None))
+
+
+def _fallible(f: _F, requests: bool) -> _F:
     @wraps(f)
     def sync_wrapper(*args, **kwargs):
         try:
             return f(*args, **kwargs)
         except Exception as e:
-            _raise_normalized_exception(e)
+            _raise_normalized_exception(e, f, args)
 
     @wraps(f)
     async def async_gen_wrapper(*args, **kwargs):
@@ -314,18 +529,43 @@ def fallible(f):
             async for val in f(*args, **kwargs):
                 yield val
         except Exception as e:
-            _raise_normalized_exception(e)
+            _raise_normalized_exception(e, f, args)
 
     @wraps(f)
     async def coro_wrapper(*args, **kwargs):
+        owner = args[0] if args else None
+        token = current_operation.set((f.__qualname__, owner))
         try:
             return await f(*args, **kwargs)
         except Exception as e:
-            _raise_normalized_exception(e)
+            _raise_normalized_exception(e, f, args)
+        finally:
+            current_operation.reset(token)
+
+    @wraps(f)
+    async def local_coro_wrapper(*args, **kwargs):
+        try:
+            return await f(*args, **kwargs)
+        except Exception as e:
+            _raise_normalized_exception(e, f, args)
 
     if iscoroutinefunction(f):
-        return coro_wrapper
+        return cast(_F, coro_wrapper if requests else local_coro_wrapper)
     elif isasyncgenfunction(f):
-        return async_gen_wrapper
+        return cast(_F, async_gen_wrapper)
     else:
-        return sync_wrapper
+        return cast(_F, sync_wrapper)
+
+
+def fallible(f: _F) -> _F:
+    return _fallible(f, requests=True)
+
+
+def fallible_local(f: _F) -> _F:
+    """``fallible`` for a call that makes no request of its own.
+
+    Such a call has no retries to report, so it skips recording itself as the
+    operation in progress. That matters for a producer, which is called once
+    for every record.
+    """
+    return _fallible(f, requests=False)

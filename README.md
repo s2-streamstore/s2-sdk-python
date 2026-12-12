@@ -19,6 +19,14 @@
 - [PyPI](https://pypi.org/project/s2-sdk/)
 - [Documentation](https://s2-sdk.readthedocs.io/)
 - [GitHub](https://github.com/s2-streamstore/s2-sdk-python)
+- [Migration guide](https://github.com/s2-streamstore/s2-sdk-python/blob/main/MIGRATION.md) for upgrading from an earlier version
+
+## SDK specification
+
+This SDK targets revision 1 (draft) of the [S2 SDK specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
+Conformance is in progress: `uv run poe conformance-report` lists each rule with
+whether its tests pass, and `tests/conformance/known_gaps.txt` lists the shared
+vector cases not satisfied yet.
 
 ## Requirements
 

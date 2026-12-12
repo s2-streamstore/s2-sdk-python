@@ -18,16 +18,25 @@
 .. autoclass:: AppendSession()
     :members:
 
+.. autoclass:: AppendSessionState()
+    :members:
 
 .. autoclass:: BatchSubmitTicket()
     :members:
 
 .. autoclass:: ReadSession()
     :members:
+    :inherited-members:
+
+.. autoclass:: ReadBatchSession()
+    :members:
+    :inherited-members:
 
 .. autoclass:: Producer()
     :members:
 
+.. autoclass:: ProducerState()
+    :members:
 
 .. autoclass:: RecordSubmitTicket()
     :members:
@@ -39,13 +48,13 @@
 .. autoclass:: Timeout(request: timedelta = timedelta(seconds=5), connection: timedelta = timedelta(seconds=3))
     :members:
 
-.. autoclass:: Retry(max_attempts: int = 3, min_base_delay: timedelta = timedelta(milliseconds=100), max_base_delay: timedelta = timedelta(seconds=1), append_retry_policy: AppendRetryPolicy = AppendRetryPolicy.ALL)
+.. autoclass:: Retry(max_attempts: int = 3, min_base_delay: timedelta = timedelta(milliseconds=100), max_base_delay: timedelta = timedelta(seconds=1), append_retry_policy: AppendRetryPolicy = AppendRetryPolicy.ALL, on_retry: Callable[[RetryEvent], object] | None = None)
     :members:
 
-.. autoclass:: Batching(max_records: int = 1000, max_bytes: int = 1048576, linger: timedelta = timedelta(milliseconds=5))
+.. autoclass:: Batching(max_batch_records: int = 1000, max_batch_bytes: int = 1048576, linger: timedelta = timedelta(milliseconds=5))
     :members:
 
-.. autoclass:: Record(body: bytes, headers: list[tuple[bytes, bytes]] = [], timestamp: int | None = None)
+.. autoclass:: AppendRecord(body: bytes, headers: list[tuple[bytes, bytes]] = [], timestamp: int | None = None)
     :members:
 
 .. autoclass:: AppendInput
@@ -54,19 +63,30 @@
 .. autoclass:: AppendAck()
     :members:
 
-.. autoclass:: IndexedAppendAck()
+.. autoclass:: RecordAck()
     :members:
 
 .. autoclass:: StreamPosition()
     :members:
 
-.. autoclass:: ReadLimit
     :members:
 
 .. autoclass:: ReadBatch()
     :members:
 
 .. autoclass:: SequencedRecord()
+    :members:
+
+.. autoclass:: RecordEvent()
+    :members:
+
+.. autoclass:: BatchEvent()
+    :members:
+
+.. autoclass:: HeartbeatEvent()
+    :members:
+
+.. autoclass:: RetryEvent()
     :members:
 
 .. autoclass:: SeqNum
@@ -87,13 +107,19 @@
 
 .. autofunction:: metered_bytes
 
-.. autofunction:: append_record_batches
+.. autoclass:: Batcher
+    :members:
 
-.. autofunction:: append_inputs
+.. autoclass:: BatchAccumulator
+    :members:
+
+.. autofunction:: batch_records
 
 .. autoenum:: Compression
 
 .. autoenum:: AppendRetryPolicy
+
+.. autoenum:: ReadRetryPolicy
 
 .. autoenum:: Encryption
 
@@ -187,19 +213,39 @@
 .. autoclass:: S2Error()
     :members:
 
-.. autoclass:: S2ClientError()
+.. autoclass:: ValidationError()
     :members:
     :show-inheritance:
 
-.. autoclass:: S2ServerError()
+.. autoclass:: ConnectError()
     :members:
     :show-inheritance:
 
-.. autoclass:: AppendConditionError()
+.. autoclass:: ConnectionLostError()
     :members:
     :show-inheritance:
 
-.. autoclass:: FencingTokenMismatchError()
+.. autoclass:: TimeoutError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: ProtocolError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: ClientClosedError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: SessionClosedError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: AbortedError()
+    :members:
+    :show-inheritance:
+
+.. autoclass:: ServerError()
     :members:
     :show-inheritance:
 
@@ -207,11 +253,15 @@
     :members:
     :show-inheritance:
 
+.. autoclass:: FencingTokenMismatchError()
+    :members:
+    :show-inheritance:
+
 .. autoclass:: ReadUnwrittenError()
     :members:
     :show-inheritance:
 
-.. autoclass:: AppendIndefiniteFailureError()
+.. autoclass:: IndefiniteAppendError()
     :members:
     :show-inheritance:
 ```

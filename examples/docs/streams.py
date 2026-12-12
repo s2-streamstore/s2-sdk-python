@@ -14,9 +14,8 @@ from datetime import timedelta
 from s2_sdk import (
     S2,
     AppendInput,
+    AppendRecord,
     Batching,
-    ReadLimit,
-    Record,
     SeqNum,
     StreamConfig,
     TailOffset,
@@ -43,8 +42,8 @@ async def main():
         ack = await stream.append(
             AppendInput(
                 records=[
-                    Record(body=b"first event"),
-                    Record(body=b"second event"),
+                    AppendRecord(body=b"first event"),
+                    AppendRecord(body=b"second event"),
                 ]
             )
         )
@@ -56,7 +55,7 @@ async def main():
         # ANCHOR: simple-read
         batch = await stream.read(
             start=SeqNum(0),
-            limit=ReadLimit(count=100),
+            count=100,
         )
 
         for record in batch.records:
@@ -80,8 +79,8 @@ async def append_session_example(stream):
         ticket = await session.submit(
             AppendInput(
                 records=[
-                    Record(body=b"event-1"),
-                    Record(body=b"event-2"),
+                    AppendRecord(body=b"event-1"),
+                    AppendRecord(body=b"event-2"),
                 ]
             )
         )
@@ -98,7 +97,7 @@ async def producer_example(stream):
         batching=Batching(linger=timedelta(milliseconds=5)),
     ) as producer:
         # Submit individual records
-        ticket = await producer.submit(Record(body=b"my event"))
+        ticket = await producer.submit(AppendRecord(body=b"my event"))
 
         # Get the exact sequence number for this record
         ack = await ticket
@@ -113,21 +112,22 @@ async def check_tail_example(stream):
     # ANCHOR_END: check-tail
 
 
-async def auto_create_config_example(stream):
+async def auto_create_config_example(basin):
     # ANCHOR: auto-create-config
-    # Applied only if the stream is created by this call; ignored if it exists.
-    # Unset fields inherit the basin's default stream configuration.
-    stream_config = StreamConfig(retention_policy=3600)
-
-    await stream.append(
-        AppendInput(records=[Record(body=b"hello")], stream_config=stream_config)
+    # Applied only if the stream is created by an append or read on this
+    # handle; ignored if it exists. Unset fields inherit the basin's default
+    # stream configuration.
+    stream = basin.stream(
+        "my-stream", stream_config=StreamConfig(retention_policy=3600)
     )
-    await stream.read(start=SeqNum(0), stream_config=stream_config)
+
+    await stream.append(AppendInput(records=[AppendRecord(body=b"hello")]))
+    await stream.read(start=SeqNum(0))
 
     # Sessions send the config each time they connect.
-    async with stream.append_session(stream_config=stream_config) as session:
-        await session.submit(AppendInput(records=[Record(body=b"hello")]))
-    async with stream.read_session(start=SeqNum(0), stream_config=stream_config):
+    async with stream.append_session() as session:
+        await session.submit(AppendInput(records=[AppendRecord(body=b"hello")]))
+    async with stream.read_session(start=SeqNum(0)):
         pass
     # ANCHOR_END: auto-create-config
 
@@ -135,9 +135,8 @@ async def auto_create_config_example(stream):
 async def read_session_example(stream):
     # ANCHOR: read-session
     async with stream.read_session(start=SeqNum(0)) as session:
-        async for batch in session:
-            for record in batch.records:
-                print(f"[{record.seq_num}] {record.body}")
+        async for record in session:
+            print(f"[{record.seq_num}] {record.body}")
     # ANCHOR_END: read-session
 
 
@@ -145,9 +144,8 @@ async def read_session_tail_offset(stream):
     # ANCHOR: read-session-tail-offset
     # Start reading from 10 records before the current tail
     async with stream.read_session(start=TailOffset(10)) as session:
-        async for batch in session:
-            for record in batch.records:
-                print(f"[{record.seq_num}] {record.body}")
+        async for record in session:
+            print(f"[{record.seq_num}] {record.body}")
     # ANCHOR_END: read-session-tail-offset
 
 
@@ -156,9 +154,8 @@ async def read_session_timestamp(stream):
     # Start reading from a specific timestamp
     one_hour_ago_ms = int((time.time() - 3600) * 1000)
     async with stream.read_session(start=Timestamp(one_hour_ago_ms)) as session:
-        async for batch in session:
-            for record in batch.records:
-                print(f"[{record.seq_num}] {record.body}")
+        async for record in session:
+            print(f"[{record.seq_num}] {record.body}")
     # ANCHOR_END: read-session-timestamp
 
 
@@ -168,11 +165,10 @@ async def read_session_until(stream):
     one_hour_ago_ms = int((time.time() - 3600) * 1000)
     async with stream.read_session(
         start=SeqNum(0),
-        until_timestamp=one_hour_ago_ms,
+        until=one_hour_ago_ms,
     ) as session:
-        async for batch in session:
-            for record in batch.records:
-                print(f"[{record.seq_num}] {record.body}")
+        async for record in session:
+            print(f"[{record.seq_num}] {record.body}")
     # ANCHOR_END: read-session-until
 
 
@@ -183,9 +179,8 @@ async def read_session_wait(stream):
         start=SeqNum(0),
         wait=30,
     ) as session:
-        async for batch in session:
-            for record in batch.records:
-                print(f"[{record.seq_num}] {record.body}")
+        async for record in session:
+            print(f"[{record.seq_num}] {record.body}")
     # ANCHOR_END: read-session-wait
 
 

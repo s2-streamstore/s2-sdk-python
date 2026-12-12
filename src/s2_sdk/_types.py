@@ -1,25 +1,148 @@
 from __future__ import annotations
 
+import ipaddress
 import os
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Generic, Iterable, Literal, TypeVar
+from typing import (
+    Callable,
+    Generic,
+    Iterable,
+    Literal,
+    NamedTuple,
+    TypeAlias,
+    TypeVar,
+)
 
-from s2_sdk._exceptions import S2ClientError, fallible
+from s2_sdk._exceptions import S2Error, ValidationError, fallible
 
 T = TypeVar("T")
 
 ONE_MIB = 1024 * 1024
+
+MIN_RECORD_BYTES = 8
+"""Metered bytes of the smallest record: one with no headers and an empty body."""
+
+MAX_RECORD_BYTES = ONE_MIB
+"""Maximum metered bytes of a record."""
+
+MAX_BATCH_RECORDS = 1000
+"""Maximum number of records in a batch."""
+
+MAX_BATCH_BYTES = ONE_MIB
+"""Maximum metered bytes of a batch."""
+
+MAX_FENCING_TOKEN_BYTES = 36
+"""Maximum length of a fencing token, in UTF-8 bytes."""
 _S2_ENCRYPTION_KEY_HEADER = "s2-encryption-key"
 _S2_STREAM_CONFIG_HEADER = "s2-stream-config"
 
 
-def _parse_scheme(url: str) -> str:
-    idx = url.find("://")
-    if idx >= 0:
-        return url[:idx].lower()
-    return "https"
+_U64_MAX = 2**64 - 1
+_U32_MAX = 2**32 - 1
+
+
+def _check_int(name: str, value: object, lo: int = 0, hi: int = _U64_MAX) -> None:
+    """Fail unless ``value`` is an ``int`` in ``lo..hi``; it is never coerced."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{name} must be an integer, got {value!r}")
+    if not lo <= value <= hi:
+        raise ValidationError(f"{name} must be between {lo} and {hi}, got {value}")
+
+
+def _check_duration(name: str, value: object, *, positive: bool = False) -> None:
+    if not isinstance(value, timedelta):
+        raise ValidationError(f"{name} must be a timedelta, got {value!r}")
+    if value < timedelta(0) or (positive and value == timedelta(0)):
+        bound = "greater than 0" if positive else "at least 0"
+        raise ValidationError(f"{name} must be {bound}, got {value}")
+
+
+_DNS_LABEL = re.compile(r"[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
+_BASIN_PLACEHOLDER = "{basin}."
+
+
+class _Endpoint(NamedTuple):
+    scheme: str
+    host: str
+    port: int | None
+    placeholder: bool
+
+    def url(self, basin: str | None = None) -> str:
+        host = f"{basin}.{self.host}" if self.placeholder else self.host
+        port = "" if self.port is None else f":{self.port}"
+        return f"{self.scheme}://{host}{port}"
+
+
+def _is_ipv4(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_dns_name(host: str) -> bool:
+    name = host[:-1] if host.endswith(".") else host
+    labels = name.split(".")
+    # An all-numeric last label can only be an IPv4 address.
+    return (
+        0 < len(name) <= 253
+        and all(_DNS_LABEL.fullmatch(label) for label in labels)
+        and not labels[-1].isdigit()
+    )
+
+
+def _parse_endpoint(kind: str, value: object, *, basin: bool = False) -> _Endpoint:
+    def invalid(why: str) -> ValidationError:
+        return ValidationError(f"Invalid {kind} endpoint {value!r}: {why}")
+
+    if not isinstance(value, str) or not value:
+        raise invalid("must be a non-empty string")
+    scheme, sep, rest = value.partition("://")
+    if not sep:
+        scheme, rest = "https", value
+    scheme = scheme.lower()
+    if scheme not in ("http", "https"):
+        raise invalid("scheme must be http or https")
+    if rest.endswith("/"):
+        rest = rest[:-1]
+    placeholder = basin and rest.startswith(_BASIN_PLACEHOLDER)
+    if placeholder:
+        rest = rest[len(_BASIN_PLACEHOLDER) :]
+    port: int | None = None
+    if rest.startswith("["):
+        host, sep, port_text = rest.partition("]")
+        host += sep
+        if port_text:
+            if not port_text.startswith(":"):
+                raise invalid("unexpected characters after the IPv6 address")
+            port_text = port_text[1:]
+            has_port = True
+        else:
+            has_port = False
+        try:
+            ipaddress.IPv6Address(host[1:-1])
+        except ValueError:
+            raise invalid("malformed IPv6 address") from None
+        is_ip = True
+    else:
+        host, sep, port_text = rest.partition(":")
+        has_port = bool(sep)
+        is_ip = _is_ipv4(host[:-1] if host.endswith(".") else host)
+        if not is_ip and not _is_dns_name(host):
+            raise invalid("host must be a DNS name or an IP address")
+    if has_port:
+        if not (port_text.isascii() and port_text.isdigit() and len(port_text) <= 5):
+            raise invalid("port must be a number from 1 to 65535")
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise invalid("port must be a number from 1 to 65535")
+    if placeholder and is_ip:
+        raise invalid("{basin}. must be followed by a DNS name")
+    return _Endpoint(scheme, host, port, placeholder)
 
 
 class _DocEnum(Enum):
@@ -77,6 +200,16 @@ class AppendRetryPolicy(_DocEnum):
     )
 
 
+class ReadRetryPolicy(_DocEnum):
+    """Policy controlling how long a read keeps retrying."""
+
+    BUDGETED = "budgeted", "Give up after ``max_attempts`` consecutive failed attempts."
+    UNBOUNDED = (
+        "unbounded",
+        "Ignore ``max_attempts`` and retry every retryable error.",
+    )
+
+
 class Encryption(_OpenEnum):
     """Encryption algorithm."""
 
@@ -89,14 +222,18 @@ class Endpoints:
 
     __slots__ = ("_account", "_basin", "_direct")
 
-    def __init__(self, account: str, basin: str):
-        account_scheme = _parse_scheme(account)
-        basin_scheme = _parse_scheme(basin)
-        if account_scheme != basin_scheme:
-            raise S2ClientError("Account and basin endpoints must have the same scheme")
-        self._account = account
-        self._basin = basin
-        self._direct = "{basin}" not in basin
+    def __init__(self, account: str | None = None, basin: str | None = None):
+        if account is None or basin is None:
+            raise ValidationError(
+                "Account and basin endpoints must be provided together"
+            )
+        self._account = _parse_endpoint("account", account)
+        self._basin = _parse_endpoint("basin", basin, basin=True)
+        if self._account.scheme != self._basin.scheme:
+            raise ValidationError(
+                "Account and basin endpoints must have the same scheme"
+            )
+        self._direct = not self._basin.placeholder
 
     @classmethod
     def default(cls) -> Endpoints:
@@ -110,19 +247,34 @@ class Endpoints:
     @fallible
     def from_env(cls) -> Endpoints:
         """Construct endpoints from ``S2_ACCOUNT_ENDPOINT`` and ``S2_BASIN_ENDPOINT`` environment variables."""
-        account = os.getenv("S2_ACCOUNT_ENDPOINT")
-        basin = os.getenv("S2_BASIN_ENDPOINT")
-        if account and basin:
-            return cls(account=account, basin=basin)
-        raise S2ClientError(
-            "Both S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set"
-        )
+        endpoints = cls._from_env()
+        if endpoints is None:
+            raise ValidationError(
+                "Both S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set"
+            )
+        return endpoints
+
+    @classmethod
+    def _from_env(cls) -> Endpoints | None:
+        """Endpoints from the environment, or ``None`` when neither variable is set.
+
+        An empty variable counts as unset.
+        """
+        account = os.getenv("S2_ACCOUNT_ENDPOINT") or None
+        basin = os.getenv("S2_BASIN_ENDPOINT") or None
+        if account is None and basin is None:
+            return None
+        if account is None or basin is None:
+            raise ValidationError(
+                "S2_ACCOUNT_ENDPOINT and S2_BASIN_ENDPOINT must be set together"
+            )
+        return cls(account=account, basin=basin)
 
     def _account_url(self) -> str:
-        return self._account
+        return self._account.url()
 
     def _basin_url(self, basin_name: str) -> str:
-        return self._basin.format(basin=basin_name)
+        return self._basin.url(basin_name)
 
     def _is_direct_basin(self) -> bool:
         return self._direct
@@ -137,6 +289,67 @@ class Timeout:
 
     connection: timedelta = field(default_factory=lambda: timedelta(seconds=3))
     """Timeout for establishing connections. Default is 3 seconds."""
+
+
+@dataclass(frozen=True, slots=True)
+class RetryEvent:
+    """A failed attempt that is about to be retried. Passed to :attr:`Retry.on_retry`."""
+
+    error: S2Error
+    """Why the attempt failed."""
+
+    attempt: int
+    """Number of the attempt that failed, starting at 1. A session starts over
+    at 1 once an attempt makes progress."""
+
+    max_attempts: int | None
+    """:attr:`Retry.max_attempts`, or ``None`` for a read session that retries
+    without limit."""
+
+    delay: timedelta
+    """How long the SDK waits before the next attempt."""
+
+    operation: str
+    """What is being retried, such as ``S2Stream.append`` or ``ReadSession``."""
+
+    basin: str | None = None
+    """Name of the basin involved, if any."""
+
+    stream: str | None = None
+    """Name of the stream involved, if any."""
+
+
+@dataclass(frozen=True, slots=True)
+class RecordEvent:
+    """A record, from :meth:`ReadSession.next_event`."""
+
+    record: SequencedRecord
+
+
+@dataclass(frozen=True, slots=True)
+class BatchEvent:
+    """A batch of records, from :meth:`ReadBatchSession.next_event`."""
+
+    batch: ReadBatch
+
+
+@dataclass(frozen=True, slots=True)
+class HeartbeatEvent:
+    """A heartbeat, from :meth:`ReadSession.next_event` or
+    :meth:`ReadBatchSession.next_event`.
+
+    The service sends one when a session that follows the tail has no records
+    to deliver."""
+
+    tail: StreamPosition
+    """Tail of the stream when the heartbeat was sent."""
+
+
+ReadEvent: TypeAlias = RecordEvent | HeartbeatEvent
+"""What :meth:`ReadSession.next_event` returns."""
+
+ReadBatchEvent: TypeAlias = BatchEvent | HeartbeatEvent
+"""What :meth:`ReadBatchSession.next_event` returns."""
 
 
 @dataclass(slots=True)
@@ -157,12 +370,22 @@ class Retry:
     append_retry_policy: AppendRetryPolicy = AppendRetryPolicy.ALL
     """Policy controlling when append operations are retried. Default is ``ALL``."""
 
+    on_retry: Callable[[RetryEvent], object] | None = None
+    """Called each time a failed attempt is about to be retried, before the
+    backoff delay. Use it to count retries or report that a long-lived session
+    is struggling.
+
+    It is a plain function, not a coroutine function, and runs inline on the
+    event loop, so it must not block. Its return value is ignored and an
+    exception it raises is logged at debug level and otherwise ignored. It is not
+    called for the final error of a call or session, which is raised as usual."""
+
     def _max_retries(self) -> int:
         return max(self.max_attempts - 1, 0)
 
 
 @dataclass(slots=True)
-class Record:
+class AppendRecord:
     """A record to append."""
 
     body: bytes
@@ -180,7 +403,7 @@ class Record:
 class AppendInput:
     """Input for :meth:`~S2Stream.append` and :meth:`AppendSession.submit`."""
 
-    records: list[Record]
+    records: list[AppendRecord]
     """Batch of records to append atomically. Must contain 1--1000 records totalling at most
     1 MiB in metered bytes."""
 
@@ -191,13 +414,6 @@ class AppendInput:
     fencing_token: str | None = None
     """Fencing token to match against the stream's current fencing token. If unset, no matching
     is performed. If set and mismatched, the append fails."""
-
-    stream_config: StreamConfig | None = None
-    """Configuration to apply if the stream is created on append. Unset fields inherit the
-    basin's default stream configuration. Ignored if the stream already exists.
-
-    Only used by :meth:`~S2Stream.append`. Sessions take ``stream_config`` when opened instead;
-    see :meth:`~S2Stream.append_session`."""
 
 
 @dataclass(slots=True)
@@ -226,9 +442,53 @@ class AppendAck:
     """Next sequence number to be assigned on the stream, and timestamp of the last record
     on the stream. Can be greater than ``end`` in case of concurrent appends."""
 
+    def _copy(self) -> AppendAck:
+        return AppendAck(replace(self.start), replace(self.end), replace(self.tail))
+
+
+_AppendStatus = Literal["open", "closing", "closed", "failed"]
+
+
+@dataclass(frozen=True, slots=True)
+class AppendSessionState:
+    """Point-in-time snapshot returned by :meth:`AppendSession.state`."""
+
+    status: _AppendStatus
+    """``open`` accepts batches, ``closing`` drains them, and ``closed`` or
+    ``failed`` is terminal."""
+    failure: S2Error | None
+    """The error raised by :meth:`AppendSession.close` if ``failed``, otherwise ``None``."""
+    unacked_bytes: int
+    """Metered bytes of accepted batches without an outcome."""
+    unacked_batches: int
+    """Number of accepted batches without an outcome."""
+    acked_batches: int
+    """Number of durably acknowledged batches, including after close."""
+    last_ack: AppendAck | None
+    """The most recent batch acknowledgement, or ``None`` before the first ack."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProducerState:
+    """Point-in-time snapshot returned by :meth:`Producer.state`."""
+
+    status: _AppendStatus
+    """``open`` accepts records, ``closing`` drains them, and ``closed`` or
+    ``failed`` is terminal."""
+    failure: S2Error | None
+    """The error raised by :meth:`Producer.close` if ``failed``, otherwise ``None``."""
+    unacked_bytes: int
+    """Metered bytes of accepted records without an outcome, including lingering records."""
+    unacked_records: int
+    """Number of accepted records without an outcome, including lingering records."""
+    acked_records: int
+    """Number of durably acknowledged records, including after close."""
+    last_ack: AppendAck | None
+    """The most recent batch acknowledgement, or ``None`` before the first ack."""
+
 
 @dataclass(slots=True)
-class IndexedAppendAck:
+class RecordAck:
     """Acknowledgement for an appended record."""
 
     seq_num: int
@@ -242,29 +502,16 @@ class IndexedAppendAck:
 class Batching:
     """Configuration for auto-batching records."""
 
-    max_records: int = 1000
+    max_batch_records: int = 1000
     """Maximum number of records per batch. Must be between 1 and 1000. Default is 1000."""
 
-    max_bytes: int = ONE_MIB
+    max_batch_bytes: int = ONE_MIB
     """Maximum metered bytes per batch. Must be between 8 and 1 MiB. Default is 1 MiB."""
 
     linger: timedelta = field(default_factory=lambda: timedelta(milliseconds=5))
-    """Maximum time to wait for more records before flushing a batch. Default is 5 ms.
-
-    Note:
-        If set to 0, batches are flushed only when ``max_records`` or ``max_bytes`` is reached.
-    """
-
-
-@dataclass(slots=True)
-class ReadLimit:
-    """Limits for read operations."""
-
-    count: int | None = None
-    """Maximum number of records to return."""
-
-    bytes: int | None = None
-    """Maximum cumulative size of records calculated using :func:`metered_bytes`."""
+    """Maximum time to wait for more records after a batch's first record,
+    before the batch is complete. Default is 5 ms. Not used by
+    :class:`BatchAccumulator` and :func:`batch_records`."""
 
 
 @dataclass(slots=True)
@@ -290,7 +537,7 @@ class SequencedRecord:
 
 @dataclass(slots=True)
 class ReadBatch:
-    """Batch of records from a read session."""
+    """Batch of records from a read."""
 
     records: list[SequencedRecord]
     """Records that are durably sequenced on the stream."""
@@ -306,31 +553,72 @@ class CommandRecord:
     TRIM = b"trim"
 
     @staticmethod
-    def fence(token: str) -> Record:
+    @fallible
+    def fence(token: str, timestamp: int | None = None) -> AppendRecord:
         """Create a fence command record.
 
-        The fencing token must not exceed 36 bytes when UTF-8 encoded.
+        The fencing token must not exceed 36 bytes when UTF-8 encoded. An empty
+        token clears the stream's fencing token.
         """
         encoded_token = token.encode()
-        if len(encoded_token) > 36:
-            raise S2ClientError("UTF-8 byte count of fencing token exceeds 36 bytes")
-        return Record(body=encoded_token, headers=[(bytes(), CommandRecord.FENCE)])
+        if len(encoded_token) > MAX_FENCING_TOKEN_BYTES:
+            raise ValidationError("UTF-8 byte count of fencing token exceeds 36 bytes")
+        if timestamp is not None:
+            _check_int("timestamp", timestamp)
+        return AppendRecord(
+            body=encoded_token,
+            headers=[(bytes(), CommandRecord.FENCE)],
+            timestamp=timestamp,
+        )
 
     @staticmethod
     @fallible
-    def trim(desired_first_seq_num: int) -> Record:
+    def trim(seq_num: int, timestamp: int | None = None) -> AppendRecord:
         """Create a trim command record.
 
         Has no effect if the sequence number is smaller than the first existing record.
         """
-        return Record(
-            body=desired_first_seq_num.to_bytes(8, "big"),
+        _check_int("seq_num", seq_num)
+        if timestamp is not None:
+            _check_int("timestamp", timestamp)
+        return AppendRecord(
+            body=seq_num.to_bytes(8, "big"),
             headers=[(bytes(), CommandRecord.TRIM)],
+            timestamp=timestamp,
         )
 
 
-def metered_bytes(records: Iterable[Record | SequencedRecord]) -> int:
-    """Each record is metered using the following formula:
+def _snapshot_record(record: AppendRecord) -> AppendRecord:
+    """A copy of ``record`` that later changes by the caller cannot reach."""
+    headers = record.headers
+    return AppendRecord(
+        bytes(record.body),
+        [(bytes(name), bytes(value)) for name, value in headers] if headers else [],
+        record.timestamp,
+    )
+
+
+def _record_metered_bytes(record: AppendRecord | SequencedRecord) -> int:
+    headers = record.headers
+    if not headers:
+        return 8 + len(record.body)
+    return (
+        8
+        + 2 * len(headers)
+        + sum((len(name) + len(value)) for (name, value) in headers)
+        + len(record.body)
+    )
+
+
+def metered_bytes(
+    records: AppendRecord
+    | SequencedRecord
+    | AppendInput
+    | Iterable[AppendRecord | SequencedRecord],
+) -> int:
+    """Metered bytes of a record, or of a batch as the sum over its records.
+
+    Each record is metered using the following formula:
 
     .. code-block:: python
 
@@ -339,15 +627,11 @@ def metered_bytes(records: Iterable[Record | SequencedRecord]) -> int:
         + len(body)
 
     """
-    return sum(
-        (
-            8
-            + 2 * len(record.headers)
-            + sum((len(name) + len(value)) for (name, value) in record.headers)
-            + len(record.body)
-        )
-        for record in records
-    )
+    if isinstance(records, (AppendRecord, SequencedRecord)):
+        return _record_metered_bytes(records)
+    if isinstance(records, AppendInput):
+        records = records.records
+    return sum(_record_metered_bytes(record) for record in records)
 
 
 @dataclass(slots=True)
@@ -779,7 +1063,7 @@ class Accumulation:
     name: str
     unit: MetricUnit
     interval: TimeseriesInterval | None
-    values: list[tuple[int, float]]
+    values: list[tuple[datetime, float]]
 
 
 @dataclass(slots=True)
@@ -788,7 +1072,7 @@ class Gauge:
 
     name: str
     unit: MetricUnit
-    values: list[tuple[int, float]]
+    values: list[tuple[datetime, float]]
 
 
 @dataclass(slots=True)
