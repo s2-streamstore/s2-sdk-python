@@ -45,7 +45,7 @@ from s2_sdk._mappers import (
     validated_append_ack,
 )
 from s2_sdk._producer import Producer
-from s2_sdk._read_session import ReadSession
+from s2_sdk._read_session import ReadBatchSession, ReadSession
 from s2_sdk._retrier import (
     Retrier,
     definite_retry_on,
@@ -1497,6 +1497,43 @@ class S2Stream:
             new records before ending.
         """
         session = ReadSession(
+            self._client,
+            self.name,
+            start,
+            count,
+            bytes,
+            until,
+            clamp,
+            wait,
+            retry=self._retry,
+            retry_policy=retry_policy,
+            encryption_key=self._encryption_key,
+            stream_config=self._stream_config,
+        )
+        self._client._pool.register_session(session)
+        return session
+
+    @fallible
+    def read_batch_session(
+        self,
+        *,
+        start: types.SeqNum | types.Timestamp | types.TailOffset,
+        count: int | None = None,
+        bytes: int | None = None,
+        until: int | None = None,
+        clamp: bool = False,
+        wait: int | None = None,
+        retry_policy: types.ReadRetryPolicy = types.ReadRetryPolicy.BUDGETED,
+    ) -> ReadBatchSession:
+        """Read records from a stream continuously, a batch at a time.
+
+        Takes the same arguments as :meth:`read_session` and behaves the same
+        way, but yields each batch of records the service sends as a whole.
+
+        Returns:
+            A :class:`ReadBatchSession` that yields non-empty batches.
+        """
+        session = ReadBatchSession(
             self._client,
             self.name,
             start,

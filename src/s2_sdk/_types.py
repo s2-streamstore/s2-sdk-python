@@ -327,8 +327,16 @@ class RecordEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class BatchEvent:
+    """A batch of records, from :meth:`ReadBatchSession.next_event`."""
+
+    batch: ReadBatch
+
+
+@dataclass(frozen=True, slots=True)
 class HeartbeatEvent:
-    """A heartbeat, from :meth:`ReadSession.next_event`.
+    """A heartbeat, from :meth:`ReadSession.next_event` or
+    :meth:`ReadBatchSession.next_event`.
 
     The service sends one when a session that follows the tail has no records
     to deliver."""
@@ -339,6 +347,9 @@ class HeartbeatEvent:
 
 ReadEvent: TypeAlias = RecordEvent | HeartbeatEvent
 """What :meth:`ReadSession.next_event` returns."""
+
+ReadBatchEvent: TypeAlias = BatchEvent | HeartbeatEvent
+"""What :meth:`ReadBatchSession.next_event` returns."""
 
 
 @dataclass(slots=True)
@@ -526,7 +537,7 @@ class SequencedRecord:
 
 @dataclass(slots=True)
 class ReadBatch:
-    """Batch of records from a read session."""
+    """Batch of records from a read."""
 
     records: list[SequencedRecord]
     """Records that are durably sequenced on the stream."""

@@ -12,6 +12,7 @@ import s2_sdk._read_session as read_session_module
 from s2_sdk import (
     S2,
     AppendRecord,
+    BatchEvent,
     Compression,
     Endpoints,
     HeartbeatEvent,
@@ -379,3 +380,63 @@ async def test_on_retry_is_told_of_each_retry_but_not_the_final_error() -> None:
 
     with pytest.raises(ValidationError):
         S2("token", retry=Retry(on_retry=coroutine_callback))
+
+
+def _batch_frame(first: int, count: int, tail: int | None = None) -> bytes:
+    batch = pb.ReadBatch()
+    for seq_num in range(first, first + count):
+        batch.records.add(seq_num=seq_num, timestamp=100)
+    if tail is not None:
+        batch.tail.seq_num = tail
+        batch.tail.timestamp = 100
+    return frame_message(
+        Message(batch.SerializeToString(), terminal=False, compression=Compression.NONE)
+    )
+
+
+@pytest.mark.rule("R6a", "R6d", "R7", "R10")
+async def test_batch_session_yields_whole_batches_and_resumes_after_the_last_one() -> (
+    None
+):
+    async with MockServer() as server:
+        client = _client(server)
+        session = (
+            client.basin("my-basin-1")
+            .stream("s")
+            .read_batch_session(start=SeqNum(0), count=5)
+        )
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        request.send(_batch_frame(0, 2, tail=3))
+
+        batch = await asyncio.wait_for(pull, 5)
+        assert [r.seq_num for r in batch.records] == [0, 1]
+        assert batch.tail == StreamPosition(seq_num=3, timestamp=100)
+        # The position moves past the whole batch at once.
+        assert session.next_seq_num == 2
+        assert not session.is_caught_up
+
+        # A heartbeat is not a batch: only next_event() shows it.
+        tail = StreamPosition(seq_num=3, timestamp=100)
+        request.send(_batch_frame(2, 1, tail=3) + _heartbeat(3))
+        event = await asyncio.wait_for(session.next_event(), 5)
+        assert isinstance(event, BatchEvent)
+        assert [r.seq_num for r in event.batch.records] == [2]
+        assert session.is_caught_up
+        assert await asyncio.wait_for(session.next_event(), 5) == HeartbeatEvent(tail)
+
+        # The next request continues after the last whole batch, with what is
+        # left of the count.
+        pull = asyncio.ensure_future(session.__anext__())
+        server.connections[-1].abort()
+        request = await server.next_request()
+        query = _query(request)
+        assert (query["seq_num"], query["count"]) == (["3"], ["2"])
+        request.respond(200)
+        request.send(_batch_frame(3, 2))
+        assert [r.seq_num for r in (await asyncio.wait_for(pull, 5)).records] == [3, 4]
+        with pytest.raises(StopAsyncIteration):
+            await session.__anext__()
+        assert await session.next_event() is None
+        await client.close()
