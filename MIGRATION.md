@@ -194,6 +194,12 @@ batch = await stream.read(
 A `ReadSession` now yields one `SequencedRecord` at a time instead of a
 `ReadBatch`.
 
+To keep reading a batch at a time, call `stream.read_batch_session()` in place
+of `stream.read_session()`. It takes the same arguments and returns a
+`ReadBatchSession`, which yields non-empty `ReadBatch` values and otherwise
+behaves as described below, a batch at a time. Heartbeats are still not
+yielded as empty batches; see "Detecting a quiet stream".
+
 - `caught_up()` is replaced by `until_caught_up()`, which yields records up
   to the last observed tail. A session bound (`count`, `bytes`, `until` or
   `wait`) can also end iteration normally, even short of the tail. Check

@@ -21,7 +21,7 @@ from s2_sdk._exceptions import (
 )
 from s2_sdk._ops import S2, S2Basin, S2Stream
 from s2_sdk._producer import Producer, RecordSubmitTicket
-from s2_sdk._read_session import ReadSession
+from s2_sdk._read_session import ReadBatchSession, ReadSession
 from s2_sdk._types import (
     MAX_BATCH_BYTES,
     MAX_BATCH_RECORDS,
@@ -42,6 +42,7 @@ from s2_sdk._types import (
     BasinConfig,
     BasinInfo,
     BasinMetricSet,
+    BatchEvent,
     Batching,
     CommandRecord,
     Compression,
@@ -66,6 +67,7 @@ from s2_sdk._types import (
     ProducerState,
     PublicNetCidrs,
     ReadBatch,
+    ReadBatchEvent,
     ReadEvent,
     ReadRetryPolicy,
     RecordAck,
@@ -133,8 +135,11 @@ __all__ = [
     "Timestamp",
     "TailOffset",
     "ReadBatch",
+    "ReadBatchEvent",
+    "ReadBatchSession",
     "ReadEvent",
     "RecordEvent",
+    "BatchEvent",
     "HeartbeatEvent",
     "ReadSession",
     "SequencedRecord",

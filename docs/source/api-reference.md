@@ -26,6 +26,11 @@
 
 .. autoclass:: ReadSession()
     :members:
+    :inherited-members:
+
+.. autoclass:: ReadBatchSession()
+    :members:
+    :inherited-members:
 
 .. autoclass:: Producer()
     :members:
@@ -73,6 +78,9 @@
     :members:
 
 .. autoclass:: RecordEvent()
+    :members:
+
+.. autoclass:: BatchEvent()
     :members:
 
 .. autoclass:: HeartbeatEvent()
