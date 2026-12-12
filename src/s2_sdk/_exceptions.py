@@ -515,7 +515,7 @@ def operation_scope(owner: Any) -> tuple[str | None, str | None]:
     return getattr(owner, "_error_scope", (None, None))
 
 
-def fallible(f: _F) -> _F:
+def _fallible(f: _F, requests: bool) -> _F:
     @wraps(f)
     def sync_wrapper(*args, **kwargs):
         try:
@@ -542,9 +542,30 @@ def fallible(f: _F) -> _F:
         finally:
             current_operation.reset(token)
 
+    @wraps(f)
+    async def local_coro_wrapper(*args, **kwargs):
+        try:
+            return await f(*args, **kwargs)
+        except Exception as e:
+            _raise_normalized_exception(e, f, args)
+
     if iscoroutinefunction(f):
-        return cast(_F, coro_wrapper)
+        return cast(_F, coro_wrapper if requests else local_coro_wrapper)
     elif isasyncgenfunction(f):
         return cast(_F, async_gen_wrapper)
     else:
         return cast(_F, sync_wrapper)
+
+
+def fallible(f: _F) -> _F:
+    return _fallible(f, requests=True)
+
+
+def fallible_local(f: _F) -> _F:
+    """``fallible`` for a call that makes no request of its own.
+
+    Such a call has no retries to report, so it skips recording itself as the
+    operation in progress. That matters for a producer, which is called once
+    for every record.
+    """
+    return _fallible(f, requests=False)

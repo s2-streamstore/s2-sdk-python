@@ -17,8 +17,8 @@ from s2_sdk._types import (
     Batching,
     _check_duration,
     _check_int,
+    _record_metered_bytes,
     _snapshot_record,
-    metered_bytes,
 )
 
 
@@ -39,7 +39,7 @@ def validate_batching(batching: Batching) -> None:
 
 def validate_record(record: AppendRecord, max_batch_bytes: int) -> int:
     """Check a record that is to be batched, returning its metered bytes."""
-    nbytes = metered_bytes(record)
+    nbytes = _record_metered_bytes(record)
     if nbytes > MAX_RECORD_BYTES:
         raise ValidationError(
             f"Record of {nbytes} metered bytes exceeds the limit of {MAX_RECORD_BYTES}"

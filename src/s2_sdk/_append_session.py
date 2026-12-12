@@ -351,14 +351,20 @@ class AppendSession:
         if self._read_wake is not None and not self._read_wake.done():
             self._read_wake.set_result(None)
 
+    def _reserve_now(self, nbytes: int) -> bool:
+        """Take ``nbytes`` of capacity if that needs no wait."""
+        if (
+            self._waiters
+            or self._turn_due
+            or self._capacity_used + nbytes > self._max_unacked_bytes
+        ):
+            return False
+        self._capacity_used += nbytes
+        return True
+
     async def _reserve(self, nbytes: int) -> None:
         """Take ``nbytes`` of capacity, waiting in FIFO order for it."""
-        if (
-            not self._waiters
-            and not self._turn_due
-            and self._capacity_used + nbytes <= self._max_unacked_bytes
-        ):
-            self._capacity_used += nbytes
+        if self._reserve_now(nbytes):
             return
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[None] = loop.create_future()
@@ -720,7 +726,10 @@ class BatchSubmitTicket:
 
 
 def _encode_input(inp: AppendInput, compression: Compression) -> bytes:
-    proto = append_input_to_proto(inp)
+    return _encode_proto(append_input_to_proto(inp), compression)
+
+
+def _encode_proto(proto: pb.AppendInput, compression: Compression) -> bytes:
     body = proto.SerializeToString()
     body, compression = maybe_compress(body, compression)
     return frame_message(Message(body, terminal=False, compression=compression))

@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 from typing import Self
 
-from s2_sdk._append_session import AppendSession, _encode_input
+import s2_sdk._generated.s2.v1.s2_pb2 as pb
+from s2_sdk._append_session import AppendSession, _encode_proto
 from s2_sdk._batching import validate_record
 from s2_sdk._client import HttpClient
 from s2_sdk._exceptions import (
@@ -11,20 +12,19 @@ from s2_sdk._exceptions import (
     SessionClosedError,
     ValidationError,
     fallible,
+    fallible_local,
     set_and_retrieve_future_exception,
 )
 from s2_sdk._types import (
     _U64_MAX,
     MIN_RECORD_BYTES,
     AppendAck,
-    AppendInput,
     AppendRecord,
     Batching,
     Compression,
     ProducerState,
     RecordAck,
     Retry,
-    _snapshot_record,
 )
 
 # Metered size of an empty record: nothing smaller fits in a batch.
@@ -86,7 +86,7 @@ class Producer:
         self._batching = batching
 
         # The partial batch: accepted records not yet submitted to the session.
-        self._lingering: list[AppendRecord] = []
+        self._lingering: list[pb.AppendRecord] = []
         self._lingering_futs: list[asyncio.Future[RecordAck]] = []
         self._lingering_bytes = 0
         self._linger_handle: asyncio.TimerHandle | None = None
@@ -107,7 +107,7 @@ class Producer:
     def _error_scope(self) -> tuple[str | None, str | None]:
         return self._session._error_scope
 
-    @fallible
+    @fallible_local
     async def submit(self, record: AppendRecord) -> RecordSubmitTicket:
         """Submit a record for appending.
 
@@ -120,9 +120,11 @@ class Producer:
         """
         session = self._session
         session._check_open()
-        record = _snapshot_record(record)
         nbytes = validate_record(record, self._batching.max_batch_bytes)
-        await session._reserve(nbytes)
+        encoded = _snapshot_as_proto(record)
+        # Most records need no wait, and a coroutine for each one is costly.
+        if not session._reserve_now(nbytes):
+            await session._reserve(nbytes)
 
         if (
             self._match_seq_num is not None
@@ -139,7 +141,7 @@ class Producer:
             self._submit_lingering()
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[RecordAck] = loop.create_future()
-        self._lingering.append(record)
+        self._lingering.append(encoded)
         self._lingering_futs.append(fut)
         self._lingering_bytes += nbytes
         session._record_acceptance(nbytes)
@@ -210,7 +212,7 @@ class Producer:
 
     def _take_lingering(
         self,
-    ) -> tuple[list[AppendRecord], list[asyncio.Future[RecordAck]], int]:
+    ) -> tuple[list[pb.AppendRecord], list[asyncio.Future[RecordAck]], int]:
         taken = self._lingering, self._lingering_futs, self._lingering_bytes
         self._lingering, self._lingering_futs, self._lingering_bytes = [], [], 0
         if self._linger_handle is not None:
@@ -238,13 +240,13 @@ class Producer:
                     RecordAck(seq_num=outcome.start.seq_num + i, batch=outcome)
                 )
 
-        inp = AppendInput(
+        inp = pb.AppendInput(
             records=records,
             match_seq_num=match_seq_num,
             fencing_token=self._fencing_token,
         )
         self._session._accept(
-            _encode_input(inp, self._compression),
+            _encode_proto(inp, self._compression),
             len(records),
             nbytes,
             match_seq_num,
@@ -259,6 +261,21 @@ class Producer:
                 fut, SessionClosedError("Producer is closed", failure)
             )
         return bool(futs)
+
+
+def _snapshot_as_proto(record: AppendRecord) -> pb.AppendRecord:
+    """The encoded form of ``record``, which later changes by the caller
+    cannot reach. Encoding at once saves making a separate copy first."""
+    headers = record.headers
+    return pb.AppendRecord(
+        timestamp=record.timestamp,
+        headers=[
+            pb.Header(name=bytes(name), value=bytes(value)) for name, value in headers
+        ]
+        if headers
+        else None,
+        body=bytes(record.body),
+    )
 
 
 class RecordSubmitTicket:
