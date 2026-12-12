@@ -590,18 +590,22 @@ class CommandRecord:
 
 def _snapshot_record(record: AppendRecord) -> AppendRecord:
     """A copy of ``record`` that later changes by the caller cannot reach."""
+    headers = record.headers
     return AppendRecord(
         bytes(record.body),
-        [(bytes(name), bytes(value)) for name, value in record.headers],
+        [(bytes(name), bytes(value)) for name, value in headers] if headers else [],
         record.timestamp,
     )
 
 
 def _record_metered_bytes(record: AppendRecord | SequencedRecord) -> int:
+    headers = record.headers
+    if not headers:
+        return 8 + len(record.body)
     return (
         8
-        + 2 * len(record.headers)
-        + sum((len(name) + len(value)) for (name, value) in record.headers)
+        + 2 * len(headers)
+        + sum((len(name) + len(value)) for (name, value) in headers)
         + len(record.body)
     )
 
