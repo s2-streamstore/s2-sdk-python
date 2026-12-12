@@ -84,6 +84,54 @@ async def test_cancelled_wait_keeps_the_session_and_its_partial_frame() -> None:
         await client.close()
 
 
+@pytest.mark.rule("R6b")
+async def test_cancelled_wait_stops_reading_a_message_that_arrives_in_pieces() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        frame = _frame(0)
+        request.send(frame[:4])
+        await asyncio.sleep(0.05)
+        pull.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pull
+
+        # One read was in flight when the wait was cancelled. Nothing else is
+        # read until iteration asks again.
+        for i in range(4, 8):
+            request.send(frame[i : i + 1])
+            await asyncio.sleep(0.02)
+        assert session._attempt is not None
+        assert len(session._attempt.decoder._buf) == 5
+
+        request.send(frame[8:])
+        record = await asyncio.wait_for(session.__anext__(), 5)
+        assert record.seq_num == 0
+        await client.close()
+
+
+async def test_oversized_message_length_fails_before_its_body_arrives() -> None:
+    async with MockServer() as server:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        client = S2(
+            "token",
+            endpoints=Endpoints(account=endpoint, basin=endpoint),
+            retry=Retry(max_attempts=1),
+        )
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        await asyncio.sleep(0.05)
+        request.send(b"\xff\xff\xff")
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(pull, 5)
+        await client.close()
+
+
 @pytest.mark.rule("T8")
 async def test_wait_cancelled_as_its_record_arrives_keeps_the_record() -> None:
     async with MockServer() as server:

@@ -376,7 +376,12 @@ class _ReadSessionBase(Generic[_T]):
                     # What already arrived is consumed before the timer counts.
                     timeout = None
             attempt.demand.set()
-            await self._wait_for_signal(timeout)
+            try:
+                await self._wait_for_signal(timeout)
+            except asyncio.CancelledError:
+                # At most the read already in flight finishes (R6b).
+                attempt.demand.clear()
+                raise
         return None
 
     async def _wait_for_signal(self, timeout: float | None) -> bool:
@@ -451,9 +456,12 @@ class _ReadSessionBase(Generic[_T]):
                             chunk = await chunks.__anext__()
                         except StopAsyncIteration:
                             break
-                        attempt.demand.clear()
                         attempt.decoder.feed(chunk)
-                        self._signal.set()
+                        # Waking iteration for a chunk that does not complete
+                        # a message only makes it ask again.
+                        if attempt.decoder.has_message:
+                            attempt.demand.clear()
+                            self._signal.set()
                 finally:
                     await chunks.aclose()
             attempt.eof = True

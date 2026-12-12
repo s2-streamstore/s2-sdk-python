@@ -106,6 +106,15 @@ class MessageDecoder:
         """Whether bytes of an incomplete message are buffered."""
         return bool(self._buf)
 
+    @property
+    def has_message(self) -> bool:
+        """Whether :meth:`next` would return a message or raise."""
+        buf = self._buf
+        if len(buf) < 3:
+            return False
+        msg_len = int.from_bytes(buf[:3], "big")
+        return msg_len > MAX_MESSAGE_LEN or len(buf) >= 3 + msg_len
+
     def next(self) -> Message | None:
         """The next complete message, decompressed, or ``None`` if more bytes
         are needed. Raises the ``ServerError`` carried by a terminal message."""
