@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple, Self
@@ -115,7 +115,7 @@ class _Batch:
 
 
 class _Attempt:
-    __slots__ = ("advised", "ended", "progress", "retired")
+    __slots__ = ("advised", "ended", "progress", "reader", "retired")
 
     def __init__(self) -> None:
         # Ended: nothing more is sent on this request.
@@ -125,6 +125,8 @@ class _Attempt:
         # Received at least one ack.
         self.progress = False
         self.retired = False
+        # The task that handles this request's acks.
+        self.reader: asyncio.Task[None] | None = None
 
 
 class AppendSession:
@@ -335,6 +337,11 @@ class AppendSession:
             unacked_bytes=state.unacked_bytes + nbytes, unacked=state.unacked + 1
         )
 
+    def _wake_reader(self) -> None:
+        """Make the running attempt work out its deadline again."""
+        if self._read_wake is not None and not self._read_wake.done():
+            self._read_wake.set_result(None)
+
     async def _reserve(self, nbytes: int) -> None:
         """Take ``nbytes`` of capacity, waiting in FIFO order for it."""
         if (
@@ -399,8 +406,7 @@ class AppendSession:
             self._record_acceptance(nbytes)
         if len(self._pending) == 1:
             self._oldest_since = asyncio.get_running_loop().time()
-            if self._read_wake is not None and not self._read_wake.done():
-                self._read_wake.set_result(None)
+            self._wake_reader()
         if self._driver is None:
             self._driver = asyncio.get_running_loop().create_task(self._run())
         else:
@@ -442,7 +448,10 @@ class AppendSession:
         self._fail_waiters()
         self._done.set_result(None)
         driver = self._driver
-        if driver is not None and driver is not asyncio.current_task():
+        if driver is not None and asyncio.current_task() not in (
+            driver,
+            self._attempt.reader,
+        ):
             driver.cancel()
 
     def _fail(self, error: S2Error) -> None:
@@ -566,43 +575,54 @@ class AppendSession:
 
             started = loop.time()
             messages = read_messages(response.aiter_bytes(), self._compression)
-            next_message: asyncio.Task[Message | None] | None = None
+
+            async def read_acks() -> None:
+                async for message in messages:
+                    self._handle_ack(message, attempt, response)
+                    if self._state.ended or (attempt.advised and self._sent == 0):
+                        return
+                    if not self._pending:
+                        # The idle deadline can be sooner than the timer set
+                        # for the ack deadline.
+                        self._wake_reader()
+                raise ConnectionLostError("Append session response ended")
+
+            def deadline() -> float:
+                if self._pending:
+                    return max(self._oldest_since, started) + ack_timeout
+                return max(self._idle_since, started) + _IDLE_TIMEOUT
+
+            # One task reads every ack: a task and a timed wait per ack cost
+            # more than handling the ack.
+            reader = attempt.reader = loop.create_task(read_acks())
             try:
                 while not self._state.ended:
                     if attempt.advised and self._sent == 0:
                         logger.debug("reconnecting append session on server advice")
                         return
-                    if self._pending:
-                        deadline = max(self._oldest_since, started) + ack_timeout
-                    else:
-                        deadline = max(self._idle_since, started) + _IDLE_TIMEOUT
-                    if next_message is None:
-                        next_message = loop.create_task(_next_message(messages))
                     wake = self._read_wake = loop.create_future()
                     try:
                         await asyncio.wait(
-                            (next_message, wake),
-                            timeout=max(0.0, deadline - loop.time()),
+                            (reader, wake),
+                            timeout=max(0.0, deadline() - loop.time()),
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                     finally:
                         self._read_wake = None
-                    if next_message.done():
-                        message = next_message.result()
-                        next_message = None
-                        if message is None:
-                            raise ConnectionLostError("Append session response ended")
-                        self._handle_ack(message, attempt, response)
-                    elif not wake.done():
+                    if reader.done():
+                        reader.result()
+                    elif not wake.done() and loop.time() >= deadline():
+                        # Acks move the deadline later without resetting the
+                        # timer, so it is checked again when the timer fires.
                         if self._pending:
                             response.retire_connection()
                             raise TimeoutError("Append session ack timeout")
                         return
             finally:
                 attempt.ended = True
-                if next_message is not None:
-                    next_message.cancel()
-                    await asyncio.gather(next_message, return_exceptions=True)
+                if not reader.done():
+                    reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
 
     def _handle_ack(
         self, message: Message, attempt: _Attempt, response: StreamingResponse
@@ -678,10 +698,6 @@ class BatchSubmitTicket:
     def __await__(self):
         # Shielded, so canceling one wait leaves the outcome for the next.
         return asyncio.shield(self._ack_fut).__await__()
-
-
-async def _next_message(messages: AsyncIterator[Message]) -> Message | None:
-    return await anext(messages, None)
 
 
 def _encode_input(inp: AppendInput, compression: Compression) -> bytes:
