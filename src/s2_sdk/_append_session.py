@@ -333,8 +333,14 @@ class AppendSession:
 
     def _record_acceptance(self, nbytes: int) -> None:
         state = self._state
-        self._state = state._replace(
-            unacked_bytes=state.unacked_bytes + nbytes, unacked=state.unacked + 1
+        # Runs for every record of a producer, where _replace() is too slow.
+        self._state = _State(
+            state.status,
+            state.failure,
+            state.unacked_bytes + nbytes,
+            state.unacked + 1,
+            state.acked,
+            state.last_ack,
         )
 
     def _wake_reader(self) -> None:

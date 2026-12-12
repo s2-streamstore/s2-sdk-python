@@ -498,14 +498,21 @@ def _locate(e: Exception, f: Any, args: tuple[Any, ...]) -> None:
         owner = args[0] if args else None
         e._in(
             f.__qualname__.removesuffix(".__init__"),
-            getattr(owner, "_error_scope", (None, None)),
+            operation_scope(owner),
         )
 
 
-# The innermost public call in progress, and its basin and stream.
-current_operation: ContextVar[tuple[str, tuple[str | None, str | None]] | None] = (
-    ContextVar("s2_sdk_operation", default=None)
+# The innermost public call in progress and the object it was called on. The
+# object's basin and stream are looked up only when an error or retry needs
+# them, since this is set on every call.
+current_operation: ContextVar[tuple[str, Any] | None] = ContextVar(
+    "s2_sdk_operation", default=None
 )
+
+
+def operation_scope(owner: Any) -> tuple[str | None, str | None]:
+    """The basin and stream that ``owner``'s calls act on."""
+    return getattr(owner, "_error_scope", (None, None))
 
 
 def fallible(f: _F) -> _F:
@@ -527,9 +534,7 @@ def fallible(f: _F) -> _F:
     @wraps(f)
     async def coro_wrapper(*args, **kwargs):
         owner = args[0] if args else None
-        token = current_operation.set(
-            (f.__qualname__, getattr(owner, "_error_scope", (None, None)))
-        )
+        token = current_operation.set((f.__qualname__, owner))
         try:
             return await f(*args, **kwargs)
         except Exception as e:
