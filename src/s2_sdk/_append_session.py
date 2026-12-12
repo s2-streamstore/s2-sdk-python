@@ -170,6 +170,7 @@ class AppendSession:
         "_state",
         "_stream_config",
         "_stream_name",
+        "_turn_due",
         "_waiters",
     )
 
@@ -213,6 +214,8 @@ class AppendSession:
         self._reconnect_limiter = AdvisedReconnectLimiter()
         self._send_wake = asyncio.Event()
         self._read_wake: asyncio.Future[None] | None = None
+        # A producer batch was queued since submitters last let the event loop run.
+        self._turn_due = False
         self._oldest_since = 0.0
         self._idle_since = 0.0
 
@@ -352,13 +355,20 @@ class AppendSession:
         """Take ``nbytes`` of capacity, waiting in FIFO order for it."""
         if (
             not self._waiters
+            and not self._turn_due
             and self._capacity_used + nbytes <= self._max_unacked_bytes
         ):
             self._capacity_used += nbytes
             return
-        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
         waiter = (fut, nbytes)
         self._waiters.append(waiter)
+        if self._turn_due:
+            # A caller that submits in a loop would otherwise run until the
+            # capacity is used up before any batch is sent or acknowledged.
+            self._turn_due = False
+            loop.call_soon(self._grant)
         try:
             await fut
         except asyncio.CancelledError:
@@ -408,6 +418,9 @@ class AppendSession:
         """Queue a batch whose capacity is already reserved."""
         batch = _Batch(encoded, num_records, nbytes, match_seq_num, on_settle)
         self._pending.append(batch)
+        # Only for a producer: its batches are small, and a session caller
+        # that queues several batches before one is sent gets fewer writes.
+        self._turn_due = on_settle is not None
         if self._owner is None:
             self._record_acceptance(nbytes)
         if len(self._pending) == 1:

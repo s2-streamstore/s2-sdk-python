@@ -9,6 +9,7 @@ from s2_sdk import (
     S2,
     AppendInput,
     AppendRecord,
+    Batching,
     Endpoints,
     Retry,
     Timeout,
@@ -71,3 +72,27 @@ async def test_ack_timer_restarts_with_each_ack_and_idle_timer_follows_the_last(
             await asyncio.sleep(1.5 * idle_timeout)
             assert request.closed.is_set()
             await session.close()
+
+
+async def test_producer_submit_loop_lets_the_event_loop_run_between_batches() -> None:
+    # Without this, a caller that only awaits submit() queues batches until
+    # the capacity is used up before any of them is sent.
+    turns = 0
+
+    async def count_turns() -> None:
+        nonlocal turns
+        while True:
+            await asyncio.sleep(0)
+            turns += 1
+
+    async with MockServer() as server:
+        url = f"http://127.0.0.1:{server.port}"
+        async with S2("token", endpoints=Endpoints(account=url, basin=url)) as client:
+            stream = client.basin("my-basin-1").stream("test")
+            producer = stream.producer(batching=Batching(max_batch_records=1))
+            counter = asyncio.ensure_future(count_turns())
+            for _ in range(20):
+                await producer.submit(AppendRecord(b"x"))
+            counter.cancel()
+            producer.abort()
+            assert turns >= 19
