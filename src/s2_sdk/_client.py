@@ -49,6 +49,9 @@ KEEPALIVE_INTERVAL = 20.0
 KEEPALIVE_TIMEOUT = 10.0
 REAPER_INTERVAL = 30.0
 _MAX_BYTES_BETWEEN_DRAINS = 65536  # 64 KiB (TODO: revisit)
+# Each read from the connection is its own task, so one read takes everything
+# the transport has buffered: up to 256 KiB from one socket read.
+_READ_SIZE = 256 * 1024
 _INITIAL_WINDOW_SIZE = 10 * 1024 * 1024  # 10 MiB — stream-level flow control window
 _CONNECTION_WINDOW_SIZE = 2**31 - 1
 _ACK_THRESHOLD = 10 * 1024  # 10 KiB — ack frequently to keep window open
@@ -1128,7 +1131,7 @@ class Connection:
         try:
             while not self._closed:
                 if read is None:
-                    read = loop.create_task(self._reader.read(65535))
+                    read = loop.create_task(self._reader.read(_READ_SIZE))
                 if self._ping_deadline is None:
                     timeout = KEEPALIVE_INTERVAL
                 else:

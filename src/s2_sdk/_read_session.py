@@ -690,6 +690,12 @@ class ReadSession(_ReadSessionBase[SequencedRecord], AsyncIterator[SequencedReco
             return HeartbeatEvent(event)
         return RecordEvent(event)
 
+    async def __anext__(self) -> SequencedRecord:
+        # Runs for every record, and most are already buffered.
+        if self._buffer:
+            return self._deliver()
+        return await self._pull(until_caught_up=False)
+
     def _deliver(self) -> SequencedRecord:
         record = self._buffer.popleft()
         self._delivered(record)

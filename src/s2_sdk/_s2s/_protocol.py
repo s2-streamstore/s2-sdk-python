@@ -65,20 +65,23 @@ def frame_message(msg: Message) -> bytes:
     return struct.pack(">I", msg_len)[1:] + bytes([flag]) + msg.body
 
 
-def deframe_message(data: bytes) -> Message:
-    if len(data) < 4:
-        raise ProtocolError("Session message is shorter than its header")
-
-    msg_len = int.from_bytes(data[0:3], "big")  # flag + body
-    flag = data[3]
-
+def _parse_flag(flag: int) -> tuple[bool, Compression, bool]:
+    """A message's flag byte as (terminal, compression, reconnect advised)."""
     terminal = bool(flag & _TERMINAL_BIT)
     code = (flag & _COMPRESSION_MASK) >> _COMPRESSION_SHIFT
     # The other flag bits mean nothing on a terminal message.
     compression = Compression.NONE if terminal else _COMPRESSION_FROM_CODE.get(code)
     if compression is None:
         raise ProtocolError(f"Session message has unknown compression {code}")
-    reconnect_advised = not terminal and bool(flag & _RECONNECT_ADVISED_BIT)
+    return terminal, compression, not terminal and bool(flag & _RECONNECT_ADVISED_BIT)
+
+
+def deframe_message(data: bytes) -> Message:
+    if len(data) < 4:
+        raise ProtocolError("Session message is shorter than its header")
+
+    msg_len = int.from_bytes(data[0:3], "big")  # flag + body
+    terminal, compression, reconnect_advised = _parse_flag(data[3])
 
     body_len = msg_len - _FLAG_LEN
     body = data[4 : 4 + body_len]
@@ -128,21 +131,27 @@ class MessageDecoder:
         if len(buf) < frame_len:
             return None
 
-        message = deframe_message(bytes(buf[:frame_len]))
-        del buf[:frame_len]
+        terminal, compression, reconnect_advised = _parse_flag(buf[3])
+        # One copy of the body, however large the message is.
+        with memoryview(buf) as view:
+            body = bytes(view[4:frame_len])
+        if len(buf) == frame_len:
+            # Usually nothing follows the message, and a new buffer costs less
+            # than moving the old one's contents.
+            self._buf = bytearray()
+        else:
+            del buf[:frame_len]
 
-        if message.terminal:
-            _handle_terminal(message.body)
+        if terminal:
+            _handle_terminal(body)
 
-        body = message.body
-        if message.compression != Compression.NONE:
-            if self._accept is not None and message.compression != self._accept:
+        if compression != Compression.NONE:
+            if self._accept is not None and compression != self._accept:
                 raise ProtocolError(
-                    f"Session message has unexpected compression "
-                    f"{message.compression.value}"
+                    f"Session message has unexpected compression {compression.value}"
                 )
             try:
-                body = decompress(body, message.compression, _MAX_BODY_LEN)
+                body = decompress(body, compression, _MAX_BODY_LEN)
             except ValueError as e:
                 raise ProtocolError(f"Session message: {e}") from e
 
@@ -150,7 +159,7 @@ class MessageDecoder:
             body,
             terminal=False,
             compression=Compression.NONE,
-            reconnect_advised=message.reconnect_advised,
+            reconnect_advised=reconnect_advised,
         )
 
 
