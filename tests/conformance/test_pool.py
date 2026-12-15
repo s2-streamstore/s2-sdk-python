@@ -657,3 +657,20 @@ async def test_connection_loss_seen_by_a_read_stays_indefinite_for_an_append() -
             await asyncio.wait_for(append, 2)
         assert not append_error.value.has_no_side_effects
         await client.close()
+
+
+async def test_close_cancelled_midway_still_closes_connections() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        tail = asyncio.create_task(client.basin("my-basin-1").stream("s").check_tail())
+        (await server.next_request()).respond(200, _TAIL)
+        await asyncio.wait_for(tail, 2)
+        (pooled,) = (pc for pcs in client._pool._hosts.values() for pc in pcs)
+        transport = pooled._conn._writer.transport  # type: ignore[union-attr]
+
+        closing = asyncio.create_task(client.close())
+        await asyncio.sleep(0)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert transport.is_closing()

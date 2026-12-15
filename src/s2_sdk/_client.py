@@ -745,19 +745,31 @@ class ConnectionPool:
         for session in tuple(self._sessions):
             session._abort()
         self._sessions.clear()
-        if self._reaper_task is not None:
-            self._reaper_task.cancel()
-            await asyncio.gather(self._reaper_task, return_exceptions=True)
+        try:
+            if self._reaper_task is not None:
+                self._reaper_task.cancel()
+                await asyncio.gather(self._reaper_task, return_exceptions=True)
 
-        dial_tasks = [dial.task for dials in self._dials.values() for dial in dials]
-        for task in dial_tasks:
-            task.cancel()
-        await asyncio.gather(*dial_tasks, return_exceptions=True)
+            dial_tasks = [dial.task for dials in self._dials.values() for dial in dials]
+            for task in dial_tasks:
+                task.cancel()
+            await asyncio.gather(*dial_tasks, return_exceptions=True)
 
-        for conns in tuple(self._hosts.values()):
-            for pc in conns:
-                await pc.close(immediate=True)
-        self._hosts.clear()
+            for conns in tuple(self._hosts.values()):
+                for pc in conns:
+                    await pc.close(immediate=True)
+            self._hosts.clear()
+        except BaseException:
+            # Cancelled part way. A later close() returns early, so drop the
+            # sockets now without waiting.
+            for dials in self._dials.values():
+                for dial in dials:
+                    dial.task.cancel()
+            for conns in self._hosts.values():
+                for pc in conns:
+                    pc._conn._abort_socket()
+            self._hosts.clear()
+            raise
 
 
 def _on_reaper_done(task: asyncio.Task[None]) -> None:
