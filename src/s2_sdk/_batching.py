@@ -197,10 +197,11 @@ def batch_records(
     def batches() -> Iterator[AppendInput]:
         for record in records:
             if not acc.push(record):
+                overflow = _snapshot_record(record)
                 batch = acc.take()
                 assert batch is not None
                 yield batch
-                acc.push(record)
+                acc.push(overflow)
             if acc.is_full:
                 batch = acc.take()
                 assert batch is not None
@@ -246,7 +247,15 @@ class Batcher(AsyncIterator[AppendInput]):
         next batch.
     """
 
-    __slots__ = ("_acc", "_done", "_linger", "_next", "_overflow", "_records")
+    __slots__ = (
+        "_acc",
+        "_deadline",
+        "_done",
+        "_linger",
+        "_next",
+        "_overflow",
+        "_records",
+    )
 
     def __init__(
         self,
@@ -267,6 +276,9 @@ class Batcher(AsyncIterator[AppendInput]):
         self._next: asyncio.Task[AppendRecord] | None = None
         # A record that did not fit in the batch just yielded.
         self._overflow: AppendRecord | None = None
+        # Linger deadline for the batch currently being accumulated (preserved
+        # across canceled __anext__ waits).
+        self._deadline: float | None = None
         self._done = False
 
     def __aiter__(self) -> Self:
@@ -281,17 +293,16 @@ class Batcher(AsyncIterator[AppendInput]):
         acc = self._acc
         loop = asyncio.get_running_loop()
         try:
-            deadline = None
             if self._overflow is not None:
                 record, self._overflow = self._overflow, None
                 acc.push(record)
-                deadline = loop.time() + self._linger
+                self._deadline = loop.time() + self._linger
             while not acc.is_full:
                 if self._next is None:
                     self._next = loop.create_task(self._read())
                 timeout = None
-                if deadline is not None:
-                    timeout = max(0.0, deadline - loop.time())
+                if self._deadline is not None:
+                    timeout = max(0.0, self._deadline - loop.time())
                 done, _ = await asyncio.wait((self._next,), timeout=timeout)
                 if not done:
                     break
@@ -301,13 +312,14 @@ class Batcher(AsyncIterator[AppendInput]):
                     self._done = True
                     break
                 if not acc.push(record):
-                    self._overflow = record
+                    self._overflow = _snapshot_record(record)
                     break
-                if deadline is None:
-                    deadline = loop.time() + self._linger
+                if self._deadline is None:
+                    self._deadline = loop.time() + self._linger
         except Exception:
             await self.aclose()
             raise
+        self._deadline = None
         batch = acc.take()
         if batch is None:
             raise StopAsyncIteration
@@ -317,6 +329,7 @@ class Batcher(AsyncIterator[AppendInput]):
         """Stop batching, cancel any pending receive and discard buffered records."""
         self._done = True
         self._overflow = None
+        self._deadline = None
         self._acc.clear()
         task, self._next = self._next, None
         if task is not None:

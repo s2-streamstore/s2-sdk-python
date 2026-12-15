@@ -98,3 +98,79 @@ def test_accumulator_push_leaves_buffer_untouched_on_full_or_error():
     with pytest.raises(ValidationError):
         acc.push(small)
     assert acc.record_count == 0
+
+
+@pytest.mark.rule("A5b")
+async def test_batcher_preserves_linger_deadline_after_cancelled_pull():
+    queue: asyncio.Queue[AppendRecord] = asyncio.Queue()
+    queue.put_nowait(AppendRecord(b"first"))
+
+    async def source():
+        while True:
+            yield await queue.get()
+
+    async with aclosing(
+        Batcher(source(), batching=Batching(linger=timedelta(milliseconds=80)))
+    ) as batches:
+        pull = asyncio.create_task(anext(batches))
+        await asyncio.sleep(0.02)
+        pull.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pull
+
+        # Subsequent pull must still respect the original linger deadline rather
+        # than hanging with timeout=None.
+        batch = await asyncio.wait_for(anext(batches), timeout=1.0)
+        assert [r.body for r in batch.records] == [b"first"]
+
+
+@pytest.mark.rule("C10", "A5c")
+async def test_batch_records_and_batcher_snapshot_overflow_record():
+    from s2_sdk import batch_records
+
+    body1 = bytearray(b"a" * 10)
+    body2 = bytearray(b"b" * 10)
+    r1 = AppendRecord(body=body1)
+    r2 = AppendRecord(body=body2)
+
+    # batch_records: mutating overflow record while handling batch 1 has no effect.
+    # Each record is 8 + 10 = 18 metered bytes; max_batch_bytes=30 leaves 12 bytes
+    # after r1 (>= MIN_RECORD_BYTES), so r2 is pulled and overflows before batch 1 yields.
+    pulled = 0
+
+    def sync_source():
+        nonlocal pulled
+        pulled += 1
+        yield r1
+        pulled += 1
+        yield r2
+
+    it = batch_records(sync_source(), batching=Batching(max_batch_bytes=30))
+    first = next(it)
+    assert pulled == 2
+    assert [r.body for r in first.records] == [b"a" * 10]
+    body2[:] = b"X" * 10
+    second = next(it)
+    assert [r.body for r in second.records] == [b"b" * 10]
+
+    # Batcher: same guarantee for async overflow records.
+    body3 = bytearray(b"c" * 10)
+    body4 = bytearray(b"d" * 10)
+    async_pulled = 0
+
+    async def async_source():
+        nonlocal async_pulled
+        async_pulled += 1
+        yield AppendRecord(body=body3)
+        async_pulled += 1
+        yield AppendRecord(body=body4)
+
+    async with aclosing(
+        Batcher(async_source(), batching=Batching(max_batch_bytes=30))
+    ) as batches:
+        b1 = await anext(batches)
+        assert async_pulled == 2
+        assert [r.body for r in b1.records] == [b"c" * 10]
+        body4[:] = b"Y" * 10
+        b2 = await anext(batches)
+        assert [r.body for r in b2.records] == [b"d" * 10]

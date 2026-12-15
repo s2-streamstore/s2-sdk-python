@@ -96,3 +96,114 @@ async def test_producer_submit_loop_lets_the_event_loop_run_between_batches() ->
             counter.cancel()
             producer.abort()
             assert turns >= 19
+
+
+@pytest.mark.rule("T6a")
+async def test_append_session_acts_on_reconnect_advice_after_cooldown_on_same_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from s2_sdk import _retrier
+
+    monkeypatch.setattr(_retrier, "_RECONNECT_RECENCY_THRESHOLD", 0.1)
+    inp = AppendInput([AppendRecord(b"x")])
+    async with MockServer() as server:
+        url = f"http://127.0.0.1:{server.port}"
+        async with S2("token", endpoints=Endpoints(account=url, basin=url)) as client:
+            stream = client.basin("my-basin-1").stream("test")
+            session = stream.append_session()
+
+            # Attempt 1: receives reconnect_advised -> hands over to Attempt 2.
+            t0 = await session.submit(inp)
+            req1 = await server.next_request()
+            req1.respond(200)
+            req1.send_ack({**_ack(0), "reconnect_advised": True})
+            await asyncio.wait_for(t0, STEP_TIMEOUT)
+
+            # Attempt 2: receives reconnect_advised DURING cooldown -> retires
+            # connection but keeps Attempt 2 alive.
+            t1 = await session.submit(inp)
+            req2 = await server.next_request()
+            assert req2.conn is not req1.conn
+            req2.respond(200)
+            req2.send_ack({**_ack(1), "reconnect_advised": True})
+            await asyncio.wait_for(t1, STEP_TIMEOUT)
+
+            # Wait for cooldown to expire, then receive reconnect_advised again
+            # on the SAME Attempt 2 -> must hand over to Attempt 3 now.
+            await asyncio.sleep(0.15)
+            t2 = await session.submit(inp)
+            req2.send_ack({**_ack(2), "reconnect_advised": True})
+            await asyncio.wait_for(t2, STEP_TIMEOUT)
+
+            t3 = await session.submit(inp)
+            req3 = await asyncio.wait_for(server.next_request(), STEP_TIMEOUT)
+            assert req3.conn is not req2.conn
+            req3.respond(200)
+            req3.send_ack(_ack(3))
+            await asyncio.wait_for(t3, STEP_TIMEOUT)
+            await session.close()
+
+
+@pytest.mark.rule("A3")
+def test_append_session_and_producer_open_without_running_event_loop() -> None:
+    client = S2("token")
+    stream = client.basin("my-basin-1").stream("test")
+    session = stream.append_session()
+    producer = stream.producer()
+    assert session.state().status == "open"
+    assert producer.state().status == "open"
+
+
+@pytest.mark.rule("C10", "D1")
+async def test_bytearray_and_in_flight_mutation_snapshotted_for_append() -> None:
+    async with MockServer() as server:
+        url = f"http://127.0.0.1:{server.port}"
+        async with S2("token", endpoints=Endpoints(account=url, basin=url)) as client:
+            stream = client.basin("my-basin-1").stream("test")
+
+            # Unary append accepts bytearray and snapshots records/match_seq_num.
+            body = bytearray(b"hello")
+            hdr_k = bytearray(b"k")
+            hdr_v = bytearray(b"v")
+            inp = AppendInput(
+                records=[
+                    AppendRecord(
+                        body=body,
+                        headers=[(hdr_k, hdr_v)],  # type: ignore[list-item]
+                    )
+                ],
+                match_seq_num=0,
+            )
+            call = asyncio.ensure_future(stream.append(inp))
+            req = await server.next_request()
+            # Mutate caller input while unary append is in flight.
+            body[:] = b"XXXXX"
+            hdr_k[:] = b"Z"
+            inp.records.append(AppendRecord(b"extra"))
+            inp.match_seq_num = 99
+            import s2_sdk._generated.s2.v1.s2_pb2 as pb
+
+            ack_proto = pb.AppendAck(
+                start=pb.StreamPosition(seq_num=0, timestamp=1),
+                end=pb.StreamPosition(seq_num=1, timestamp=1),
+                tail=pb.StreamPosition(seq_num=1, timestamp=1),
+            )
+            req.respond(200, ack_proto.SerializeToString())
+            ack = await asyncio.wait_for(call, STEP_TIMEOUT)
+            assert ack.start.seq_num == 0 and ack.end.seq_num == 1
+            sent = pb.AppendInput()
+            sent.ParseFromString(bytes(req.raw_body))
+            assert sent.records[0].body == b"hello"
+            assert sent.records[0].headers[0].name == b"k"
+            assert sent.records[0].headers[0].value == b"v"
+
+            # AppendSession.submit also accepts bytearray and snapshots immediately.
+            body2 = bytearray(b"world")
+            session = stream.append_session()
+            ticket = await session.submit(AppendInput([AppendRecord(body=body2)]))
+            body2[:] = b"YYYYY"
+            req2 = await server.next_request()
+            req2.respond(200)
+            req2.send_ack(_ack(1))
+            await asyncio.wait_for(ticket, STEP_TIMEOUT)
+            await session.close()

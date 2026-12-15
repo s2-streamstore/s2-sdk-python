@@ -33,13 +33,17 @@ from s2_sdk._s2s._protocol import Message, frame_message
 from tests.conformance._mock_server import MockRequest, MockServer
 
 
-def _client(server: MockServer, compression: Compression = Compression.NONE) -> S2:
+def _client(
+    server: MockServer,
+    compression: Compression = Compression.NONE,
+    retry: Retry | None = None,
+) -> S2:
     endpoint = f"http://127.0.0.1:{server.port}"
     return S2(
         "token",
         compression=compression,
         endpoints=Endpoints(account=endpoint, basin=endpoint),
-        retry=Retry(min_base_delay=timedelta(0), max_base_delay=timedelta(0)),
+        retry=retry or Retry(min_base_delay=timedelta(0), max_base_delay=timedelta(0)),
     )
 
 
@@ -487,4 +491,111 @@ async def test_batch_session_yields_whole_batches_and_resumes_after_the_last_one
         with pytest.raises(StopAsyncIteration):
             await session.__anext__()
         assert await session.next_event() is None
+        await client.close()
+
+
+@pytest.mark.rule("T7d", "R6b")
+async def test_expired_heartbeat_with_buffered_partial_frame_does_not_hang(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(read_session_module, "_HEARTBEAT_TIMEOUT", 0.15)
+    async with MockServer() as server:
+        client = _client(server, retry=Retry(max_attempts=1))
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+
+        # Start pull, get 200 OK, start the heartbeat timer, then cancel pull.
+        pull = asyncio.create_task(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        await asyncio.sleep(0.03)
+        pull.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pull
+
+        # Let the heartbeat deadline expire, then queue only a partial S2S frame
+        # (first 2 bytes of a 3-byte length header) in the response queue.
+        await asyncio.sleep(0.2)
+        request.send(b"\x00\x05")
+        await asyncio.sleep(0.05)
+
+        # Next pull must drain the partial bytes and fire TimeoutError, not hang.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(session.__anext__(), 2)
+        await client.close()
+
+
+@pytest.mark.rule("T6a", "T6b")
+async def test_server_draining_does_not_suppress_later_reconnect_advice() -> None:
+    async with MockServer() as server:
+        client = _client(server, retry=Retry(max_attempts=1))
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+
+        pull = asyncio.ensure_future(session.__anext__())
+        req1 = await server.next_request()
+        req1.respond(200)
+        req1.send(_batch_frame(0, 1))
+        assert (await asyncio.wait_for(pull, 2)).seq_num == 0
+
+        # Server drains after progress (T6b planned handover).
+        req1.send_error({"status": 503, "code": "server_draining", "message": "drain"})
+
+        # Next pull opens req2; server sends a record WITH reconnect_advised=True.
+        pull2 = asyncio.ensure_future(session.__anext__())
+        req2 = await server.next_request()
+        req2.respond(200)
+        batch = pb.ReadBatch()
+        batch.records.add(seq_num=1, timestamp=100)
+        req2.send(
+            frame_message(
+                Message(
+                    batch.SerializeToString(),
+                    terminal=False,
+                    compression=Compression.NONE,
+                    reconnect_advised=True,
+                )
+            )
+        )
+        assert (await asyncio.wait_for(pull2, 2)).seq_num == 1
+
+        # Reconnect advice must take effect (not suppressed by server_draining):
+        # next pull opens a brand-new request on a new connection.
+        pull3 = asyncio.ensure_future(session.__anext__())
+        req3 = await asyncio.wait_for(server.next_request(), 2)
+        assert req3.conn is not req2.conn
+        req3.respond(200)
+        req3.send(_batch_frame(2, 1))
+        assert (await asyncio.wait_for(pull3, 2)).seq_num == 2
+        await client.close()
+
+
+@pytest.mark.rule("R6", "R7", "C10")
+async def test_read_session_snapshots_start_and_copies_returned_tails() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        start = SeqNum(0)
+        session = (
+            client.basin("my-basin-1")
+            .stream("s")
+            .read_batch_session(start=start, clamp=True)
+        )
+        # Mutating caller's start after opening must not affect the request.
+        start.value = 999
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        assert _query(request)["seq_num"] == ["0"]
+        request.respond(200)
+        request.send(_batch_frame(0, 1, tail=1) + _heartbeat(1))
+
+        batch = await asyncio.wait_for(pull, 2)
+        assert batch.tail is not None
+        batch.tail.seq_num = 123456
+        tail = session.last_observed_tail
+        assert tail == StreamPosition(seq_num=1, timestamp=100)
+        tail.seq_num = 654321
+        assert session.last_observed_tail == StreamPosition(seq_num=1, timestamp=100)
+
+        hb = await asyncio.wait_for(session.next_event(), 2)
+        assert isinstance(hb, HeartbeatEvent)
+        hb.tail.seq_num = 999999
+        assert session.last_observed_tail == StreamPosition(seq_num=1, timestamp=100)
         await client.close()

@@ -1302,6 +1302,8 @@ class S2Stream:
             Acknowledgement with assigned sequence numbers and tail position.
         """
         validate_append_input(inp, metered_bytes(inp.records))
+        num_records = len(inp.records)
+        match_seq_num = inp.match_seq_num
         proto = append_input_to_proto(inp)
         body = proto.SerializeToString()
 
@@ -1322,7 +1324,7 @@ class S2Stream:
             ack.ParseFromString(response.content)
         except DecodeError as e:
             raise ProtocolError(f"Append ack could not be decoded: {e}") from e
-        return validated_append_ack(ack, len(inp.records), inp.match_seq_num)
+        return validated_append_ack(ack, num_records, match_seq_num)
 
     @fallible
     def append_session(

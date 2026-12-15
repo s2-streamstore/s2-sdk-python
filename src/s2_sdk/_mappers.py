@@ -586,14 +586,17 @@ def tail_from_json(data: dict[str, Any]) -> StreamPosition:
 
 
 def append_record_to_proto(record: AppendRecord) -> pb.AppendRecord:
+    body = record.body if type(record.body) is bytes else bytes(record.body)
     if record.headers:
         headers = [
-            pb.Header(name=name, value=value) for (name, value) in record.headers
+            pb.Header(
+                name=name if type(name) is bytes else bytes(name),
+                value=value if type(value) is bytes else bytes(value),
+            )
+            for (name, value) in record.headers
         ]
-        return pb.AppendRecord(
-            timestamp=record.timestamp, headers=headers, body=record.body
-        )
-    return pb.AppendRecord(timestamp=record.timestamp, body=record.body)
+        return pb.AppendRecord(timestamp=record.timestamp, headers=headers, body=body)
+    return pb.AppendRecord(timestamp=record.timestamp, body=body)
 
 
 def append_input_to_proto(inp: AppendInput) -> pb.AppendInput:

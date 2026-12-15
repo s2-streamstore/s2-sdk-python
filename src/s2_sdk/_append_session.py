@@ -196,7 +196,7 @@ class AppendSession:
         self._owner: Producer | None = None
 
         self._state = _State()
-        self._done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._done = asyncio.Event()
 
         # Accepted batches without an outcome, in acceptance order. The first
         # `_sent` of them were handed to the current attempt's request.
@@ -290,7 +290,7 @@ class AppendSession:
                 self._fail_waiters()
             else:
                 self._close(None)
-        await asyncio.shield(self._done)
+        await self._done.wait()
         if self._state.failure is not None:
             raise self._state.failure
 
@@ -480,7 +480,7 @@ class AppendSession:
                 outcome = SessionClosedError(f"{self._name} is closed", failure)
             batch.settle(outcome)
         self._fail_waiters()
-        self._done.set_result(None)
+        self._done.set()
         driver = self._driver
         if driver is not None and asyncio.current_task() not in (
             driver,
@@ -697,18 +697,21 @@ class AppendSession:
         attempt.progress = True
         self._oldest_since = self._idle_since = asyncio.get_running_loop().time()
         self._capacity_used -= batch.metered_bytes
+        if message.reconnect_advised:
+            if not attempt.retired:
+                attempt.retired = True
+                response.retire_connection()
+            if (
+                not attempt.advised
+                and self._reconnect_limiter.try_acquire_advised_reconnect()
+            ):
+                attempt.advised = True
+                self._send_wake.set()
         batch.settle(ack)
         if final_ack:
             self._close(None)
         else:
             self._grant()
-
-        if message.reconnect_advised and not attempt.retired:
-            attempt.retired = True
-            response.retire_connection()
-            if self._reconnect_limiter.try_acquire_advised_reconnect():
-                attempt.advised = True
-                self._send_wake.set()
 
     async def _body(self, attempt: _Attempt) -> AsyncGenerator[bytes]:
         """The request body: every pending batch, oldest first, as it arrives."""

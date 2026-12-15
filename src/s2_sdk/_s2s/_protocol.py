@@ -81,6 +81,8 @@ def deframe_message(data: bytes) -> Message:
         raise ProtocolError("Session message is shorter than its header")
 
     msg_len = int.from_bytes(data[0:3], "big")  # flag + body
+    if not _FLAG_LEN <= msg_len <= MAX_MESSAGE_LEN:
+        raise ProtocolError(f"Session message has invalid length {msg_len}")
     terminal, compression, reconnect_advised = _parse_flag(data[3])
 
     body_len = msg_len - _FLAG_LEN

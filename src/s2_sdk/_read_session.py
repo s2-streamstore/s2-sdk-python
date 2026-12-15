@@ -6,6 +6,7 @@ import logging
 import math
 from collections import deque
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from enum import Enum, auto
 from typing import Any, Generic, Self, TypeVar
 
@@ -164,7 +165,7 @@ class _ReadSessionBase(Generic[_T]):
         read_params(start, count, bytes, until, clamp, wait)
         self._client = client
         self._stream_name = stream_name
-        self._start = start
+        self._start = None if start is None else replace(start)
         self._until = until
         self._clamp = clamp
         self._wait = wait
@@ -226,7 +227,7 @@ class _ReadSessionBase(Generic[_T]):
         The stream's tail may have advanced since.
         Use :meth:`S2Stream.check_tail` if you need the current tail.
         """
-        return self._last_tail
+        return None if self._last_tail is None else replace(self._last_tail)
 
     @property
     def is_caught_up(self) -> bool:
@@ -239,7 +240,10 @@ class _ReadSessionBase(Generic[_T]):
         :class:`SessionClosedError`."""
         self._settle(_State.CLOSED)
         if self._ending:
-            await asyncio.gather(*self._ending, return_exceptions=True)
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in tuple(self._ending)),
+                return_exceptions=True,
+            )
 
     def _abort(self) -> None:
         """Close immediately, failing iteration with :class:`AbortedError`."""
@@ -450,6 +454,7 @@ class _ReadSessionBase(Generic[_T]):
                 response.check_session_headers()
                 attempt.response = response
                 self._signal.set()
+                loop = asyncio.get_running_loop()
                 chunks = response.aiter_bytes()
                 try:
                     while True:
@@ -461,8 +466,14 @@ class _ReadSessionBase(Generic[_T]):
                             break
                         attempt.decoder.feed(chunk)
                         # Waking iteration for a chunk that does not complete
-                        # a message only makes it ask again.
-                        if attempt.decoder.has_message:
+                        # a message only makes it ask again — unless buffered
+                        # bytes have been drained past an expired heartbeat
+                        # deadline (T7d).
+                        if attempt.decoder.has_message or (
+                            not response.has_buffered()
+                            and attempt.deadline is not None
+                            and loop.time() >= attempt.deadline
+                        ):
                             attempt.demand.clear()
                             self._signal.set()
                 finally:
@@ -619,7 +630,6 @@ class _ReadSessionBase(Generic[_T]):
             self._settle(_State.FAILED, error)
             return
         if planned:
-            self._reconnect_limiter.record_reconnect()
             logger.debug("reconnecting read session while server drains")
             return
         backoff = compute_backoff(
@@ -690,7 +700,7 @@ class ReadSession(_ReadSessionBase[SequencedRecord], AsyncIterator[SequencedReco
         if event is None:
             return None
         if isinstance(event, StreamPosition):
-            return HeartbeatEvent(event)
+            return HeartbeatEvent(replace(event))
         return RecordEvent(event)
 
     async def __anext__(self) -> SequencedRecord:
@@ -749,11 +759,12 @@ class ReadBatchSession(_ReadSessionBase[ReadBatch], AsyncIterator[ReadBatch]):
         if event is None:
             return None
         if isinstance(event, StreamPosition):
-            return HeartbeatEvent(event)
+            return HeartbeatEvent(replace(event))
         return BatchEvent(event)
 
     def _deliver(self) -> ReadBatch:
-        batch = ReadBatch(records=list(self._buffer), tail=self._batch_tail)
+        tail = None if self._batch_tail is None else replace(self._batch_tail)
+        batch = ReadBatch(records=list(self._buffer), tail=tail)
         self._buffer.clear()
         self._delivered(batch.records[-1])
         return batch

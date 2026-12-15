@@ -400,7 +400,7 @@ class Retry:
 class AppendRecord:
     """A record to append."""
 
-    body: bytes
+    body: bytes | bytearray
     """Body of the record."""
 
     headers: list[tuple[bytes, bytes]] = field(default_factory=list)

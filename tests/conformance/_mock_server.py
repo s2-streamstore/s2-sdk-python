@@ -26,11 +26,15 @@ class MockRequest:
         self.headers = headers
         self.inputs: asyncio.Queue[pb.AppendInput] = asyncio.Queue()
         self.closed = asyncio.Event()
+        self.raw_body = bytearray()
         self._buf = bytearray()
         self._client_ended = False
         self._server_ended = False
 
     def _data(self, data: bytes) -> None:
+        self.raw_body.extend(data)
+        if self.headers.get("content-type") != "s2s/proto":
+            return
         self._buf.extend(data)
         while len(self._buf) >= 3:
             frame_len = 3 + int.from_bytes(self._buf[:3], "big")
