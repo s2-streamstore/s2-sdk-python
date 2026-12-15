@@ -1676,6 +1676,8 @@ class Connection:
         state.window_updated.set()
 
     def _fail_all_streams(self, e: BaseException) -> None:
+        # Each request gets its own error: a request marks its error with what
+        # it was doing, such as that it only read.
         for state in self._streams.values():
             self._fail_stream(state, copy.copy(e))
         for state in self._pending_streams.values():
@@ -1695,8 +1697,6 @@ async def _drain_body(
     except (asyncio.CancelledError, Exception):
         await conn.reset_stream(stream_id)
         raise
-        # Each request gets its own error: a request marks its error with what
-        # it was doing, such as that it only read.
 
 
 def _queue_item_parts(item: tuple[bytes, int] | bytes) -> tuple[bytes, int]:
