@@ -41,7 +41,7 @@ def _vector_id(item: pytest.Item) -> str | None:
 
 
 def pytest_collection_modifyitems(config, items):
-    if config.getoption(_UPDATE_OPTION):
+    if config.getoption(_UPDATE_OPTION, default=False):
         return
     gaps = known_gaps()
     for item in items:
@@ -65,7 +65,7 @@ def pytest_runtest_makereport(item, call):
 
 
 def pytest_sessionfinish(session):
-    if not session.config.getoption(_UPDATE_OPTION):
+    if not session.config.getoption(_UPDATE_OPTION, default=False):
         return
     header = (
         "# Shared vector cases this SDK does not satisfy yet, one case ID per line.\n"
@@ -97,7 +97,7 @@ def _spec_rules() -> list[str]:
 
 
 def pytest_terminal_summary(terminalreporter, config):
-    if not config.getoption(_REPORT_OPTION):
+    if not config.getoption(_REPORT_OPTION, default=False):
         return
     write = terminalreporter.write_line
     terminalreporter.section("SDK specification rule coverage")
