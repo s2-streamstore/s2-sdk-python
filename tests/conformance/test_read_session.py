@@ -599,3 +599,57 @@ async def test_read_session_snapshots_start_and_copies_returned_tails() -> None:
         hb.tail.seq_num = 999999
         assert session.last_observed_tail == StreamPosition(seq_num=1, timestamp=100)
         await client.close()
+
+
+async def test_abandoned_read_session_releases_stream_without_gc() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        stream = client.basin("my-basin-1").stream("s")
+
+        async def serve() -> MockRequest:
+            req = await server.next_request()
+            req.respond(200)
+            req.send(_frame(0))
+            return req
+
+        serve_task = asyncio.create_task(serve())
+        async for record in stream.read_session(start=SeqNum(0)):
+            assert record.seq_num == 0
+            break
+        req = await serve_task
+
+        # Breaking out without close() or gc.collect() releases the H2 stream.
+        await asyncio.wait_for(req.closed.wait(), 2)
+        (pooled,) = (pc for pcs in client._pool._hosts.values() for pc in pcs)
+        async with asyncio.timeout(2):
+            while pooled._conn.open_stream_count > 0:
+                await asyncio.sleep(0.01)
+        await client.close()
+
+
+async def test_failed_session_reraises_without_growing_traceback() -> None:
+    def _tb_depth(tb) -> int:
+        depth = 0
+        while tb is not None:
+            depth += 1
+            tb = tb.tb_next
+        return depth
+
+    async with MockServer() as server:
+        client = _client(server)
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        (await server.next_request()).respond(
+            404, b'{"code":"stream_not_found","message":"not found"}'
+        )
+        with pytest.raises(ServerError) as first:
+            await asyncio.wait_for(pull, 2)
+
+        depths = []
+        for _ in range(5):
+            with pytest.raises(ServerError) as again:
+                await session.__anext__()
+            assert again.value is first.value
+            depths.append(_tb_depth(again.value.__traceback__))
+        assert len(set(depths)) == 1
+        await client.close()

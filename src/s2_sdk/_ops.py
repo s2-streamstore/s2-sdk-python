@@ -1738,8 +1738,8 @@ class S2Stream:
 
         Returns:
             A :class:`ReadBatch` containing sequenced records and an optional
-            tail position. Records can be empty only if ``count``, ``bytes``,
-            ``until``, or ``wait`` were provided.
+            tail position. ``records`` may be empty when no records match
+            before the tail or a stop condition.
         """
         validate_read_retry_policy(retry_policy)
         params = read_params(start, count, bytes, until, clamp, wait)

@@ -4,6 +4,7 @@ import asyncio
 import builtins
 import logging
 import math
+import weakref
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -58,6 +59,89 @@ logger = logging.getLogger(__name__)
 
 _HEARTBEAT_TIMEOUT = 20.0  # seconds
 _U64_MAX = (1 << 64) - 1
+# Keeps cancelled tasks of abandoned sessions alive until their cleanup finishes.
+_ABANDONED_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _cancel_abandoned(task: asyncio.Task[None]) -> None:
+    if not task.done():
+        _ABANDONED_TASKS.add(task)
+        task.add_done_callback(_ABANDONED_TASKS.discard)
+        task.cancel()
+
+
+def _abandon_attempt(box: list[_Attempt | None]) -> None:
+    attempt = box[0]
+    if attempt is None:
+        return
+    box[0] = None
+    attempt.ended = True
+    task = attempt.task
+    if task is not None and not task.done():
+        loop = task.get_loop()
+        if not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(_cancel_abandoned, task)
+            except RuntimeError:
+                pass
+
+
+async def _run_read_attempt(
+    client: HttpClient,
+    stream_name: str,
+    headers: dict[str, str],
+    signal: asyncio.Event,
+    attempt: _Attempt,
+    params: dict[str, Any],
+    number: int,
+) -> None:
+    try:
+        async with client.streaming_request(
+            "GET",
+            _stream_records_path(stream_name),
+            params=params,
+            headers=headers,
+            attempt=number,
+        ) as response:
+            if response.status_code != 200:
+                if 200 <= response.status_code < 300:
+                    raise ProtocolError(
+                        f"Read session got unexpected status {response.status_code}"
+                    )
+                await response.raise_error()
+            response.check_session_headers()
+            attempt.response = response
+            signal.set()
+            loop = asyncio.get_running_loop()
+            chunks = response.aiter_bytes()
+            try:
+                while True:
+                    # Read no further than iteration has asked for.
+                    await attempt.demand.wait()
+                    try:
+                        chunk = await chunks.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    attempt.decoder.feed(chunk)
+                    # Waking iteration for a chunk that does not complete
+                    # a message only makes it ask again — unless buffered
+                    # bytes have been drained past an expired heartbeat
+                    # deadline (T7d).
+                    if attempt.decoder.has_message or (
+                        not response.has_buffered()
+                        and attempt.deadline is not None
+                        and loop.time() >= attempt.deadline
+                    ):
+                        attempt.demand.clear()
+                        signal.set()
+            finally:
+                await chunks.aclose()
+        attempt.eof = True
+    except Exception as e:
+        attempt.error = normalize_exception(e)
+    finally:
+        if not attempt.ended:
+            signal.set()
 
 
 class _State(Enum):
@@ -116,6 +200,7 @@ class _ReadSessionBase(Generic[_T]):
     __slots__ = (
         "__weakref__",
         "_attempt",
+        "_attempt_box",
         "_batch_tail",
         "_buffer",
         "_caught_up",
@@ -200,6 +285,10 @@ class _ReadSessionBase(Generic[_T]):
         self._exhausted = False
 
         self._attempt: _Attempt | None = None
+        # Indirection so a finalizer can cancel an abandoned attempt without
+        # referencing the session.
+        self._attempt_box: list[_Attempt | None] = [None]
+        weakref.finalize(self, _abandon_attempt, self._attempt_box)
         # Tasks of ended requests that are still releasing their stream.
         self._ending: set[asyncio.Task[None]] = set()
         self._retries = 0
@@ -231,8 +320,8 @@ class _ReadSessionBase(Generic[_T]):
 
     @property
     def is_caught_up(self) -> bool:
-        """Whether this session has yielded all records up to the tail it last
-        heard of, as of the latest message it received."""
+        """Whether the latest message carried a tail and this session has
+        yielded all records up to it."""
         return self._caught_up
 
     async def close(self) -> None:
@@ -309,7 +398,7 @@ class _ReadSessionBase(Generic[_T]):
             err._in(self._name, self._error_scope)
             return err
         if self._failure is not None:
-            return self._failure
+            return self._failure.with_traceback(None)
         return StopAsyncIteration()
 
     def _settle(self, state: _State, failure: S2Error | None = None) -> None:
@@ -330,6 +419,7 @@ class _ReadSessionBase(Generic[_T]):
         if attempt is None:
             return
         self._attempt = None
+        self._attempt_box[0] = None
         attempt.ended = True
         task = attempt.task
         if task is not None and not task.done():
@@ -433,61 +523,19 @@ class _ReadSessionBase(Generic[_T]):
         attempt = self._attempt = _Attempt(
             params.get("wait"), self._client._compression
         )
+        self._attempt_box[0] = attempt
         attempt.task = asyncio.get_running_loop().create_task(
-            self._run_attempt(attempt, params, self._retries + 1)
+            _run_read_attempt(
+                self._client,
+                self._stream_name,
+                self._headers,
+                self._signal,
+                attempt,
+                params,
+                self._retries + 1,
+            )
         )
         return attempt
-
-    async def _run_attempt(
-        self, attempt: _Attempt, params: dict[str, Any], number: int
-    ) -> None:
-        try:
-            async with self._client.streaming_request(
-                "GET",
-                _stream_records_path(self._stream_name),
-                params=params,
-                headers=self._headers,
-                attempt=number,
-            ) as response:
-                if response.status_code != 200:
-                    if 200 <= response.status_code < 300:
-                        raise ProtocolError(
-                            f"Read session got unexpected status {response.status_code}"
-                        )
-                    await response.raise_error()
-                response.check_session_headers()
-                attempt.response = response
-                self._signal.set()
-                loop = asyncio.get_running_loop()
-                chunks = response.aiter_bytes()
-                try:
-                    while True:
-                        # Read no further than iteration has asked for.
-                        await attempt.demand.wait()
-                        try:
-                            chunk = await chunks.__anext__()
-                        except StopAsyncIteration:
-                            break
-                        attempt.decoder.feed(chunk)
-                        # Waking iteration for a chunk that does not complete
-                        # a message only makes it ask again — unless buffered
-                        # bytes have been drained past an expired heartbeat
-                        # deadline (T7d).
-                        if attempt.decoder.has_message or (
-                            not response.has_buffered()
-                            and attempt.deadline is not None
-                            and loop.time() >= attempt.deadline
-                        ):
-                            attempt.demand.clear()
-                            self._signal.set()
-                finally:
-                    await chunks.aclose()
-            attempt.eof = True
-        except Exception as e:
-            attempt.error = normalize_exception(e)
-        finally:
-            if not attempt.ended:
-                self._signal.set()
 
     def _handle_message(
         self, message: Message, attempt: _Attempt
