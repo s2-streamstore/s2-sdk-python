@@ -9,6 +9,7 @@ from s2_sdk._types import (
     _U64_MAX,
     ONE_MIB,
     AppendInput,
+    AppendRecord,
     AppendRetryPolicy,
     Compression,
     Endpoints,
@@ -17,7 +18,6 @@ from s2_sdk._types import (
     Timeout,
     _check_duration,
     _check_int,
-    metered_bytes,
 )
 
 _BASIN_NAME_REGEX = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
@@ -137,19 +137,68 @@ def validate_retry(retry: Retry) -> None:
 
 
 def validate_append_input_and_meter(inp: AppendInput) -> int:
-    if not isinstance(inp, AppendInput):
+    if type(inp) is not AppendInput and not isinstance(inp, AppendInput):
         raise ValidationError(f"inp must be an AppendInput, got {type(inp).__name__}")
     records = inp.records
-    if not isinstance(records, Sequence) or isinstance(
-        records, (str, bytes, bytearray)
+    if type(records) is not list and (
+        not isinstance(records, Sequence)
+        or isinstance(records, (str, bytes, bytearray))
     ):
         raise ValidationError(
             f"AppendInput.records must be a sequence of AppendRecord, got {type(records).__name__}"
         )
+    num_records = len(records)
+    if not (1 <= num_records <= 1000):
+        raise ValidationError(
+            f"Invalid append input: num_records={num_records}, metered_bytes=0"
+        )
+    num_bytes = 0
     for record in records:
-        validate_record_shape(record)
-    num_bytes = metered_bytes(records)
-    validate_append_input(inp, num_bytes)
+        if type(record) is not AppendRecord and not isinstance(record, AppendRecord):
+            validate_record_shape(record)
+        body = record.body
+        if type(body) is not bytes and not isinstance(body, (bytes, bytearray)):
+            validate_record_shape(record)
+        headers = record.headers
+        if not headers:
+            if type(headers) is not list:
+                validate_record_shape(record)
+            num_bytes += 8 + len(body)
+        else:
+            if type(headers) is not list:
+                validate_record_shape(record)
+            hbytes = 8 + 2 * len(headers) + len(body)
+            for item in headers:
+                if (
+                    type(item) is not tuple
+                    or len(item) != 2
+                    or (
+                        type(item[0]) is not bytes
+                        and not isinstance(item[0], (bytes, bytearray))
+                    )
+                    or (
+                        type(item[1]) is not bytes
+                        and not isinstance(item[1], (bytes, bytearray))
+                    )
+                ):
+                    validate_record_shape(record)
+                hbytes += len(item[0]) + len(item[1])
+            num_bytes += hbytes
+        ts = record.timestamp
+        if ts is not None and not (type(ts) is int and 0 <= ts <= _U64_MAX):
+            _check_int("record timestamp", ts)
+    if num_bytes > ONE_MIB:
+        raise ValidationError(
+            f"Invalid append input: num_records={num_records}, metered_bytes={num_bytes}"
+        )
+    if inp.fencing_token is not None:
+        validate_fencing_token(inp.fencing_token)
+    match_seq_num = inp.match_seq_num
+    if match_seq_num is not None and not (
+        type(match_seq_num) is int and 0 <= match_seq_num <= _U64_MAX - num_records
+    ):
+        # The last record of the batch must still have a representable seq num.
+        _check_int("match_seq_num", match_seq_num, hi=_U64_MAX - num_records)
     return num_bytes
 
 
