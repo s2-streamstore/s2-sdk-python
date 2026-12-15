@@ -1,4 +1,6 @@
-from s2_sdk import Operation, Unknown
+import pytest
+
+from s2_sdk import AccessTokenScope, Operation, Unknown, ValidationError
 from s2_sdk._mappers import (
     access_token_info_from_json,
     access_token_info_to_json,
@@ -20,8 +22,12 @@ def test_unknown_values_survive_parsing():
     )
     assert info.scope.basins == Unknown("some-future-match")
     assert info.scope.ops[0] is Operation.READ
-    # An unknown operation is sent back by name; the service decides.
-    body = access_token_info_to_json(info.id, info.scope, False, None)
+    # An unknown tagged union cannot be sent back; an unknown open enum can.
+    with pytest.raises(ValidationError):
+        access_token_info_to_json(info.id, info.scope, False, None)
+    body = access_token_info_to_json(
+        info.id, AccessTokenScope(ops=info.scope.ops), False, None
+    )
     assert body["scope"]["ops"] == ["read", "some-future-op"]
     policy = network_policy_info_from_json(
         {

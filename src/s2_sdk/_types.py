@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
     Callable,
+    Final,
     Generic,
     Iterable,
     Literal,
@@ -169,6 +170,17 @@ class _OpenEnum(_DocEnum):
         member._name_ = value
         member._value_ = value
         return cls._value2member_map_.setdefault(value, member)
+
+
+class _UnsetType(Enum):
+    UNSET = "UNSET"
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET: Final = _UnsetType.UNSET
+"""Sentinel indicating a reconfiguration or override field is left unchanged."""
 
 
 @dataclass(slots=True)
@@ -863,6 +875,67 @@ class BasinConfig:
 
 
 @dataclass(slots=True)
+class TimestampingReconfiguration:
+    """Partial update for :class:`Timestamping`.
+
+    Omitted fields (``UNSET``) are left unchanged; ``None`` resets a field to
+    the server's default.
+    """
+
+    mode: TimestampingMode | None | Literal[_UnsetType.UNSET] = UNSET
+    """New timestamping mode, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+    uncapped: bool | None | Literal[_UnsetType.UNSET] = UNSET
+    """New uncapped setting, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+
+@dataclass(slots=True)
+class StreamReconfiguration:
+    """Partial update for :class:`StreamConfig`.
+
+    Omitted fields (``UNSET``) are left unchanged; ``None`` resets a field to
+    the server's default.
+    """
+
+    storage_class: str | None | Literal[_UnsetType.UNSET] = UNSET
+    """New storage class, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+    retention_policy: (
+        int | Literal["infinite"] | Unknown | None | Literal[_UnsetType.UNSET]
+    ) = UNSET
+    """New retention policy (seconds or ``"infinite"``), ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+    timestamping: TimestampingReconfiguration | None | Literal[_UnsetType.UNSET] = UNSET
+    """Timestamping reconfiguration, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+    delete_on_empty_min_age: int | None | Literal[_UnsetType.UNSET] = UNSET
+    """New minimum age in seconds before an empty stream can be deleted, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+
+@dataclass(slots=True)
+class BasinReconfiguration:
+    """Partial update for :class:`BasinConfig`.
+
+    Omitted fields (``UNSET``) are left unchanged; ``None`` resets a field to
+    the server's default.
+    """
+
+    default_stream_config: StreamReconfiguration | None | Literal[_UnsetType.UNSET] = (
+        UNSET
+    )
+    """Default stream reconfiguration, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+    stream_cipher: Encryption | None | Literal[_UnsetType.UNSET] = UNSET
+    """New encryption algorithm for newly created streams, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+    create_stream_on_append: bool | None | Literal[_UnsetType.UNSET] = UNSET
+    """New create-on-append setting, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+    create_stream_on_read: bool | None | Literal[_UnsetType.UNSET] = UNSET
+    """New create-on-read setting, ``None`` to reset to default, or ``UNSET`` to leave unchanged."""
+
+
+@dataclass(slots=True)
 class BasinInfo:
     """Basin information."""
 
@@ -904,12 +977,12 @@ class EnsureStatus(_DocEnum):
     """Outcome of an ensure operation."""
 
     CREATED = "created", "Resource created."
-    CONFIG_UPDATED = (
-        "config-updated",
+    UPDATED = (
+        "updated",
         "Resource already existed, and its config was updated.",
     )
-    CONFIG_UNCHANGED = (
-        "config-unchanged",
+    NOOP = (
+        "noop",
         "Resource already existed, and its config is unchanged.",
     )
 

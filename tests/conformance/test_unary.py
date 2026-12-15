@@ -10,20 +10,36 @@ from s2_sdk import (
     AccessTokenScope,
     AppendInput,
     AppendRecord,
+    BasinReconfiguration,
     ConnectError,
+    Encryption,
     Endpoints,
+    EnsureStatus,
     NetworkPolicy,
     ProtocolError,
     PublicNetCidrs,
+    ReadRetryPolicy,
     Retry,
+    RetryEvent,
     S2Basin,
     S2Error,
     SeqNum,
     ServerError,
+    StreamConfig,
+    StreamReconfiguration,
     Timeout,
     TimeoutError,
+    TimestampingMode,
+    TimestampingReconfiguration,
+    Unknown,
+    ValidationError,
 )
 from s2_sdk._client import HttpClient
+from s2_sdk._mappers import (
+    basin_reconfiguration_to_json,
+    ensured_basin_info_from_json_and_headers,
+    stream_reconfiguration_to_json,
+)
 from tests.conformance._mock_server import MockServer
 
 _BASIN = "my-basin-1"
@@ -201,3 +217,168 @@ async def test_list_all_rejects_pages_that_cannot_advance(
             async for info in basin.list_all_streams():
                 seen.append(info.name)
         assert seen == yielded
+
+
+@pytest.mark.rule("M2")
+def test_ensure_status_uses_canonical_values_and_header_fallbacks() -> None:
+    payload = {"name": _BASIN, "created_at": "2026-01-01T00:00:00Z"}
+    assert EnsureStatus.CREATED.value == "created"
+    assert EnsureStatus.UPDATED.value == "updated"
+    assert EnsureStatus.NOOP.value == "noop"
+
+    assert (
+        ensured_basin_info_from_json_and_headers(
+            payload, 200, [("s2-provision-result", " created ")]
+        ).status
+        is EnsureStatus.CREATED
+    )
+    assert (
+        ensured_basin_info_from_json_and_headers(
+            payload, 200, [("s2-provision-result", "updated")]
+        ).status
+        is EnsureStatus.UPDATED
+    )
+    assert (
+        ensured_basin_info_from_json_and_headers(
+            payload, 200, [("s2-provision-result", "noop")]
+        ).status
+        is EnsureStatus.NOOP
+    )
+    assert (
+        ensured_basin_info_from_json_and_headers(payload, 201, []).status
+        is EnsureStatus.CREATED
+    )
+    assert (
+        ensured_basin_info_from_json_and_headers(
+            payload, 200, [("s2-provision-result", "future-value")]
+        ).status
+        is EnsureStatus.UPDATED
+    )
+
+
+@pytest.mark.rule("M3")
+def test_reconfiguration_supports_three_states() -> None:
+    assert stream_reconfiguration_to_json(StreamReconfiguration()) == {}
+    assert stream_reconfiguration_to_json(
+        StreamReconfiguration(
+            storage_class=None,
+            retention_policy=None,
+            timestamping=TimestampingReconfiguration(
+                mode=TimestampingMode.ARRIVAL, uncapped=None
+            ),
+            delete_on_empty_min_age=None,
+        )
+    ) == {
+        "storage_class": None,
+        "retention_policy": None,
+        "timestamping": {"mode": "arrival", "uncapped": None},
+        "delete_on_empty": None,
+    }
+    assert basin_reconfiguration_to_json(
+        BasinReconfiguration(
+            create_stream_on_append=None,
+            default_stream_config=StreamReconfiguration(retention_policy=3600),
+            stream_cipher=Encryption.AEGIS_256,
+        )
+    ) == {
+        "create_stream_on_append": None,
+        "default_stream_config": {"retention_policy": {"age": 3600}},
+        "stream_cipher": "aegis-256",
+    }
+    assert basin_reconfiguration_to_json(
+        BasinReconfiguration(default_stream_config=None, stream_cipher=None)
+    ) == {"default_stream_config": None, "stream_cipher": None}
+
+
+@pytest.mark.rule("F2")
+async def test_unknown_tagged_union_inputs_fail_with_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fail_if_sent(self: HttpClient, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("request must not be sent for Unknown tagged union")
+
+    monkeypatch.setattr(HttpClient, "unary_request", fail_if_sent)
+    client = _client()
+    basin = client.basin(_BASIN)
+
+    with pytest.raises(ValidationError):
+        basin.stream("s", stream_config=StreamConfig(retention_policy=Unknown("other")))
+    with pytest.raises(ValidationError):
+        await basin.create_stream(
+            "s", config=StreamConfig(retention_policy=Unknown("other"))
+        )
+    with pytest.raises(ValidationError):
+        await basin.reconfigure_stream(
+            "s", config=StreamReconfiguration(retention_policy=Unknown("other"))
+        )
+    with pytest.raises(ValidationError):
+        await client.issue_access_token(
+            "tok", scope=AccessTokenScope(basins=Unknown("other"))
+        )
+    with pytest.raises(ValidationError):
+        await client.create_network_policy(
+            "pol", policy=NetworkPolicy(public_net=Unknown("other"))
+        )
+    with pytest.raises(ValidationError):
+        await client.create_network_policy(
+            "pol", policy=NetworkPolicy(private_net=Unknown("other"))
+        )
+    await client.close()
+
+
+@pytest.mark.rule("T5b")
+async def test_unary_read_supports_unbounded_retry_policy() -> None:
+    events: list[RetryEvent] = []
+    async with MockServer() as server:
+        client = _mock_client(
+            server,
+            retry=Retry(
+                max_attempts=2,
+                min_base_delay=timedelta(0),
+                max_base_delay=timedelta(0),
+                on_retry=events.append,
+            ),
+        )
+        stream = client.basin(_BASIN).stream("s")
+
+        # Budgeted read gives up after 2 attempts.
+        budgeted = asyncio.ensure_future(stream.read(start=SeqNum(0)))
+        for _ in range(2):
+            req = await server.next_request()
+            req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        with pytest.raises(ServerError):
+            await budgeted
+        assert len(events) == 1 and events[0].max_attempts == 2
+
+        # Unbounded read retries past max_attempts until it succeeds.
+        events.clear()
+        unbounded = asyncio.ensure_future(
+            stream.read(start=SeqNum(0), retry_policy=ReadRetryPolicy.UNBOUNDED)
+        )
+        for _ in range(4):
+            req = await server.next_request()
+            req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        req = await server.next_request()
+        req.respond(200, b"")
+        batch = await unbounded
+        assert batch.records == []
+        assert len(events) == 4
+        assert all(e.max_attempts is None for e in events)
+        await client.close()
+
+
+@pytest.mark.rule("C2")
+async def test_enum_and_bool_settings_validate_eagerly() -> None:
+    with pytest.raises(ValidationError):
+        S2("token", compression="gzip")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        S2("token", retry=Retry(append_retry_policy="all"))  # type: ignore[arg-type]
+    client = _client()
+    stream = client.basin(_BASIN).stream("s")
+    with pytest.raises(ValidationError):
+        await stream.read(start=SeqNum(0), retry_policy="unbounded")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        stream.read_session(start=SeqNum(0), retry_policy="unbounded")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        await stream.read(start=SeqNum(0), clamp=1)  # type: ignore[arg-type]
+    await client.close()

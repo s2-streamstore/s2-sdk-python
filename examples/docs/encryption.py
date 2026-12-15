@@ -15,6 +15,7 @@ from s2_sdk import (
     AppendInput,
     AppendRecord,
     BasinConfig,
+    BasinReconfiguration,
     Encryption,
     SeqNum,
 )
@@ -36,7 +37,7 @@ async def main():
 
         await client.reconfigure_basin(
             basin_name,
-            config=BasinConfig(stream_cipher=Encryption.AES_256_GCM),
+            config=BasinReconfiguration(stream_cipher=Encryption.AES_256_GCM),
         )
         # ANCHOR_END: basin-cipher
 

@@ -7,6 +7,7 @@ import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk._exceptions import ProtocolError, ValidationError
 from s2_sdk._types import (
     _U32_MAX,
+    UNSET,
     AccessTokenInfo,
     AccessTokenScope,
     Accumulation,
@@ -17,6 +18,7 @@ from s2_sdk._types import (
     AwsPrivateNetPolicy,
     BasinConfig,
     BasinInfo,
+    BasinReconfiguration,
     Encryption,
     EnsuredBasinInfo,
     EnsuredStreamInfo,
@@ -40,11 +42,13 @@ from s2_sdk._types import (
     StreamConfig,
     StreamInfo,
     StreamPosition,
+    StreamReconfiguration,
     TailOffset,
     TimeseriesInterval,
     Timestamp,
     Timestamping,
     TimestampingMode,
+    TimestampingReconfiguration,
     Unknown,
     _check_int,
 )
@@ -54,8 +58,8 @@ _ReadStart = SeqNum | Timestamp | TailOffset
 _S2_PROVISION_RESULT_HEADER = "s2-provision-result"
 _ENSURE_STATUS_FROM_PROVISION_RESULT = {
     "created": EnsureStatus.CREATED,
-    "updated": EnsureStatus.CONFIG_UPDATED,
-    "noop": EnsureStatus.CONFIG_UNCHANGED,
+    "updated": EnsureStatus.UPDATED,
+    "noop": EnsureStatus.NOOP,
 }
 
 
@@ -87,8 +91,44 @@ def basin_config_from_json(data: dict[str, Any]) -> BasinConfig:
     )
 
 
-def basin_reconfiguration_to_json(config: BasinConfig) -> dict[str, Any]:
-    return basin_config_to_json(config) or {}
+def basin_reconfiguration_to_json(config: BasinReconfiguration) -> dict[str, Any]:
+    if not isinstance(config, BasinReconfiguration):
+        raise ValidationError(
+            f"config must be a BasinReconfiguration, got {type(config).__name__}"
+        )
+    result: dict[str, Any] = {}
+    if config.default_stream_config is not UNSET:
+        result["default_stream_config"] = (
+            None
+            if config.default_stream_config is None
+            else stream_reconfiguration_to_json(config.default_stream_config)
+        )
+    if config.stream_cipher is not UNSET:
+        if config.stream_cipher is None:
+            result["stream_cipher"] = None
+        else:
+            if not isinstance(config.stream_cipher, Encryption):
+                raise ValidationError(
+                    f"stream_cipher must be an Encryption enum value, got {config.stream_cipher!r}"
+                )
+            result["stream_cipher"] = config.stream_cipher.value
+    if config.create_stream_on_append is not UNSET:
+        if config.create_stream_on_append is not None and not isinstance(
+            config.create_stream_on_append, bool
+        ):
+            raise ValidationError(
+                f"create_stream_on_append must be a bool or None, got {config.create_stream_on_append!r}"
+            )
+        result["create_stream_on_append"] = config.create_stream_on_append
+    if config.create_stream_on_read is not UNSET:
+        if config.create_stream_on_read is not None and not isinstance(
+            config.create_stream_on_read, bool
+        ):
+            raise ValidationError(
+                f"create_stream_on_read must be a bool or None, got {config.create_stream_on_read!r}"
+            )
+        result["create_stream_on_read"] = config.create_stream_on_read
+    return result
 
 
 def location_info_from_json(data: dict[str, Any]) -> LocationInfo:
@@ -135,8 +175,65 @@ def stream_config_to_json(config: StreamConfig | None) -> dict[str, Any] | None:
     return result
 
 
-def stream_reconfiguration_to_json(config: StreamConfig) -> dict[str, Any]:
-    return stream_config_to_json(config) or {}
+def _timestamping_reconfiguration_to_json(
+    ts: TimestampingReconfiguration,
+) -> dict[str, Any]:
+    if not isinstance(ts, TimestampingReconfiguration):
+        raise ValidationError(
+            f"timestamping must be a TimestampingReconfiguration, got {type(ts).__name__}"
+        )
+    result: dict[str, Any] = {}
+    if ts.mode is not UNSET:
+        if ts.mode is None:
+            result["mode"] = None
+        else:
+            if not isinstance(ts.mode, TimestampingMode):
+                raise ValidationError(
+                    f"timestamping.mode must be a TimestampingMode enum value, got {ts.mode!r}"
+                )
+            result["mode"] = ts.mode.value
+    if ts.uncapped is not UNSET:
+        if ts.uncapped is not None and not isinstance(ts.uncapped, bool):
+            raise ValidationError(
+                f"timestamping.uncapped must be a bool or None, got {ts.uncapped!r}"
+            )
+        result["uncapped"] = ts.uncapped
+    return result
+
+
+def stream_reconfiguration_to_json(config: StreamReconfiguration) -> dict[str, Any]:
+    if not isinstance(config, StreamReconfiguration):
+        raise ValidationError(
+            f"config must be a StreamReconfiguration, got {type(config).__name__}"
+        )
+    result: dict[str, Any] = {}
+    if config.storage_class is not UNSET:
+        if config.storage_class is not None and not isinstance(
+            config.storage_class, str
+        ):
+            raise ValidationError(
+                f"storage_class must be a str or None, got {config.storage_class!r}"
+            )
+        result["storage_class"] = config.storage_class
+    if config.retention_policy is not UNSET:
+        result["retention_policy"] = (
+            None
+            if config.retention_policy is None
+            else _retention_policy_to_json(config.retention_policy)
+        )
+    if config.timestamping is not UNSET:
+        result["timestamping"] = (
+            None
+            if config.timestamping is None
+            else _timestamping_reconfiguration_to_json(config.timestamping)
+        )
+    if config.delete_on_empty_min_age is not UNSET:
+        if config.delete_on_empty_min_age is None:
+            result["delete_on_empty"] = None
+        else:
+            _check_int("delete_on_empty_min_age", config.delete_on_empty_min_age)
+            result["delete_on_empty"] = {"min_age_secs": config.delete_on_empty_min_age}
+    return result
 
 
 def stream_config_header(config: StreamConfig) -> str:
@@ -171,11 +268,11 @@ def stream_config_from_json(data: dict[str, Any]) -> StreamConfig:
 
 def _retention_policy_to_json(
     rp: int | Literal["infinite"] | Unknown,
-) -> dict[str, Any] | str:
+) -> dict[str, Any]:
     if rp == "infinite":
         return {"infinite": {}}
     if isinstance(rp, Unknown):
-        return rp.kind
+        raise ValidationError(f"Cannot send unrecognized retention policy {rp.kind!r}")
     _check_int("retention_policy", rp)
     return {"age": rp}
 
@@ -213,11 +310,11 @@ def _ensure_status(
 ) -> EnsureStatus:
     for k, v in headers:
         if k == _S2_PROVISION_RESULT_HEADER:
-            status = _ENSURE_STATUS_FROM_PROVISION_RESULT.get(v)
+            status = _ENSURE_STATUS_FROM_PROVISION_RESULT.get(v.strip(" \t"))
             if status is not None:
                 return status
     # Missing or unrecognized header: fall back to the response status.
-    return EnsureStatus.CREATED if status_code == 201 else EnsureStatus.CONFIG_UPDATED
+    return EnsureStatus.CREATED if status_code == 201 else EnsureStatus.UPDATED
 
 
 def ensured_basin_info_from_json_and_headers(
@@ -253,14 +350,18 @@ def ensured_stream_info_from_json_and_headers(
 
 def _resource_set_to_json(
     rs: ExactMatch | PrefixMatch | Unknown | None,
-) -> dict[str, str] | str | None:
+) -> dict[str, str] | None:
     if rs is None:
         return None
     if isinstance(rs, Unknown):
-        return rs.kind
+        raise ValidationError(f"Cannot send unrecognized resource set {rs.kind!r}")
     if isinstance(rs, ExactMatch):
         return {"exact": rs.value}
-    return {"prefix": rs.value}
+    if isinstance(rs, PrefixMatch):
+        return {"prefix": rs.value}
+    raise ValidationError(
+        f"Resource set must be ExactMatch or PrefixMatch, got {type(rs).__name__}"
+    )
 
 
 def _resource_set_from_json(
@@ -374,14 +475,18 @@ def network_policy_to_json(policy: NetworkPolicy) -> dict[str, Any]:
     result: dict[str, Any] = {}
     match policy.public_net:
         case PublicNetCidrs(cidrs=cidrs):
-            result["public_net"] = {"cidrs": cidrs}
+            result["public_net"] = {"cidrs": list(cidrs)}
         case Unknown(kind=kind):
-            result["public_net"] = kind
+            raise ValidationError(
+                f"Cannot send unrecognized public network policy {kind!r}"
+            )
     match policy.private_net:
         case AwsPrivateNetPolicy(vpce_ids=vpce_ids):
-            result["private_net"] = {"aws": {"vpce_ids": vpce_ids}}
+            result["private_net"] = {"aws": {"vpce_ids": list(vpce_ids)}}
         case Unknown(kind=kind):
-            result["private_net"] = kind
+            raise ValidationError(
+                f"Cannot send unrecognized private network policy {kind!r}"
+            )
     return result
 
 
@@ -603,6 +708,8 @@ def read_params(
     if until is not None:
         _check_int("until", until)
         params["until"] = until
+    if not isinstance(clamp, bool):
+        raise ValidationError(f"clamp must be a bool, got {clamp!r}")
     if clamp:
         params["clamp"] = "true"
     if wait is not None:

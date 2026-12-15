@@ -13,6 +13,7 @@ from s2_sdk import (
     AppendInput,
     AppendRecord,
     BasinConfig,
+    BasinReconfiguration,
     Batching,
     CommandRecord,
     Compression,
@@ -26,6 +27,7 @@ from s2_sdk import (
     SeqNumMismatchError,
     ServerError,
     StreamConfig,
+    StreamReconfiguration,
     TailOffset,
     Timestamp,
     Timestamping,
@@ -870,10 +872,10 @@ class TestAutoCreateStreamConfig:
     ):
         await s2.reconfigure_basin(
             basin.name,
-            config=BasinConfig(
+            config=BasinReconfiguration(
                 create_stream_on_append=True,
                 create_stream_on_read=True,
-                default_stream_config=StreamConfig(
+                default_stream_config=StreamReconfiguration(
                     storage_class="standard",
                     retention_policy=7200,
                 ),

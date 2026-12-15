@@ -68,8 +68,10 @@ from s2_sdk._validators import (
     validate_access_token_id,
     validate_append_input,
     validate_basin,
+    validate_compression,
     validate_location,
     validate_max_unacked,
+    validate_read_retry_policy,
     validate_retry,
     validate_stream,
     validate_timeout,
@@ -135,6 +137,7 @@ class S2:
         validate_access_token(access_token)
         validate_timeout(timeout)
         validate_retry(retry)
+        validate_compression(compression)
         retry = replace(retry)
         self._endpoints = endpoints
         self._retry = retry
@@ -498,13 +501,14 @@ class S2:
         self,
         name: str,
         *,
-        config: types.BasinConfig,
+        config: types.BasinReconfiguration,
     ) -> types.BasinConfig:
         """Reconfigure a basin.
 
         Args:
             name: Name of the basin.
-            config: New configuration. Only provided fields are updated.
+            config: Partial update. Omitted fields (``UNSET``) are left
+                unchanged; ``None`` resets a field to the server's default.
 
         Returns:
             Updated basin configuration.
@@ -1165,13 +1169,14 @@ class S2Basin:
         self,
         name: str,
         *,
-        config: types.StreamConfig,
+        config: types.StreamReconfiguration,
     ) -> types.StreamConfig:
         """Reconfigure a stream.
 
         Args:
             name: Name of the stream.
-            config: New configuration. Only provided fields are updated.
+            config: Partial update. Omitted fields (``UNSET``) are left
+                unchanged; ``None`` resets a field to the server's default.
 
         Returns:
             Updated stream configuration.
@@ -1197,6 +1202,7 @@ class S2Stream:
         "_stream_config",
         "_retry",
         "_retrier",
+        "_unbounded_retrier",
         "_append_retrier",
     )
 
@@ -1219,6 +1225,14 @@ class S2Stream:
         self._retrier = Retrier(
             should_retry_on=http_retry_on,
             max_retries=retry._max_retries(),
+            min_base_delay=retry.min_base_delay.total_seconds(),
+            max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
+            pool=client._pool,
+        )
+        self._unbounded_retrier = Retrier(
+            should_retry_on=http_retry_on,
+            max_retries=None,
             min_base_delay=retry.min_base_delay.total_seconds(),
             max_base_delay=retry.max_base_delay.total_seconds(),
             on_retry=retry.on_retry,
@@ -1421,6 +1435,7 @@ class S2Stream:
         until: int | None = None,
         clamp: bool = False,
         wait: int | None = None,
+        retry_policy: types.ReadRetryPolicy = types.ReadRetryPolicy.BUDGETED,
     ) -> types.ReadBatch:
         """Read a batch of records from a stream.
 
@@ -1433,15 +1448,23 @@ class S2Stream:
             clamp: Clamp the start position to the tail when it
                 exceeds the tail, instead of raising.
             wait: Number of seconds to wait for records before returning.
+            retry_policy: Whether the read gives up after ``max_attempts``
+                failed attempts, or keeps retrying every retryable error.
 
         Returns:
             A :class:`ReadBatch` containing sequenced records and an optional
             tail position. Records can be empty only if ``count``, ``bytes``,
             ``until``, or ``wait`` were provided.
         """
+        validate_read_retry_policy(retry_policy)
         params = read_params(start, count, bytes, until, clamp, wait)
+        retrier = (
+            self._unbounded_retrier
+            if retry_policy is types.ReadRetryPolicy.UNBOUNDED
+            else self._retrier
+        )
 
-        response = await self._retrier(
+        response = await retrier(
             self._client.unary_request,
             "GET",
             _stream_path(self.name, "/records"),

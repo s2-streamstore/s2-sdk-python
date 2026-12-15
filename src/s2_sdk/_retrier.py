@@ -34,7 +34,7 @@ class Retrier:
     def __init__(
         self,
         should_retry_on: Callable[[Exception], bool],
-        max_retries: int,
+        max_retries: int | None,
         min_base_delay: float = 0.1,
         max_base_delay: float = 1.0,
         track_append_uncertainty: bool = False,
@@ -63,7 +63,9 @@ class Retrier:
             try:
                 return await f(*args, attempt=attempt + 1, **kwargs)
             except Exception as e:
-                if attempt < max_retries and self.should_retry_on(e):
+                if (
+                    max_retries is None or attempt < max_retries
+                ) and self.should_retry_on(e):
                     if self.track_append_uncertainty and not has_no_side_effects(e):
                         prior_uncertainty = True
                     delay = compute_backoff(
@@ -75,10 +77,12 @@ class Retrier:
                     if retry_after is not None:
                         delay = max(delay, retry_after)
                     logger.debug(
-                        "retrying request: error=%s backoff=%.3fs retries_remaining=%d",
+                        "retrying request: error=%s backoff=%.3fs retries_remaining=%s",
                         e,
                         delay,
-                        max_retries - attempt - 1,
+                        "unbounded"
+                        if max_retries is None
+                        else max_retries - attempt - 1,
                     )
                     if self.on_retry is not None and isinstance(e, S2Error):
                         operation, owner = current_operation.get() or ("", None)
@@ -86,7 +90,7 @@ class Retrier:
                             self.on_retry,
                             e,
                             attempt + 1,
-                            max_retries + 1,
+                            None if max_retries is None else max_retries + 1,
                             delay,
                             operation,
                             operation_scope(owner),
@@ -98,7 +102,7 @@ class Retrier:
                         "not retrying request: error=%s is_retryable=%s retries_exhausted=%s",
                         e,
                         self.should_retry_on(e),
-                        attempt >= max_retries,
+                        max_retries is not None and attempt >= max_retries,
                     )
                     if isinstance(e, S2Error):
                         e._attempts = attempt + 1

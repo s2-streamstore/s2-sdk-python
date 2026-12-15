@@ -61,6 +61,7 @@ def test_all_vector_files_are_run() -> None:
     on_disk = {p.stem for p in VECTORS_DIR.glob("*.json")}
     assert on_disk == LOADED_VECTOR_FILES
 
+
 _ENV_VARS = ("S2_ACCESS_TOKEN", "S2_ACCOUNT_ENDPOINT", "S2_BASIN_ENDPOINT")
 
 

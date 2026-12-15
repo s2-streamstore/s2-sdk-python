@@ -8,6 +8,9 @@ from s2_sdk._types import (
     _U64_MAX,
     ONE_MIB,
     AppendInput,
+    AppendRetryPolicy,
+    Compression,
+    ReadRetryPolicy,
     Retry,
     Timeout,
     _check_duration,
@@ -76,6 +79,20 @@ def validate_timeout(timeout: Timeout) -> None:
     _check_duration("Timeout.connection", timeout.connection, positive=True)
 
 
+def validate_compression(compression: object) -> None:
+    if not isinstance(compression, Compression):
+        raise ValidationError(
+            f"compression must be a Compression enum value, got {compression!r}"
+        )
+
+
+def validate_read_retry_policy(retry_policy: object) -> None:
+    if not isinstance(retry_policy, ReadRetryPolicy):
+        raise ValidationError(
+            f"retry_policy must be a ReadRetryPolicy enum value, got {retry_policy!r}"
+        )
+
+
 def validate_retry(retry: Retry) -> None:
     _check_int("Retry.max_attempts", retry.max_attempts, lo=1)
     _check_duration("Retry.min_base_delay", retry.min_base_delay)
@@ -83,6 +100,11 @@ def validate_retry(retry: Retry) -> None:
     if retry.min_base_delay > retry.max_base_delay:
         raise ValidationError(
             "Retry.min_base_delay must not exceed Retry.max_base_delay"
+        )
+    if not isinstance(retry.append_retry_policy, AppendRetryPolicy):
+        raise ValidationError(
+            "Retry.append_retry_policy must be an AppendRetryPolicy enum value, "
+            f"got {retry.append_retry_policy!r}"
         )
     on_retry = retry.on_retry
     if on_retry is not None:

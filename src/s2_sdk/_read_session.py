@@ -51,6 +51,7 @@ from s2_sdk._types import (
     Timestamp,
     metered_bytes,
 )
+from s2_sdk._validators import validate_read_retry_policy
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +160,7 @@ class _ReadSessionBase(Generic[_T]):
         stream_config: str | None = None,
     ) -> None:
         # Reject invalid options here rather than when the session first connects.
+        validate_read_retry_policy(retry_policy)
         read_params(start, count, bytes, until, clamp, wait)
         self._client = client
         self._stream_name = stream_name

@@ -7,6 +7,7 @@ from s2_sdk import (
     S2,
     AccessTokenScope,
     BasinConfig,
+    BasinReconfiguration,
     EnsureStatus,
     NetworkPolicy,
     Operation,
@@ -17,6 +18,7 @@ from s2_sdk import (
     S2Basin,
     ServerError,
     StreamConfig,
+    StreamReconfiguration,
     Timestamping,
     TimestampingMode,
 )
@@ -126,8 +128,8 @@ class TestAccountOperations:
                 assert restored_default.is_private == default_location.is_private
 
     async def test_reconfigure_basin(self, s2: S2, basin: S2Basin):
-        config = BasinConfig(
-            default_stream_config=StreamConfig(
+        config = BasinReconfiguration(
+            default_stream_config=StreamReconfiguration(
                 storage_class="standard",
                 retention_policy=3600,
             ),
@@ -171,7 +173,7 @@ class TestAccountOperations:
                 config=BasinConfig(create_stream_on_append=False),
             )
 
-            assert info.status is EnsureStatus.CONFIG_UPDATED
+            assert info.status is EnsureStatus.UPDATED
             assert info.basin.name == basin_name
 
             updated_config = await s2.get_basin_config(basin_name)
@@ -190,7 +192,7 @@ class TestAccountOperations:
 
             info = await s2.ensure_basin(basin_name, config=config)
 
-            assert info.status is EnsureStatus.CONFIG_UNCHANGED
+            assert info.status is EnsureStatus.NOOP
             assert info.basin.name == basin_name
 
             updated_config = await s2.get_basin_config(basin_name)

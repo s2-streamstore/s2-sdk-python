@@ -128,10 +128,19 @@
 .. autoclass:: Timestamping
     :members:
 
+.. autoclass:: TimestampingReconfiguration
+    :members:
+
 .. autoclass:: StreamConfig
     :members:
 
+.. autoclass:: StreamReconfiguration
+    :members:
+
 .. autoclass:: BasinConfig
+    :members:
+
+.. autoclass:: BasinReconfiguration
     :members:
 
 .. autoclass:: LocationInfo()

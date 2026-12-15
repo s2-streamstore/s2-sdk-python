@@ -9,8 +9,10 @@ from s2_sdk import (
     S2Stream,
     ServerError,
     StreamConfig,
+    StreamReconfiguration,
     Timestamping,
     TimestampingMode,
+    TimestampingReconfiguration,
 )
 
 
@@ -70,10 +72,10 @@ class TestBasinOperations:
 
     async def test_reconfigure_stream(self, shared_basin: S2Basin, stream: S2Stream):
         basin = shared_basin
-        config = StreamConfig(
+        config = StreamReconfiguration(
             storage_class="standard",
             retention_policy="infinite",
-            timestamping=Timestamping(
+            timestamping=TimestampingReconfiguration(
                 mode=TimestampingMode.CLIENT_REQUIRE, uncapped=True
             ),
             delete_on_empty_min_age=1800,
@@ -87,10 +89,10 @@ class TestBasinOperations:
         assert updated_config.timestamping.uncapped is True
         assert updated_config.delete_on_empty_min_age == 1800
 
-        config = StreamConfig(
+        config = StreamReconfiguration(
             storage_class="express",
             retention_policy=86400 * 90,
-            timestamping=Timestamping(
+            timestamping=TimestampingReconfiguration(
                 mode=TimestampingMode.CLIENT_PREFER, uncapped=False
             ),
             delete_on_empty_min_age=3600,
@@ -139,7 +141,7 @@ class TestBasinOperations:
                 ),
             )
 
-            assert info.status is EnsureStatus.CONFIG_UPDATED
+            assert info.status is EnsureStatus.UPDATED
             assert info.stream.name == stream_name
 
             updated_config = await shared_basin.get_stream_config(stream_name)
@@ -161,7 +163,7 @@ class TestBasinOperations:
 
             info = await shared_basin.ensure_stream(stream_name, config=config)
 
-            assert info.status is EnsureStatus.CONFIG_UNCHANGED
+            assert info.status is EnsureStatus.NOOP
             assert info.stream.name == stream_name
 
             updated_config = await shared_basin.get_stream_config(stream_name)
@@ -294,7 +296,7 @@ class TestBasinOperations:
         self, shared_basin: S2Basin, stream: S2Stream
     ):
         updated = await shared_basin.reconfigure_stream(
-            stream.name, config=StreamConfig(storage_class="standard")
+            stream.name, config=StreamReconfiguration(storage_class="standard")
         )
         assert updated.storage_class == "standard"
 
@@ -302,7 +304,7 @@ class TestBasinOperations:
         self, shared_basin: S2Basin, stream: S2Stream
     ):
         updated = await shared_basin.reconfigure_stream(
-            stream.name, config=StreamConfig(retention_policy="infinite")
+            stream.name, config=StreamReconfiguration(retention_policy="infinite")
         )
         assert updated.retention_policy == "infinite"
 
@@ -311,8 +313,10 @@ class TestBasinOperations:
     ):
         updated = await shared_basin.reconfigure_stream(
             stream.name,
-            config=StreamConfig(
-                timestamping=Timestamping(mode=TimestampingMode.CLIENT_REQUIRE)
+            config=StreamReconfiguration(
+                timestamping=TimestampingReconfiguration(
+                    mode=TimestampingMode.CLIENT_REQUIRE
+                )
             ),
         )
         assert updated.timestamping is not None
@@ -322,7 +326,7 @@ class TestBasinOperations:
         self, shared_basin: S2Basin, stream: S2Stream
     ):
         updated = await shared_basin.reconfigure_stream(
-            stream.name, config=StreamConfig(delete_on_empty_min_age=7200)
+            stream.name, config=StreamReconfiguration(delete_on_empty_min_age=7200)
         )
         assert updated.delete_on_empty_min_age == 7200
 
@@ -332,7 +336,7 @@ class TestBasinOperations:
         # Only change retention, other fields unchanged
         before = await shared_basin.get_stream_config(stream.name)
         await shared_basin.reconfigure_stream(
-            stream.name, config=StreamConfig(retention_policy=86400)
+            stream.name, config=StreamReconfiguration(retention_policy=86400)
         )
         after = await shared_basin.get_stream_config(stream.name)
         assert after.retention_policy == 86400
@@ -344,7 +348,7 @@ class TestBasinOperations:
     ):
         before = await shared_basin.get_stream_config(stream.name)
         after = await shared_basin.reconfigure_stream(
-            stream.name, config=StreamConfig()
+            stream.name, config=StreamReconfiguration()
         )
         assert after.storage_class == before.storage_class
 
@@ -503,7 +507,7 @@ class TestBasinOperations:
         await shared_basin.create_stream(name=stream_name)
         try:
             updated = await shared_basin.reconfigure_stream(
-                stream_name, config=StreamConfig(storage_class="express")
+                stream_name, config=StreamReconfiguration(storage_class="express")
             )
             assert updated.storage_class == "express"
         except ServerError:
@@ -520,7 +524,7 @@ class TestBasinOperations:
         await shared_basin.create_stream(name=stream_name)
         try:
             updated = await shared_basin.reconfigure_stream(
-                stream_name, config=StreamConfig(retention_policy=3600)
+                stream_name, config=StreamReconfiguration(retention_policy=3600)
             )
             assert updated.retention_policy == 3600
         finally:
@@ -535,7 +539,9 @@ class TestBasinOperations:
             try:
                 updated = await shared_basin.reconfigure_stream(
                     name,
-                    config=StreamConfig(timestamping=Timestamping(uncapped=uncapped)),
+                    config=StreamReconfiguration(
+                        timestamping=TimestampingReconfiguration(uncapped=uncapped)
+                    ),
                 )
                 if updated.timestamping is not None:
                     assert updated.timestamping.uncapped == uncapped
@@ -549,7 +555,7 @@ class TestBasinOperations:
         await shared_basin.create_stream(name=stream_name, config=config)
         try:
             updated = await shared_basin.reconfigure_stream(
-                stream_name, config=StreamConfig(delete_on_empty_min_age=0)
+                stream_name, config=StreamReconfiguration(delete_on_empty_min_age=0)
             )
             assert (
                 updated.delete_on_empty_min_age is None
@@ -565,7 +571,7 @@ class TestBasinOperations:
         try:
             with pytest.raises(ServerError):
                 await shared_basin.reconfigure_stream(
-                    stream_name, config=StreamConfig(retention_policy=0)
+                    stream_name, config=StreamReconfiguration(retention_policy=0)
                 )
         finally:
             await shared_basin.delete_stream(stream_name)
@@ -574,7 +580,7 @@ class TestBasinOperations:
         with pytest.raises(ServerError):
             await shared_basin.reconfigure_stream(
                 "nonexistent-stream-xyz",
-                config=StreamConfig(storage_class="standard"),
+                config=StreamReconfiguration(storage_class="standard"),
             )
 
     async def test_delete_stream_already_deleting_is_idempotent(
