@@ -11,14 +11,22 @@ import s2_sdk._generated.s2.v1.s2_pb2 as pb
 import s2_sdk._read_session as read_session_module
 from s2_sdk import (
     S2,
+    AppendRecord,
+    BatchEvent,
     Compression,
     Endpoints,
+    HeartbeatEvent,
     ProtocolError,
+    ReadRetryPolicy,
+    RecordEvent,
     Retry,
+    RetryEvent,
     SeqNum,
     ServerError,
+    StreamPosition,
     Timeout,
     TimeoutError,
+    ValidationError,
 )
 from s2_sdk._compression import compress
 from s2_sdk._s2s._protocol import Message, frame_message
@@ -73,6 +81,54 @@ async def test_cancelled_wait_keeps_the_session_and_its_partial_frame() -> None:
         record = await asyncio.wait_for(session.__anext__(), 5)
         assert record.seq_num == 0
         assert server.requests.empty()
+        await client.close()
+
+
+@pytest.mark.rule("R6b")
+async def test_cancelled_wait_stops_reading_a_message_that_arrives_in_pieces() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        frame = _frame(0)
+        request.send(frame[:4])
+        await asyncio.sleep(0.05)
+        pull.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pull
+
+        # One read was in flight when the wait was cancelled. Nothing else is
+        # read until iteration asks again.
+        for i in range(4, 8):
+            request.send(frame[i : i + 1])
+            await asyncio.sleep(0.02)
+        assert session._attempt is not None
+        assert len(session._attempt.decoder._buf) == 5
+
+        request.send(frame[8:])
+        record = await asyncio.wait_for(session.__anext__(), 5)
+        assert record.seq_num == 0
+        await client.close()
+
+
+async def test_oversized_message_length_fails_before_its_body_arrives() -> None:
+    async with MockServer() as server:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        client = S2(
+            "token",
+            endpoints=Endpoints(account=endpoint, basin=endpoint),
+            retry=Retry(max_attempts=1),
+        )
+        session = client.basin("my-basin-1").stream("s").read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        await asyncio.sleep(0.05)
+        request.send(b"\xff\xff\xff")
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(pull, 5)
         await client.close()
 
 
@@ -266,4 +322,169 @@ async def test_only_the_configured_encoding_is_accepted() -> None:
         request.send(frame)
         with pytest.raises(ProtocolError):
             await asyncio.wait_for(pull, 5)
+        await client.close()
+
+
+def _heartbeat(tail: int) -> bytes:
+    batch = pb.ReadBatch()
+    batch.tail.seq_num = tail
+    batch.tail.timestamp = 100
+    return frame_message(
+        Message(batch.SerializeToString(), terminal=False, compression=Compression.NONE)
+    )
+
+
+@pytest.mark.rule("R6d")
+async def test_next_event_yields_heartbeats_between_records_and_mixes_with_iteration() -> (
+    None
+):
+    async with MockServer() as server:
+        client = _client(server)
+        session = (
+            client.basin("my-basin-1")
+            .stream("s")
+            .read_session(start=SeqNum(0), count=3)
+        )
+        pull = asyncio.ensure_future(session.next_event())
+        request = await server.next_request()
+        request.respond(200)
+        request.send(_frame(0, tail=1) + _heartbeat(1) + _frame(1) + _frame(2))
+
+        first = await asyncio.wait_for(pull, 5)
+        assert isinstance(first, RecordEvent) and first.record.seq_num == 0
+        assert await asyncio.wait_for(session.next_event(), 5) == HeartbeatEvent(
+            StreamPosition(seq_num=1, timestamp=100)
+        )
+        assert session.is_caught_up
+        # Iteration continues from the same position.
+        assert (await asyncio.wait_for(session.__anext__(), 5)).seq_num == 1
+        last = await asyncio.wait_for(session.next_event(), 5)
+        assert isinstance(last, RecordEvent) and last.record.seq_num == 2
+        # The count limit is reached: a clean end.
+        assert await session.next_event() is None
+        await client.close()
+
+
+@pytest.mark.rule("T11")
+async def test_on_retry_is_told_of_each_retry_but_not_the_final_error() -> None:
+    events: list[RetryEvent] = []
+
+    def on_retry(event: RetryEvent) -> None:
+        events.append(event)
+        raise RuntimeError("ignored")
+
+    busy = b'{"code":"unavailable","message":"busy"}'
+    async with MockServer() as server:
+        endpoint = f"http://127.0.0.1:{server.port}"
+        client = S2(
+            "token",
+            endpoints=Endpoints(account=endpoint, basin=endpoint),
+            retry=Retry(
+                min_base_delay=timedelta(0),
+                max_base_delay=timedelta(0),
+                on_retry=on_retry,
+            ),
+        )
+        stream = client.basin("my-basin-1").stream("s")
+
+        call = asyncio.ensure_future(stream.check_tail())
+        for _ in range(3):
+            (await server.next_request()).respond(503, busy)
+        with pytest.raises(ServerError) as failure:
+            await asyncio.wait_for(call, 5)
+        assert [(e.attempt, e.max_attempts, e.operation) for e in events] == [
+            (1, 3, "S2Stream.check_tail"),
+            (2, 3, "S2Stream.check_tail"),
+        ]
+        assert (events[0].basin, events[0].stream) == ("my-basin-1", "s")
+        assert events[0].error.status == 503  # type: ignore[attr-defined]
+        assert failure.value not in [e.error for e in events]
+
+        events.clear()
+        session = stream.read_session(
+            start=SeqNum(0), retry_policy=ReadRetryPolicy.UNBOUNDED
+        )
+        pull = asyncio.ensure_future(session.__anext__())
+        (await server.next_request()).respond(503, busy)
+        request = await server.next_request()
+        request.respond(200)
+        request.send(_frame(0))
+        assert (await asyncio.wait_for(pull, 5)).seq_num == 0
+        assert [(e.attempt, e.max_attempts, e.operation) for e in events] == [
+            (1, None, "ReadSession")
+        ]
+
+        events.clear()
+        producer = stream.producer()
+        await producer.submit(AppendRecord(body=b"x"))
+        (await server.next_request()).respond(503, busy)
+        await server.next_request()
+        assert [(e.attempt, e.max_attempts, e.operation) for e in events] == [
+            (1, 3, "Producer")
+        ]
+        await client.close()
+
+    async def coroutine_callback(event: RetryEvent) -> None: ...
+
+    with pytest.raises(ValidationError):
+        S2("token", retry=Retry(on_retry=coroutine_callback))
+
+
+def _batch_frame(first: int, count: int, tail: int | None = None) -> bytes:
+    batch = pb.ReadBatch()
+    for seq_num in range(first, first + count):
+        batch.records.add(seq_num=seq_num, timestamp=100)
+    if tail is not None:
+        batch.tail.seq_num = tail
+        batch.tail.timestamp = 100
+    return frame_message(
+        Message(batch.SerializeToString(), terminal=False, compression=Compression.NONE)
+    )
+
+
+@pytest.mark.rule("R6a", "R6d", "R7", "R10")
+async def test_batch_session_yields_whole_batches_and_resumes_after_the_last_one() -> (
+    None
+):
+    async with MockServer() as server:
+        client = _client(server)
+        session = (
+            client.basin("my-basin-1")
+            .stream("s")
+            .read_batch_session(start=SeqNum(0), count=5)
+        )
+        pull = asyncio.ensure_future(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        request.send(_batch_frame(0, 2, tail=3))
+
+        batch = await asyncio.wait_for(pull, 5)
+        assert [r.seq_num for r in batch.records] == [0, 1]
+        assert batch.tail == StreamPosition(seq_num=3, timestamp=100)
+        # The position moves past the whole batch at once.
+        assert session.next_seq_num == 2
+        assert not session.is_caught_up
+
+        # A heartbeat is not a batch: only next_event() shows it.
+        tail = StreamPosition(seq_num=3, timestamp=100)
+        request.send(_batch_frame(2, 1, tail=3) + _heartbeat(3))
+        event = await asyncio.wait_for(session.next_event(), 5)
+        assert isinstance(event, BatchEvent)
+        assert [r.seq_num for r in event.batch.records] == [2]
+        assert session.is_caught_up
+        assert await asyncio.wait_for(session.next_event(), 5) == HeartbeatEvent(tail)
+
+        # The next request continues after the last whole batch, with what is
+        # left of the count.
+        pull = asyncio.ensure_future(session.__anext__())
+        server.connections[-1].abort()
+        request = await server.next_request()
+        query = _query(request)
+        assert (query["seq_num"], query["count"]) == (["3"], ["2"])
+        request.respond(200)
+        request.send(_batch_frame(3, 2))
+        assert [r.seq_num for r in (await asyncio.wait_for(pull, 5)).records] == [3, 4]
+        with pytest.raises(StopAsyncIteration):
+            await session.__anext__()
+        assert await session.next_event() is None
         await client.close()

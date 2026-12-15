@@ -125,3 +125,30 @@ async def test_backpressured_submit_snapshots_input_and_counts_only_accepted_byt
     request.send_ack(_ack(1))
     assert (await asyncio.wait_for(ticket, STEP_TIMEOUT)).start.seq_num == 1
     await session.close()
+
+
+@pytest.mark.rule("C10")
+async def test_producer_sends_a_lingering_record_as_it_was_when_submitted(
+    endpoint: tuple[S2Stream, MockServer],
+) -> None:
+    stream, server = endpoint
+    producer = stream.producer()
+    name = bytearray(b"name")
+    record = AppendRecord(b"body", [(name, b"value")], timestamp=7)  # type: ignore[list-item]
+    await producer.submit(record)
+    name[:] = b"late"
+    record.headers.append((b"more", b"late"))
+    record.body = b"late"
+    record.timestamp = 99
+
+    flush = asyncio.create_task(producer.flush())
+    request = await server.next_request()
+    request.respond(200)
+    sent = await asyncio.wait_for(request.inputs.get(), STEP_TIMEOUT)
+    assert [
+        (r.body, [(h.name, h.value) for h in r.headers], r.timestamp)
+        for r in sent.records
+    ] == [(b"body", [(b"name", b"value")], 7)]
+    request.send_ack(_ack(0))
+    await asyncio.wait_for(flush, STEP_TIMEOUT)
+    await producer.close()

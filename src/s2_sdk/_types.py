@@ -6,7 +6,15 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Generic, Iterable, Literal, NamedTuple, TypeVar
+from typing import (
+    Callable,
+    Generic,
+    Iterable,
+    Literal,
+    NamedTuple,
+    TypeAlias,
+    TypeVar,
+)
 
 from s2_sdk._exceptions import S2Error, ValidationError, fallible
 
@@ -283,6 +291,67 @@ class Timeout:
     """Timeout for establishing connections. Default is 3 seconds."""
 
 
+@dataclass(frozen=True, slots=True)
+class RetryEvent:
+    """A failed attempt that is about to be retried. Passed to :attr:`Retry.on_retry`."""
+
+    error: S2Error
+    """Why the attempt failed."""
+
+    attempt: int
+    """Number of the attempt that failed, starting at 1. A session starts over
+    at 1 once an attempt makes progress."""
+
+    max_attempts: int | None
+    """:attr:`Retry.max_attempts`, or ``None`` for a read session that retries
+    without limit."""
+
+    delay: timedelta
+    """How long the SDK waits before the next attempt."""
+
+    operation: str
+    """What is being retried, such as ``S2Stream.append`` or ``ReadSession``."""
+
+    basin: str | None = None
+    """Name of the basin involved, if any."""
+
+    stream: str | None = None
+    """Name of the stream involved, if any."""
+
+
+@dataclass(frozen=True, slots=True)
+class RecordEvent:
+    """A record, from :meth:`ReadSession.next_event`."""
+
+    record: SequencedRecord
+
+
+@dataclass(frozen=True, slots=True)
+class BatchEvent:
+    """A batch of records, from :meth:`ReadBatchSession.next_event`."""
+
+    batch: ReadBatch
+
+
+@dataclass(frozen=True, slots=True)
+class HeartbeatEvent:
+    """A heartbeat, from :meth:`ReadSession.next_event` or
+    :meth:`ReadBatchSession.next_event`.
+
+    The service sends one when a session that follows the tail has no records
+    to deliver."""
+
+    tail: StreamPosition
+    """Tail of the stream when the heartbeat was sent."""
+
+
+ReadEvent: TypeAlias = RecordEvent | HeartbeatEvent
+"""What :meth:`ReadSession.next_event` returns."""
+
+ReadBatchEvent: TypeAlias = BatchEvent | HeartbeatEvent
+"""What :meth:`ReadBatchSession.next_event` returns."""
+
+
 @dataclass(slots=True)
 class Retry:
     """Retry configuration."""
@@ -300,6 +369,16 @@ class Retry:
 
     append_retry_policy: AppendRetryPolicy = AppendRetryPolicy.ALL
     """Policy controlling when append operations are retried. Default is ``ALL``."""
+
+    on_retry: Callable[[RetryEvent], object] | None = None
+    """Called each time a failed attempt is about to be retried, before the
+    backoff delay. Use it to count retries or report that a long-lived session
+    is struggling.
+
+    It is a plain function, not a coroutine function, and runs inline on the
+    event loop, so it must not block. Its return value is ignored and an
+    exception it raises is logged at debug level and otherwise ignored. It is not
+    called for the final error of a call or session, which is raised as usual."""
 
     def _max_retries(self) -> int:
         return max(self.max_attempts - 1, 0)
@@ -458,7 +537,7 @@ class SequencedRecord:
 
 @dataclass(slots=True)
 class ReadBatch:
-    """Batch of records from a read session."""
+    """Batch of records from a read."""
 
     records: list[SequencedRecord]
     """Records that are durably sequenced on the stream."""
@@ -511,18 +590,22 @@ class CommandRecord:
 
 def _snapshot_record(record: AppendRecord) -> AppendRecord:
     """A copy of ``record`` that later changes by the caller cannot reach."""
+    headers = record.headers
     return AppendRecord(
         bytes(record.body),
-        [(bytes(name), bytes(value)) for name, value in record.headers],
+        [(bytes(name), bytes(value)) for name, value in headers] if headers else [],
         record.timestamp,
     )
 
 
 def _record_metered_bytes(record: AppendRecord | SequencedRecord) -> int:
+    headers = record.headers
+    if not headers:
+        return 8 + len(record.body)
     return (
         8
-        + 2 * len(record.headers)
-        + sum((len(name) + len(value)) for (name, value) in record.headers)
+        + 2 * len(headers)
+        + sum((len(name) + len(value)) for (name, value) in headers)
         + len(record.body)
     )
 

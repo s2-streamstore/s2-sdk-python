@@ -431,42 +431,25 @@ async def test_stream_failure_wakes_a_sender_waiting_for_window(
 async def test_abandoned_response_does_not_acknowledge_data_twice() -> None:
     async with MockServer() as server:
         client = _client(server)
-        stream = client.basin("my-basin-1").stream("s")
-        session = stream.append_session()
-        batches = 300
-        for _ in range(batches):
-            await session.submit(AppendInput([AppendRecord(b"x")]))
-        request = await server.next_request()
-        for _ in range(batches):
-            await asyncio.wait_for(request.inputs.get(), 2)
-        request.respond(200)
+        http = client.basin("my-basin-1")._client
 
-        # Every ack in one chunk, so the session closes while reading it.
-        acks = b""
-        for i in range(batches):
-            ack = pb.AppendAck()
-            for position, seq_num in (
-                (ack.start, i),
-                (ack.end, i + 1),
-                (ack.tail, i + 1),
-            ):
-                position.seq_num = seq_num
-                position.timestamp = 2**62
-            acks += frame_message(
-                Message(
-                    ack.SerializeToString(),
-                    terminal=False,
-                    compression=Compression.NONE,
-                )
-            )
-        assert client_module._ACK_THRESHOLD <= len(acks) <= 16384
-        request.send(acks)
-        await asyncio.wait_for(session.close(), 2)
+        async def serve() -> None:
+            request = await server.next_request()
+            request.respond(200)
+            request.send(b"x" * (client_module._ACK_THRESHOLD + 1024))
+
+        server_task = asyncio.create_task(serve())
+        async with http.streaming_request("GET", "/v1/streams/s/records") as response:
+            # Stop at the first chunk, before the iterator acknowledges it.
+            chunks = response.aiter_bytes()
+            await asyncio.wait_for(anext(chunks), 2)
+        await server_task
 
         (pooled,) = (pc for pcs in client._pool._hosts.values() for pc in pcs)
         assert pooled._conn._h2 is not None
         window = pooled._conn._h2._inbound_flow_control_window_manager
         acknowledged = window._bytes_processed
+        del chunks
         gc.collect()
         await asyncio.sleep(0.05)
         assert window._bytes_processed == acknowledged

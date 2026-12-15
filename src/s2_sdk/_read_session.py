@@ -7,7 +7,7 @@ import math
 from collections import deque
 from collections.abc import AsyncIterator
 from enum import Enum, auto
-from typing import Any, Self
+from typing import Any, Generic, Self, TypeVar
 
 from google.protobuf.message import DecodeError
 
@@ -24,15 +24,25 @@ from s2_sdk._exceptions import (
     normalize_exception,
 )
 from s2_sdk._mappers import read_batch_from_proto, read_params
-from s2_sdk._retrier import AdvisedReconnectLimiter, compute_backoff, requires_reconnect
+from s2_sdk._retrier import (
+    AdvisedReconnectLimiter,
+    compute_backoff,
+    notify_retry,
+    requires_reconnect,
+)
 from s2_sdk._s2s import _stream_records_path
 from s2_sdk._s2s._protocol import Message, MessageDecoder
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
+    BatchEvent,
     Compression,
+    HeartbeatEvent,
     ReadBatch,
+    ReadBatchEvent,
+    ReadEvent,
     ReadRetryPolicy,
+    RecordEvent,
     Retry,
     SeqNum,
     SequencedRecord,
@@ -92,18 +102,14 @@ class _Attempt:
         self.task: asyncio.Task[None] | None = None
 
 
-class ReadSession(AsyncIterator[SequencedRecord]):
-    """Async iterator that yields the records of a stream one at a time, in order.
+_T = TypeVar("_T")
 
-    Records are fetched only while the next one is being awaited. Cancelling that
-    wait leaves the session open, and awaiting again loses no record.
 
-    Use it as an async context manager, or call :meth:`close` explicitly to close the session.
-    The session is meant for a single consumer.
+class _ReadSessionBase(Generic[_T]):
+    """What a session that yields records and one that yields batches share:
+    everything except the unit handed to the caller."""
 
-    Caution:
-        Returned by :meth:`S2Stream.read_session`. Do not instantiate directly.
-    """
+    _name = "ReadSession"
 
     __slots__ = (
         "__weakref__",
@@ -226,17 +232,6 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         heard of, as of the latest message it received."""
         return self._caught_up
 
-    def until_caught_up(self) -> AsyncIterator[SequencedRecord]:
-        """Iterate this session's records until it is caught up.
-
-        Ends at once, without any I/O, if the session :attr:`is_caught_up`
-        already. A session limit or wait expiry can also end iteration, even
-        short of the tail. Check :attr:`is_caught_up` to tell whether the
-        observed tail was reached. If :attr:`is_open` is still true, iterating
-        the session afterwards continues with the next record.
-        """
-        return _UntilCaughtUp(self)
-
     async def close(self) -> None:
         """Close the session. Awaiting the next record then fails with
         :class:`SessionClosedError`."""
@@ -246,13 +241,27 @@ class ReadSession(AsyncIterator[SequencedRecord]):
 
     def _abort(self) -> None:
         """Close immediately, failing iteration with :class:`AbortedError`."""
-        self._settle(_State.FAILED, AbortedError("ReadSession was aborted"))
+        self._settle(_State.FAILED, AbortedError(f"{self._name} was aborted"))
 
     def __aiter__(self) -> Self:
         return self
 
-    async def __anext__(self) -> SequencedRecord:
+    async def __anext__(self) -> _T:
         return await self._pull(until_caught_up=False)
+
+    async def _next_event(self) -> _T | StreamPosition | None:
+        """The next item, the tail of a heartbeat, or ``None`` at a clean end."""
+        while True:
+            if self._buffer:
+                return self._deliver()
+            if self._state is not _State.OPEN:
+                ending = self._ending_of_iteration()
+                if isinstance(ending, StopAsyncIteration):
+                    return None
+                raise ending
+            heartbeat = await self._advance()
+            if heartbeat is not None:
+                return heartbeat
 
     async def __aenter__(self) -> Self:
         return self
@@ -261,7 +270,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         await self.close()
         return False
 
-    async def _pull(self, *, until_caught_up: bool) -> SequencedRecord:
+    async def _pull(self, *, until_caught_up: bool) -> _T:
         while True:
             if until_caught_up and self._caught_up:
                 raise StopAsyncIteration
@@ -271,15 +280,17 @@ class ReadSession(AsyncIterator[SequencedRecord]):
                 raise self._ending_of_iteration()
             await self._advance()
 
-    def _deliver(self) -> SequencedRecord:
-        record = self._buffer.popleft()
-        self._next_seq_num = record.seq_num + 1
+    def _deliver(self) -> _T:
+        """Hand over buffered records, updating the session's position."""
+        raise NotImplementedError
+
+    def _delivered(self, last: SequencedRecord) -> None:
+        self._next_seq_num = last.seq_num + 1
         self._resolved = True
         tail = self._batch_tail
         self._caught_up = tail is not None and tail.seq_num == self._next_seq_num
         if not self._buffer and self._exhausted:
             self._settle(_State.FINISHED)
-        return record
 
     @property
     def _error_scope(self) -> tuple[str | None, str | None]:
@@ -287,7 +298,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
 
     def _ending_of_iteration(self) -> BaseException:
         if self._state is _State.CLOSED:
-            return SessionClosedError("ReadSession is closed")
+            return SessionClosedError(f"{self._name} is closed")
         if self._failure is not None:
             return self._failure
         return StopAsyncIteration()
@@ -298,7 +309,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         self._state = state
         if failure is not None:
             failure._read_only = True
-            failure._in("ReadSession", self._error_scope, self._retries + 1)
+            failure._in(self._name, self._error_scope, self._retries + 1)
         self._failure = failure
         self._buffer.clear()
         self._end_attempt()
@@ -316,9 +327,11 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             self._ending.add(task)
             task.add_done_callback(self._ending.discard)
 
-    async def _advance(self) -> None:
+    async def _advance(self) -> StreamPosition | None:
         """Take one step towards the next record: returns once a batch is
-        buffered, a heartbeat was applied or the session is no longer open."""
+        buffered, a heartbeat was applied or the session is no longer open.
+
+        Returns the tail of a heartbeat that was applied."""
         loop = asyncio.get_running_loop()
         while self._state is _State.OPEN:
             self._signal.clear()
@@ -337,8 +350,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
                 message = attempt.decoder.next()
                 if message is not None:
                     attempt.deadline = None
-                    self._handle_message(message, attempt)
-                    return
+                    return self._handle_message(message, attempt)
             except S2Error as e:
                 self._attempt_failed(attempt, e)
                 continue
@@ -364,7 +376,13 @@ class ReadSession(AsyncIterator[SequencedRecord]):
                     # What already arrived is consumed before the timer counts.
                     timeout = None
             attempt.demand.set()
-            await self._wait_for_signal(timeout)
+            try:
+                await self._wait_for_signal(timeout)
+            except asyncio.CancelledError:
+                # At most the read already in flight finishes (R6b).
+                attempt.demand.clear()
+                raise
+        return None
 
     async def _wait_for_signal(self, timeout: float | None) -> bool:
         """Whether something happened before ``timeout`` elapsed."""
@@ -438,9 +456,12 @@ class ReadSession(AsyncIterator[SequencedRecord]):
                             chunk = await chunks.__anext__()
                         except StopAsyncIteration:
                             break
-                        attempt.demand.clear()
                         attempt.decoder.feed(chunk)
-                        self._signal.set()
+                        # Waking iteration for a chunk that does not complete
+                        # a message only makes it ask again.
+                        if attempt.decoder.has_message:
+                            attempt.demand.clear()
+                            self._signal.set()
                 finally:
                     await chunks.aclose()
             attempt.eof = True
@@ -450,7 +471,10 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             if not attempt.ended:
                 self._signal.set()
 
-    def _handle_message(self, message: Message, attempt: _Attempt) -> None:
+    def _handle_message(
+        self, message: Message, attempt: _Attempt
+    ) -> StreamPosition | None:
+        """Apply a batch or heartbeat. Returns the tail of a heartbeat."""
         proto = pb.ReadBatch()
         try:
             proto.ParseFromString(message.body)
@@ -501,6 +525,7 @@ class ReadSession(AsyncIterator[SequencedRecord]):
             ):
                 logger.debug("reconnecting read session on server advice")
                 self._end_attempt()
+        return None if batch.records else tail
 
     def _validate(self, batch: ReadBatch) -> None:
         records = batch.records
@@ -603,18 +628,142 @@ class ReadSession(AsyncIterator[SequencedRecord]):
         if retry_after is not None:
             backoff = max(backoff, retry_after)
         logger.debug("retrying read session: error=%s backoff=%.3fs", error, backoff)
+        if self._retry.on_retry is not None:
+            notify_retry(
+                self._retry.on_retry,
+                error,
+                self._retries + 1,
+                None if self._unbounded else self._retry.max_attempts,
+                backoff,
+                self._name,
+                self._error_scope,
+            )
+            # The callback may have closed the session.
+            if self._state is not _State.OPEN:
+                return
         self._retry_at = asyncio.get_running_loop().time() + backoff
         self._retries += 1
 
 
-class _UntilCaughtUp(AsyncIterator[SequencedRecord]):
+class ReadSession(_ReadSessionBase[SequencedRecord], AsyncIterator[SequencedRecord]):
+    """Async iterator that yields the records of a stream one at a time, in order.
+
+    Records are fetched only while the next one is being awaited. Cancelling that
+    wait leaves the session open, and awaiting again loses no record.
+
+    Use it as an async context manager, or call :meth:`close` explicitly to close the session.
+    The session is meant for a single consumer.
+
+    Caution:
+        Returned by :meth:`S2Stream.read_session`. Do not instantiate directly.
+    """
+
+    __slots__ = ()
+
+    def until_caught_up(self) -> AsyncIterator[SequencedRecord]:
+        """Iterate this session's records until it is caught up.
+
+        Ends at once, without any I/O, if the session :attr:`is_caught_up`
+        already. A session limit or wait expiry can also end iteration, even
+        short of the tail. Check :attr:`is_caught_up` to tell whether the
+        observed tail was reached. If :attr:`is_open` is still true, iterating
+        the session afterwards continues with the next record.
+        """
+        return _UntilCaughtUp(self)
+
+    async def next_event(self) -> ReadEvent | None:
+        """Wait for the next record or heartbeat, or ``None`` once the session
+        has finished.
+
+        Iterating the session hides heartbeats. Use this method to see them,
+        for example to tell a quiet stream from a stalled session. It reads from
+        the same position as iteration, so the two can be mixed without losing
+        or repeating a record. A heartbeat received while iterating is not
+        returned here later.
+
+        Raises what iteration would raise if the session failed or was closed.
+        """
+        event = await self._next_event()
+        if event is None:
+            return None
+        if isinstance(event, StreamPosition):
+            return HeartbeatEvent(event)
+        return RecordEvent(event)
+
+    async def __anext__(self) -> SequencedRecord:
+        # Runs for every record, and most are already buffered.
+        if self._buffer:
+            return self._deliver()
+        return await self._pull(until_caught_up=False)
+
+    def _deliver(self) -> SequencedRecord:
+        record = self._buffer.popleft()
+        self._delivered(record)
+        return record
+
+
+class ReadBatchSession(_ReadSessionBase[ReadBatch], AsyncIterator[ReadBatch]):
+    """Async iterator that yields the records of a stream in batches, in order.
+
+    Each batch holds the records the service sent together, and is never empty.
+    Where one batch ends and the next begins carries no meaning: it is not the
+    batches the records were appended in. Use this session in place of
+    :class:`ReadSession` to handle many records per step, for example to write
+    them to a database in one transaction.
+
+    A ``count`` or ``bytes`` limit still counts records, not batches. The
+    session's position moves a whole batch at a time: :attr:`next_seq_num` is
+    one past the last record of the last batch yielded.
+
+    Batches are fetched only while the next one is being awaited. Cancelling
+    that wait leaves the session open, and awaiting again loses no record.
+
+    Use it as an async context manager, or call :meth:`close` explicitly to close the session.
+    The session is meant for a single consumer.
+
+    Caution:
+        Returned by :meth:`S2Stream.read_batch_session`. Do not instantiate directly.
+    """
+
+    _name = "ReadBatchSession"
+
+    __slots__ = ()
+
+    def until_caught_up(self) -> AsyncIterator[ReadBatch]:
+        """Iterate this session's batches until it is caught up.
+
+        Behaves as :meth:`ReadSession.until_caught_up` does, a batch at a time.
+        """
+        return _UntilCaughtUp(self)
+
+    async def next_event(self) -> ReadBatchEvent | None:
+        """Wait for the next batch or heartbeat, or ``None`` once the session
+        has finished.
+
+        Behaves as :meth:`ReadSession.next_event` does, a batch at a time.
+        """
+        event = await self._next_event()
+        if event is None:
+            return None
+        if isinstance(event, StreamPosition):
+            return HeartbeatEvent(event)
+        return BatchEvent(event)
+
+    def _deliver(self) -> ReadBatch:
+        batch = ReadBatch(records=list(self._buffer), tail=self._batch_tail)
+        self._buffer.clear()
+        self._delivered(batch.records[-1])
+        return batch
+
+
+class _UntilCaughtUp(AsyncIterator[_T]):
     __slots__ = ("_session",)
 
-    def __init__(self, session: ReadSession) -> None:
+    def __init__(self, session: _ReadSessionBase[_T]) -> None:
         self._session = session
 
     def __aiter__(self) -> Self:
         return self
 
-    async def __anext__(self) -> SequencedRecord:
+    async def __anext__(self) -> _T:
         return await self._session._pull(until_caught_up=True)

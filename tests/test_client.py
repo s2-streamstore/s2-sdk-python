@@ -1,4 +1,5 @@
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import h2.errors
@@ -285,7 +286,7 @@ async def test_reaper_closes_every_connection_idle_past_the_timeout():
     pool = ConnectionPool(connect_timeout=5.0)
     try:
         conns = [_PooledConnection(_mock_connection()) for _ in range(3)]
-        past = asyncio.get_running_loop().time() - (IDLE_TIMEOUT + 1)
+        past = time.monotonic() - (IDLE_TIMEOUT + 1)
         for pc in conns:
             pc._idle_since = past
         pool._hosts["https://example.com"] = conns
@@ -310,7 +311,7 @@ async def test_reaper_prunes_unavailable_connections():
     try:
         dead = _PooledConnection(_mock_connection(available=False))
         live = _PooledConnection(_mock_connection())
-        live._idle_since = asyncio.get_running_loop().time()
+        live._idle_since = time.monotonic()
         pool._hosts["https://example.com"] = [dead, live]
 
         async def _sleep(_: float) -> None:
@@ -716,10 +717,23 @@ async def test_stream_reset_refused_stream_is_unprocessed(
     state = _StreamState()
     conn._streams[1] = state
 
-    conn._handle_event(h2.events.StreamReset(stream_id=1, error_code=error_code))
+    event = h2.events.StreamReset.__new__(h2.events.StreamReset)
+    event.stream_id = 1
+    event.error_code = error_code
+    event.remote_reset = True
+    conn._handle_event(event)
 
     assert isinstance(state.error, ConnectionLostError)
     assert state.error.has_no_side_effects is no_side_effects
+
+
+@pytest.mark.asyncio
+async def test_event_loop_matches_option(request: pytest.FixtureRequest):
+    loop = asyncio.get_running_loop()
+    if request.config.getoption("--event-loop") == "uvloop":
+        assert type(loop).__module__.startswith("uvloop")
+    else:
+        assert type(loop).__module__.startswith("asyncio")
 
 
 @pytest.mark.asyncio

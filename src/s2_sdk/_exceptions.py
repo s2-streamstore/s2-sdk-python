@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import json
+from contextvars import ContextVar
 from functools import wraps
 from inspect import isasyncgenfunction, iscoroutinefunction
 from typing import (
@@ -258,6 +259,9 @@ class ServerError(S2Error):
     """
 
     def __init__(self, status: int, message: str, code: str | None = None):
+        # The old order was (code, message, status_code).
+        if not isinstance(status, int) or isinstance(status, bool):
+            raise TypeError(f"status must be an int, not {type(status).__name__}")
         self.status = status
         self.code = code
         self.message = message
@@ -494,11 +498,24 @@ def _locate(e: Exception, f: Any, args: tuple[Any, ...]) -> None:
         owner = args[0] if args else None
         e._in(
             f.__qualname__.removesuffix(".__init__"),
-            getattr(owner, "_error_scope", (None, None)),
+            operation_scope(owner),
         )
 
 
-def fallible(f: _F) -> _F:
+# The innermost public call in progress and the object it was called on. The
+# object's basin and stream are looked up only when an error or retry needs
+# them, since this is set on every call.
+current_operation: ContextVar[tuple[str, Any] | None] = ContextVar(
+    "s2_sdk_operation", default=None
+)
+
+
+def operation_scope(owner: Any) -> tuple[str | None, str | None]:
+    """The basin and stream that ``owner``'s calls act on."""
+    return getattr(owner, "_error_scope", (None, None))
+
+
+def _fallible(f: _F, requests: bool) -> _F:
     @wraps(f)
     def sync_wrapper(*args, **kwargs):
         try:
@@ -516,14 +533,39 @@ def fallible(f: _F) -> _F:
 
     @wraps(f)
     async def coro_wrapper(*args, **kwargs):
+        owner = args[0] if args else None
+        token = current_operation.set((f.__qualname__, owner))
+        try:
+            return await f(*args, **kwargs)
+        except Exception as e:
+            _raise_normalized_exception(e, f, args)
+        finally:
+            current_operation.reset(token)
+
+    @wraps(f)
+    async def local_coro_wrapper(*args, **kwargs):
         try:
             return await f(*args, **kwargs)
         except Exception as e:
             _raise_normalized_exception(e, f, args)
 
     if iscoroutinefunction(f):
-        return cast(_F, coro_wrapper)
+        return cast(_F, coro_wrapper if requests else local_coro_wrapper)
     elif isasyncgenfunction(f):
         return cast(_F, async_gen_wrapper)
     else:
         return cast(_F, sync_wrapper)
+
+
+def fallible(f: _F) -> _F:
+    return _fallible(f, requests=True)
+
+
+def fallible_local(f: _F) -> _F:
+    """``fallible`` for a call that makes no request of its own.
+
+    Such a call has no retries to report, so it skips recording itself as the
+    operation in progress. That matters for a producer, which is called once
+    for every record.
+    """
+    return _fallible(f, requests=False)

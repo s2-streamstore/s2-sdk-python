@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple, Self
@@ -31,6 +31,7 @@ from s2_sdk._mappers import (
 from s2_sdk._retrier import (
     AdvisedReconnectLimiter,
     compute_backoff,
+    notify_retry,
     requires_reconnect,
 )
 from s2_sdk._s2s import _stream_records_path
@@ -114,7 +115,7 @@ class _Batch:
 
 
 class _Attempt:
-    __slots__ = ("advised", "ended", "progress", "retired")
+    __slots__ = ("advised", "ended", "progress", "reader", "retired")
 
     def __init__(self) -> None:
         # Ended: nothing more is sent on this request.
@@ -124,6 +125,8 @@ class _Attempt:
         # Received at least one ack.
         self.progress = False
         self.retired = False
+        # The task that handles this request's acks.
+        self.reader: asyncio.Task[None] | None = None
 
 
 class AppendSession:
@@ -167,6 +170,7 @@ class AppendSession:
         "_state",
         "_stream_config",
         "_stream_name",
+        "_turn_due",
         "_waiters",
     )
 
@@ -210,6 +214,8 @@ class AppendSession:
         self._reconnect_limiter = AdvisedReconnectLimiter()
         self._send_wake = asyncio.Event()
         self._read_wake: asyncio.Future[None] | None = None
+        # A producer batch was queued since submitters last let the event loop run.
+        self._turn_due = False
         self._oldest_since = 0.0
         self._idle_since = 0.0
 
@@ -330,21 +336,45 @@ class AppendSession:
 
     def _record_acceptance(self, nbytes: int) -> None:
         state = self._state
-        self._state = state._replace(
-            unacked_bytes=state.unacked_bytes + nbytes, unacked=state.unacked + 1
+        # Runs for every record of a producer, where _replace() is too slow.
+        self._state = _State(
+            state.status,
+            state.failure,
+            state.unacked_bytes + nbytes,
+            state.unacked + 1,
+            state.acked,
+            state.last_ack,
         )
+
+    def _wake_reader(self) -> None:
+        """Make the running attempt work out its deadline again."""
+        if self._read_wake is not None and not self._read_wake.done():
+            self._read_wake.set_result(None)
+
+    def _reserve_now(self, nbytes: int) -> bool:
+        """Take ``nbytes`` of capacity if that needs no wait."""
+        if (
+            self._waiters
+            or self._turn_due
+            or self._capacity_used + nbytes > self._max_unacked_bytes
+        ):
+            return False
+        self._capacity_used += nbytes
+        return True
 
     async def _reserve(self, nbytes: int) -> None:
         """Take ``nbytes`` of capacity, waiting in FIFO order for it."""
-        if (
-            not self._waiters
-            and self._capacity_used + nbytes <= self._max_unacked_bytes
-        ):
-            self._capacity_used += nbytes
+        if self._reserve_now(nbytes):
             return
-        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
         waiter = (fut, nbytes)
         self._waiters.append(waiter)
+        if self._turn_due:
+            # A caller that submits in a loop would otherwise run until the
+            # capacity is used up before any batch is sent or acknowledged.
+            self._turn_due = False
+            loop.call_soon(self._grant)
         try:
             await fut
         except asyncio.CancelledError:
@@ -394,12 +424,14 @@ class AppendSession:
         """Queue a batch whose capacity is already reserved."""
         batch = _Batch(encoded, num_records, nbytes, match_seq_num, on_settle)
         self._pending.append(batch)
+        # Only for a producer: its batches are small, and a session caller
+        # that queues several batches before one is sent gets fewer writes.
+        self._turn_due = on_settle is not None
         if self._owner is None:
             self._record_acceptance(nbytes)
         if len(self._pending) == 1:
             self._oldest_since = asyncio.get_running_loop().time()
-            if self._read_wake is not None and not self._read_wake.done():
-                self._read_wake.set_result(None)
+            self._wake_reader()
         if self._driver is None:
             self._driver = asyncio.get_running_loop().create_task(self._run())
         else:
@@ -441,7 +473,10 @@ class AppendSession:
         self._fail_waiters()
         self._done.set_result(None)
         driver = self._driver
-        if driver is not None and driver is not asyncio.current_task():
+        if driver is not None and asyncio.current_task() not in (
+            driver,
+            self._attempt.reader,
+        ):
             driver.cancel()
 
     def _fail(self, error: S2Error) -> None:
@@ -521,6 +556,19 @@ class AppendSession:
             backoff,
             self._retry._max_retries() - self._retries - 1,
         )
+        if self._retry.on_retry is not None:
+            notify_retry(
+                self._retry.on_retry,
+                error,
+                self._retries + 1,
+                self._retry.max_attempts,
+                backoff,
+                self._name,
+                self._error_scope,
+            )
+            # The callback may have aborted the session.
+            if self._state.ended:
+                return False
         await asyncio.sleep(backoff)
         self._retries += 1
         return True
@@ -552,43 +600,54 @@ class AppendSession:
 
             started = loop.time()
             messages = read_messages(response.aiter_bytes(), self._compression)
-            next_message: asyncio.Task[Message | None] | None = None
+
+            async def read_acks() -> None:
+                async for message in messages:
+                    self._handle_ack(message, attempt, response)
+                    if self._state.ended or (attempt.advised and self._sent == 0):
+                        return
+                    if not self._pending:
+                        # The idle deadline can be sooner than the timer set
+                        # for the ack deadline.
+                        self._wake_reader()
+                raise ConnectionLostError("Append session response ended")
+
+            def deadline() -> float:
+                if self._pending:
+                    return max(self._oldest_since, started) + ack_timeout
+                return max(self._idle_since, started) + _IDLE_TIMEOUT
+
+            # One task reads every ack: a task and a timed wait per ack cost
+            # more than handling the ack.
+            reader = attempt.reader = loop.create_task(read_acks())
             try:
                 while not self._state.ended:
                     if attempt.advised and self._sent == 0:
                         logger.debug("reconnecting append session on server advice")
                         return
-                    if self._pending:
-                        deadline = max(self._oldest_since, started) + ack_timeout
-                    else:
-                        deadline = max(self._idle_since, started) + _IDLE_TIMEOUT
-                    if next_message is None:
-                        next_message = loop.create_task(_next_message(messages))
                     wake = self._read_wake = loop.create_future()
                     try:
                         await asyncio.wait(
-                            (next_message, wake),
-                            timeout=max(0.0, deadline - loop.time()),
+                            (reader, wake),
+                            timeout=max(0.0, deadline() - loop.time()),
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                     finally:
                         self._read_wake = None
-                    if next_message.done():
-                        message = next_message.result()
-                        next_message = None
-                        if message is None:
-                            raise ConnectionLostError("Append session response ended")
-                        self._handle_ack(message, attempt, response)
-                    elif not wake.done():
+                    if reader.done():
+                        reader.result()
+                    elif not wake.done() and loop.time() >= deadline():
+                        # Acks move the deadline later without resetting the
+                        # timer, so it is checked again when the timer fires.
                         if self._pending:
                             response.retire_connection()
                             raise TimeoutError("Append session ack timeout")
                         return
             finally:
                 attempt.ended = True
-                if next_message is not None:
-                    next_message.cancel()
-                    await asyncio.gather(next_message, return_exceptions=True)
+                if not reader.done():
+                    reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
 
     def _handle_ack(
         self, message: Message, attempt: _Attempt, response: StreamingResponse
@@ -666,12 +725,11 @@ class BatchSubmitTicket:
         return asyncio.shield(self._ack_fut).__await__()
 
 
-async def _next_message(messages: AsyncIterator[Message]) -> Message | None:
-    return await anext(messages, None)
-
-
 def _encode_input(inp: AppendInput, compression: Compression) -> bytes:
-    proto = append_input_to_proto(inp)
+    return _encode_proto(append_input_to_proto(inp), compression)
+
+
+def _encode_proto(proto: pb.AppendInput, compression: Compression) -> bytes:
     body = proto.SerializeToString()
     body, compression = maybe_compress(body, compression)
     return frame_message(Message(body, terminal=False, compression=compression))
