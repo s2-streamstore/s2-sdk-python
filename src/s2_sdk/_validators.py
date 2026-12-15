@@ -11,6 +11,7 @@ from s2_sdk._types import (
     AppendInput,
     AppendRetryPolicy,
     Compression,
+    Endpoints,
     ReadRetryPolicy,
     Retry,
     Timeout,
@@ -78,7 +79,18 @@ def validate_max_unacked(
         )
 
 
+def validate_endpoints(endpoints: Endpoints) -> None:
+    if not isinstance(endpoints, Endpoints):
+        raise ValidationError(
+            f"endpoints must be an Endpoints, got {type(endpoints).__name__}"
+        )
+
+
 def validate_timeout(timeout: Timeout) -> None:
+    if not isinstance(timeout, Timeout):
+        raise ValidationError(
+            f"timeout must be a Timeout, got {type(timeout).__name__}"
+        )
     _check_duration("Timeout.request", timeout.request, positive=True)
     _check_duration("Timeout.connection", timeout.connection, positive=True)
 
@@ -98,6 +110,8 @@ def validate_read_retry_policy(retry_policy: object) -> None:
 
 
 def validate_retry(retry: Retry) -> None:
+    if not isinstance(retry, Retry):
+        raise ValidationError(f"retry must be a Retry, got {type(retry).__name__}")
     _check_int("Retry.max_attempts", retry.max_attempts, lo=1)
     _check_duration("Retry.min_base_delay", retry.min_base_delay)
     _check_duration("Retry.max_base_delay", retry.max_base_delay)

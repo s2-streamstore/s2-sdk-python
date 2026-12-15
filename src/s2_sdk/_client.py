@@ -1123,6 +1123,7 @@ class Connection:
                 alpn = ssl_object.selected_alpn_protocol()
                 if alpn != "h2":
                     self._writer.close()
+                    self._abort_socket()
                     raise ConnectError(
                         f"ALPN negotiation failed: expected 'h2', got {alpn!r}"
                     )
@@ -1492,6 +1493,7 @@ class Connection:
                             self._abort_socket()
                         else:
                             self._writer.close()
+                            self._abort_socket()
                     else:
                         self._writer.close()
                         await asyncio.wait_for(

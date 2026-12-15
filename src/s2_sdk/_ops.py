@@ -70,6 +70,7 @@ from s2_sdk._validators import (
     validate_append_input_and_meter,
     validate_basin,
     validate_compression,
+    validate_endpoints,
     validate_location,
     validate_max_unacked,
     validate_read_retry_policy,
@@ -136,6 +137,7 @@ class S2:
         if retry is None:
             retry = Retry()
         validate_access_token(access_token)
+        validate_endpoints(endpoints)
         validate_timeout(timeout)
         validate_retry(retry)
         validate_compression(compression)
@@ -1085,6 +1087,8 @@ class S2Basin:
         retry: Retry,
         compression: Compression,
     ) -> None:
+        validate_retry(retry)
+        validate_compression(compression)
         self._name = name
         self._client = client
         self._retry = retry
@@ -1696,8 +1700,8 @@ class S2Stream:
         """
         if batching is None:
             batching = types.Batching()
-        batching = replace(batching)
         validate_batching(batching)
+        batching = replace(batching)
         validate_max_unacked(
             max_unacked_bytes,
             2 * batching.max_batch_bytes,

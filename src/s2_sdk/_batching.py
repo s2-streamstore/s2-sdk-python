@@ -170,6 +170,7 @@ class BatchAccumulator:
                 batch, or would be matched to a sequence number beyond the
                 maximum. The buffered batch is left as it was.
         """
+        validate_record_shape(record)
         record = _snapshot_record(record)
         nbytes = validate_record(record, self._max_bytes)
         if self._records and (
@@ -309,6 +310,10 @@ class Batcher(AsyncIterator[AppendInput]):
             batching=batching, match_seq_num=match_seq_num, fencing_token=fencing_token
         )
         self._linger = batching.linger.total_seconds()
+        if not hasattr(records, "__aiter__"):
+            raise ValidationError(
+                f"records must be an AsyncIterable, got {type(records).__name__}"
+            )
         self._records = records.__aiter__()
         # The read of the next record, kept across calls when linger cuts it short.
         self._next: asyncio.Task[AppendRecord] | None = None

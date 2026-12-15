@@ -145,3 +145,68 @@ async def test_wrong_typed_configs_and_inputs_raise_validation_error():
             with pytest.raises(ValidationError) as exc:
                 await coro
             assert exc.value.has_no_side_effects is True
+
+
+async def test_wrong_typed_client_and_handle_options_raise_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from datetime import timedelta
+
+    from s2_sdk import (
+        S2,
+        BasinConfig,
+        BatchAccumulator,
+        Batcher,
+        Endpoints,
+        Retry,
+        Timeout,
+    )
+
+    monkeypatch.setenv("S2_ACCESS_TOKEN", "token")
+    monkeypatch.delenv("S2_ACCOUNT_ENDPOINT", raising=False)
+    monkeypatch.delenv("S2_BASIN_ENDPOINT", raising=False)
+
+    bad_ctors = [
+        lambda: S2("token", endpoints="https://a.s2.dev"),  # type: ignore[arg-type]
+        lambda: S2("token", endpoints=Timeout()),  # type: ignore[arg-type]
+        lambda: S2("token", timeout=timedelta(seconds=5)),  # type: ignore[arg-type]
+        lambda: S2("token", timeout=Retry()),  # type: ignore[arg-type]
+        lambda: S2("token", retry=timedelta(seconds=1)),  # type: ignore[arg-type]
+        lambda: S2("token", retry=Timeout()),  # type: ignore[arg-type]
+        lambda: S2("token", compression="zstd"),  # type: ignore[arg-type]
+        lambda: S2.from_env(timeout=timedelta(seconds=5)),  # type: ignore[arg-type]
+        lambda: S2.from_env(retry=timedelta(seconds=1)),  # type: ignore[arg-type]
+        lambda: Endpoints(account=123, basin="https://{basin}.b.s2.dev"),  # type: ignore[arg-type]
+        lambda: Endpoints.single(123),  # type: ignore[arg-type]
+        lambda: BatchAccumulator(batching="bad"),  # type: ignore[arg-type]
+        lambda: BatchAccumulator(batching=Retry()),  # type: ignore[arg-type]
+        lambda: BatchAccumulator().push("not-a-record"),  # type: ignore[arg-type]
+        lambda: Batcher(123),  # type: ignore[arg-type]
+    ]
+    for fn in bad_ctors:
+        with pytest.raises(ValidationError) as exc:
+            fn()
+        assert exc.value.has_no_side_effects is True
+
+    async with S2("token") as s2:
+        basin = s2.basin("my-basin-1")
+        stream = basin.stream("my-stream")
+
+        bad_derived = [
+            lambda: s2.with_access_token(123),  # type: ignore[arg-type]
+            lambda: s2.with_retry(max_attempts="3"),  # type: ignore[arg-type]
+            lambda: s2.with_retry(min_base_delay=1),  # type: ignore[arg-type]
+            lambda: s2.with_retry(append_retry_policy="all"),  # type: ignore[arg-type]
+            lambda: basin.with_retry(max_attempts="3"),  # type: ignore[arg-type]
+            lambda: basin.stream("my-stream", stream_config=BasinConfig()),  # type: ignore[arg-type]
+            lambda: basin.stream("my-stream", encryption_key=123),  # type: ignore[arg-type]
+            lambda: stream.with_retry(max_attempts="3"),  # type: ignore[arg-type]
+            lambda: stream.with_stream_config(BasinConfig()),  # type: ignore[arg-type]
+            lambda: stream.with_encryption_key(123),  # type: ignore[arg-type]
+            lambda: stream.producer(batching="bad"),  # type: ignore[arg-type]
+            lambda: stream.producer(batching=Retry()),  # type: ignore[arg-type]
+        ]
+        for fn in bad_derived:
+            with pytest.raises(ValidationError) as exc:
+                fn()
+            assert exc.value.has_no_side_effects is True

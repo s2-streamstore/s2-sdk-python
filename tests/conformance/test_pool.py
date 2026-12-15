@@ -2,6 +2,8 @@ import asyncio
 import gc
 import gzip
 import json
+import pathlib
+import warnings
 from datetime import timedelta
 
 import h2.connection
@@ -17,6 +19,7 @@ from s2_sdk import (
     AppendInput,
     AppendRecord,
     Compression,
+    ConnectError,
     ConnectionLostError,
     Endpoints,
     ProtocolError,
@@ -28,7 +31,11 @@ from s2_sdk import (
     TimeoutError,
 )
 from s2_sdk._s2s._protocol import Message, frame_message
-from tests.conformance._mock_server import MockRequest, MockServer
+from tests.conformance._mock_server import (
+    MockRequest,
+    MockServer,
+    make_localhost_tls_contexts,
+)
 
 
 @pytest.mark.rule("C13b")
@@ -973,3 +980,100 @@ async def test_retire_gives_each_pending_stream_its_own_error() -> None:
     assert isinstance(s1.error, ConnectionLostError)
     assert isinstance(s2.error, ConnectionLostError)
     assert s1.error is not s2.error
+
+
+@pytest.mark.rule("C12")
+async def test_tls_close_closes_socket_without_waiting_for_peer_close_notify(
+    tmp_path: pathlib.Path,
+) -> None:
+    srv_ctx, cli_ctx = make_localhost_tls_contexts(tmp_path)
+    async with MockServer(ssl_context=srv_ctx) as server:
+        client = S2(
+            "test-token",
+            endpoints=Endpoints.single(f"https://127.0.0.1:{server.port}"),
+            retry=Retry(max_attempts=1),
+        )
+        client._pool._ssl_context = cli_ctx
+
+        call = asyncio.create_task(client.list_basins())
+        req = await server.next_request()
+        req.respond(
+            200,
+            b'{"basins":[],"has_more":false}',
+            headers={"content-type": "application/json"},
+        )
+        page = await asyncio.wait_for(call, 2)
+        assert page.items == []
+
+        conns = [pc._conn for clist in client._pool._hosts.values() for pc in clist]
+        assert len(conns) == 1
+        writer = conns[0]._writer
+        assert writer is not None
+        transport = writer.transport
+        raw_sock = writer.get_extra_info("socket")
+        assert raw_sock is not None
+
+        # Pause the server so it never replies with TLS close_notify.
+        assert req.conn.transport is not None
+        req.conn.transport.pause_reading()
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await client.close()
+        assert loop.time() - started < 0.5
+
+        await asyncio.sleep(0)
+        assert transport.is_closing()
+        assert raw_sock.fileno() == -1
+
+
+@pytest.mark.rule("C12")
+def test_tls_close_emits_no_resource_warnings_on_loop_exit(
+    tmp_path: pathlib.Path,
+) -> None:
+    srv_ctx, cli_ctx = make_localhost_tls_contexts(tmp_path)
+
+    async def run() -> None:
+        async with MockServer(ssl_context=srv_ctx) as server:
+            client = S2(
+                "test-token",
+                endpoints=Endpoints.single(f"https://127.0.0.1:{server.port}"),
+                retry=Retry(max_attempts=1),
+            )
+            client._pool._ssl_context = cli_ctx
+
+            call = asyncio.create_task(client.list_basins())
+            req = await server.next_request()
+            req.respond(
+                200,
+                b'{"basins":[],"has_more":false}',
+                headers={"content-type": "application/json"},
+            )
+            await asyncio.wait_for(call, 2)
+            assert req.conn.transport is not None
+            req.conn.transport.pause_reading()
+            await client.close()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        asyncio.run(run())
+        gc.collect()
+
+    resource_warnings = [
+        str(w.message) for w in caught if issubclass(w.category, ResourceWarning)
+    ]
+    assert resource_warnings == []
+
+
+async def test_tls_alpn_failure_closes_socket(tmp_path: pathlib.Path) -> None:
+    srv_ctx, cli_ctx = make_localhost_tls_contexts(tmp_path, server_alpn=["http/1.1"])
+    async with MockServer(ssl_context=srv_ctx) as server:
+        conn = client_module.Connection("127.0.0.1", server.port, cli_ctx, 2.0)
+        with pytest.raises(ConnectError, match="ALPN"):
+            await conn.connect()
+        assert conn._writer is not None
+        raw_sock = conn._writer.get_extra_info("socket")
+        await asyncio.sleep(0)
+        assert conn._writer.transport.is_closing()
+        if raw_sock is not None:
+            assert raw_sock.fileno() == -1
