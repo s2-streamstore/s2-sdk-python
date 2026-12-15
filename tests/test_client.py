@@ -922,13 +922,18 @@ async def test_recv_loop_processes_events_while_sender_blocked_in_drain():
 
 
 @pytest.mark.asyncio
-async def test_recv_loop_aborts_when_automatic_replies_exceed_write_buffer_cap():
-    """A peer flooding PING frames without reading ACKs must hit the write-buffer
-    cap and have its connection aborted rather than growing memory unboundedly."""
+async def test_recv_loop_aborts_when_automatic_replies_exceed_write_buffer_cap(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A peer flooding PING frames without reading ACKs must hit the automatic
+    reply cap and have its connection aborted rather than exhausting memory."""
     import h2.config
     import h2.connection
 
-    from s2_sdk._client import _MAX_WRITE_BUFFER_BYTES, _H2Connection
+    import s2_sdk._client as client_module
+    from s2_sdk._client import _H2Connection
+
+    monkeypatch.setattr(client_module, "_MAX_AUTO_REPLY_BUFFER_BYTES", 64)
 
     server_h2 = h2.connection.H2Connection(
         h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
@@ -948,9 +953,15 @@ async def test_recv_loop_aborts_when_automatic_replies_exceed_write_buffer_cap()
     client_h2.receive_data(server_h2.data_to_send())
     server_h2.receive_data(client_h2.data_to_send())
 
+    buffered = 0
     writer = MagicMock()
-    # Pretend the transport buffer is already at the cap so the next PING ACK trips it.
-    writer.transport.get_write_buffer_size.return_value = _MAX_WRITE_BUFFER_BYTES
+    writer.transport.get_write_buffer_size.side_effect = lambda: buffered
+
+    def _record_write(data: bytes) -> None:
+        nonlocal buffered
+        buffered += len(data)
+
+    writer.write.side_effect = _record_write
 
     reader = asyncio.StreamReader()
     conn = _connection()
@@ -962,14 +973,85 @@ async def test_recv_loop_aborts_when_automatic_replies_exceed_write_buffer_cap()
     conn._streams[1] = state
 
     recv_task = asyncio.create_task(conn._recv_loop())
-    server_h2.ping(b"12345678")
-    reader.feed_data(server_h2.data_to_send())
+    # Each PING ACK is 17 bytes; 3 fit (51 B <= 64 B), the 4th (68 B > 64 B) aborts.
+    for i in range(4):
+        server_h2.ping(f"ping{i:04d}".encode())
+        reader.feed_data(server_h2.data_to_send())
+        await asyncio.sleep(0)
 
     await asyncio.wait_for(recv_task, timeout=2.0)
 
     assert conn._send_dead is True
     assert conn._recv_dead is True
+    assert buffered == 51
     writer.transport.abort.assert_called_once()
-    writer.write.assert_not_called()
     assert isinstance(state.error, ConnectionLostError)
     assert "Write buffer limit exceeded" in str(state.error)
+
+
+@pytest.mark.asyncio
+async def test_recv_loop_allows_server_pings_during_slow_uploads(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Large queued application uploads must not count against the automatic
+    reply cap, and drained replies must be reclaimed even when the upload
+    buffer stays non-empty."""
+    import h2.config
+    import h2.connection
+
+    import s2_sdk._client as client_module
+    from s2_sdk._client import _H2Connection
+
+    monkeypatch.setattr(client_module, "_MAX_AUTO_REPLY_BUFFER_BYTES", 64)
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    # Simulate 2 MiB of queued application upload data sitting in the transport.
+    upload_backlog = 2 * 1024 * 1024
+    writer = MagicMock()
+    writer.transport.get_write_buffer_size.side_effect = lambda: upload_backlog
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+    conn._bytes_written = upload_backlog
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    try:
+        # Send 6 server PINGs (102 bytes > 64-byte cap) while the 2 MiB upload
+        # buffer stays full, advancing _bytes_written between PINGs to simulate
+        # steady draining of older queued bytes.
+        for i in range(6):
+            server_h2.ping(f"ping{i:04d}".encode())
+            reader.feed_data(server_h2.data_to_send())
+            await asyncio.sleep(0)
+            # Simulate 2 MiB more application bytes written while buffer stayed
+            # constant at 2 MiB (meaning the earlier PING ACK drained out).
+            conn._bytes_written += upload_backlog
+
+        assert conn._send_dead is False
+        assert conn._recv_dead is False
+        writer.transport.abort.assert_not_called()
+        assert writer.write.call_count == 6
+    finally:
+        conn._closed = True
+        reader.feed_eof()
+        await asyncio.wait_for(recv_task, timeout=2.0)

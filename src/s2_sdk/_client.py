@@ -9,6 +9,7 @@ import os
 import ssl
 import time
 import weakref
+from collections import deque
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -50,7 +51,7 @@ KEEPALIVE_INTERVAL = 20.0
 KEEPALIVE_TIMEOUT = 10.0
 REAPER_INTERVAL = 30.0
 _MAX_BYTES_BETWEEN_DRAINS = 65536  # 64 KiB (TODO: revisit)
-_MAX_WRITE_BUFFER_BYTES = 1024 * 1024  # 1 MiB cap for non-blocking protocol replies
+_MAX_AUTO_REPLY_BUFFER_BYTES = 256 * 1024  # 256 KiB cap for unsent protocol replies
 _READ_SIZE = 256 * 1024
 _INITIAL_WINDOW_SIZE = 10 * 1024 * 1024  # 10 MiB — stream-level flow control window
 _CONNECTION_WINDOW_SIZE = 2**31 - 1
@@ -882,6 +883,9 @@ class Connection:
         "_send_dead",
         "_settings_received",
         "_bytes_since_drain",
+        "_bytes_written",
+        "_auto_reply_queue",
+        "_auto_reply_bytes",
         "_last_recv",
         "_ping_deadline",
     )
@@ -911,6 +915,10 @@ class Connection:
         self._send_dead = False
         self._settings_received = asyncio.Event()
         self._bytes_since_drain = 0
+        self._bytes_written = 0
+        # Unsent automatic protocol replies: (end_byte_offset, nbytes).
+        self._auto_reply_queue: deque[tuple[int, int]] = deque()
+        self._auto_reply_bytes = 0
         self._last_recv = 0.0
         # Set while a keep-alive PING awaits its acknowledgment.
         self._ping_deadline: float | None = None
@@ -1245,7 +1253,7 @@ class Connection:
             except Exception:
                 pass
 
-    def _write_pending(self, *, max_buffer: int | None = None) -> bool:
+    def _write_pending(self, *, max_auto_reply_buffer: int | None = None) -> bool:
         """Write queued h2 frames to the transport without awaiting drain."""
         assert self._h2 is not None
         assert self._writer is not None
@@ -1254,9 +1262,16 @@ class Connection:
             return False
         if self._send_dead:
             raise ConnectionLostError("Connection is closed")
-        if max_buffer is not None:
-            transport = self._writer.transport
-            if transport.get_write_buffer_size() + len(data) > max_buffer:
+        transport = self._writer.transport
+        if max_auto_reply_buffer is not None:
+            drained_through = self._bytes_written - transport.get_write_buffer_size()
+            while (
+                self._auto_reply_queue
+                and self._auto_reply_queue[0][0] <= drained_through
+            ):
+                _, nbytes = self._auto_reply_queue.popleft()
+                self._auto_reply_bytes -= nbytes
+            if self._auto_reply_bytes + len(data) > max_auto_reply_buffer:
                 self._send_dead = True
                 transport.abort()
                 raise ConnectionLostError("Write buffer limit exceeded")
@@ -1265,7 +1280,12 @@ class Connection:
         except OSError as e:
             self._send_dead = True
             raise ConnectionLostError(str(e)) from e
-        self._bytes_since_drain += len(data)
+        n = len(data)
+        self._bytes_since_drain += n
+        self._bytes_written += n
+        if max_auto_reply_buffer is not None and transport.get_write_buffer_size() > 0:
+            self._auto_reply_queue.append((self._bytes_written, n))
+            self._auto_reply_bytes += n
         return True
 
     async def _flush(self, *, force: bool = False) -> None:
@@ -1305,9 +1325,10 @@ class Connection:
                     self._handle_event(event)
                 # Flush protocol-level frames (e.g. SETTINGS/PING ACKs) without
                 # awaiting drain(), so a full send buffer cannot stall reads,
-                # while capping queued output so a peer flooding control frames
-                # without reading replies cannot exhaust memory.
-                self._write_pending(max_buffer=_MAX_WRITE_BUFFER_BYTES)
+                # while capping unsent automatic replies separately from
+                # application writes so slow uploads cannot trigger a false abort
+                # and a peer flooding control frames cannot exhaust memory.
+                self._write_pending(max_auto_reply_buffer=_MAX_AUTO_REPLY_BUFFER_BYTES)
         except Exception as e:
             if not self._closed:
                 err = (
