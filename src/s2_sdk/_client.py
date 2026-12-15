@@ -1313,6 +1313,10 @@ class Connection:
 
     async def ack_data(self, stream_id: int, nbytes: int) -> None:
         assert self._h2 is not None
+        # A dead connection has no window to refill, and the data already
+        # buffered from it is still delivered.
+        if self.is_dead:
+            return
         self._h2.acknowledge_received_data(nbytes, stream_id)
         await self._flush()
 

@@ -693,3 +693,33 @@ async def test_idle_connection_ended_by_the_peer_is_closed() -> None:
                 await asyncio.sleep(0.01)
         assert transport.is_closing()
         await client.close()
+
+
+async def test_response_complete_before_the_peer_ends_the_connection_is_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ack_data = client_module.Connection.ack_data
+
+    async def ack_after_the_peer_ended(
+        conn: client_module.Connection, stream_id: int, nbytes: int
+    ) -> None:
+        while not conn._recv_dead:
+            await asyncio.sleep(0.01)
+        await ack_data(conn, stream_id, nbytes)
+
+    monkeypatch.setattr(client_module.Connection, "ack_data", ack_after_the_peer_ended)
+    async with MockServer() as server:
+        client = _client(server)
+        tail = asyncio.create_task(client.basin("my-basin-1").stream("s").check_tail())
+        request = await server.next_request()
+        # Large enough that the client acknowledges flow-control bytes as it reads.
+        body = _TAIL + b" " * (3 * client_module._ACK_THRESHOLD)
+        request.respond(200)
+        for start in range(0, len(body), 8192):
+            chunk = body[start : start + 8192]
+            request.send(chunk, end=start + 8192 >= len(body))
+        assert request.conn.transport is not None
+        request.conn.transport.write_eof()
+
+        assert (await asyncio.wait_for(tail, 2)).seq_num == 0
+        await client.close()
