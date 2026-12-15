@@ -1,6 +1,9 @@
+import asyncio
+import importlib
 import os
 import uuid
-from typing import AsyncGenerator, Final
+from collections.abc import AsyncGenerator, Callable
+from typing import Final, cast
 
 import pytest
 import pytest_asyncio
@@ -21,6 +24,27 @@ def pytest_addoption(parser):
         choices=["none", "zstd", "gzip"],
         help="Compression codec for E2E tests",
     )
+    parser.addoption(
+        "--event-loop",
+        action="store",
+        default="asyncio",
+        choices=["asyncio", "uvloop"],
+        help="Asyncio event loop implementation to run tests under",
+    )
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_asyncio_loop_factories(
+    config: pytest.Config,
+) -> dict[str, Callable[[], asyncio.AbstractEventLoop]]:
+    if config.getoption("--event-loop") == "uvloop":
+        uvloop = importlib.import_module("uvloop")
+        return {
+            "uvloop": cast(
+                Callable[[], asyncio.AbstractEventLoop], uvloop.new_event_loop
+            )
+        }
+    return {"asyncio": asyncio.new_event_loop}
 
 
 @pytest.fixture(scope="session")

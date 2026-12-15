@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: true
       - name: Install uv
         uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
         with:
@@ -29,6 +31,95 @@ jobs:
         working-directory: ./docs
         run: |
           make html
+
+  unit-test-matrix:
+    name: Unit tests (${{ matrix.os }}, py${{ matrix.python-version }}, ${{ matrix.event-loop }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+            event-loop: asyncio
+          - os: ubuntu-latest
+            python-version: "3.13"
+            event-loop: asyncio
+          - os: ubuntu-latest
+            python-version: "3.14"
+            event-loop: asyncio
+          - os: ubuntu-latest
+            python-version: "3.11"
+            event-loop: uvloop
+          - os: ubuntu-latest
+            python-version: "3.14"
+            event-loop: uvloop
+          - os: macos-latest
+            python-version: "3.11"
+            event-loop: asyncio
+          - os: macos-latest
+            python-version: "3.14"
+            event-loop: asyncio
+          - os: macos-latest
+            python-version: "3.14"
+            event-loop: uvloop
+          - os: windows-latest
+            python-version: "3.11"
+            event-loop: asyncio
+          - os: windows-latest
+            python-version: "3.14"
+            event-loop: asyncio
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: true
+      - name: Install uv
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Run unit tests (asyncio)
+        if: matrix.event-loop == 'asyncio'
+        run: uv run --python ${{ matrix.python-version }} --isolated --no-dev --group test --locked pytest tests/ --event-loop=asyncio -v -m "not (account or basin or stream or metrics or correctness)"
+      - name: Run unit tests (uvloop)
+        if: matrix.event-loop == 'uvloop'
+        run: uv run --python ${{ matrix.python-version }} --isolated --no-dev --group test --locked --with uvloop pytest tests/ --event-loop=uvloop -v -m "not (account or basin or stream or metrics or correctness)"
+
+  packaging-and-compat:
+    name: Packaging & minimum dependency bounds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          submodules: true
+      - name: Install uv
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Unit tests with minimum supported runtime dependencies
+        run: |
+          uv run --isolated --no-project --resolution lowest-direct \
+            --with . --with 'pytest>=9.0' --with 'pytest-asyncio>=1.4' --with 'pytest-timeout>=2.3' \
+            pytest tests/ -v -m 'not (account or basin or stream or metrics or correctness)'
+      - name: Build wheel and run unit tests against installed wheel
+        run: |
+          uv build --wheel
+          WHEEL="$(ls dist/s2_sdk-*.whl)"
+          uv run --isolated --no-project \
+            --with "$WHEEL" --with 'pytest>=9.0' --with 'pytest-asyncio>=1.4' --with 'pytest-timeout>=2.3' \
+            python -c '
+          from pathlib import Path
+          import s2_sdk
+          pkg_dir = Path(s2_sdk.__file__).resolve().parent
+          assert "site-packages" in pkg_dir.parts, f"expected wheel install, got {pkg_dir}"
+          assert (pkg_dir / "py.typed").is_file(), f"py.typed missing from {pkg_dir}"
+          print("Verified installed wheel at", pkg_dir)
+          '
+          uv run --isolated --no-project \
+            --with "$WHEEL" --with 'pytest>=9.0' --with 'pytest-asyncio>=1.4' --with 'pytest-timeout>=2.3' \
+            pytest tests/ -v -m 'not (account or basin or stream or metrics or correctness)'
+
   s2-cloud-integration-tests:
     name: s2-cloud integration tests
     runs-on: ubuntu-latest
@@ -67,5 +158,29 @@ jobs:
             "lang": "python",
             "uv-version": "0.11.6",
             "test_cmd": "uv run pytest tests/ -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+          },
+          {
+            "name": "python-3.14",
+            "repo": "${{ github.repository }}",
+            "ref": "${{ github.ref }}",
+            "lang": "python",
+            "uv-version": "0.11.6",
+            "test_cmd": "uv run --python 3.14 --isolated --no-dev --group test --locked pytest tests/ -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+          },
+          {
+            "name": "python-uvloop",
+            "repo": "${{ github.repository }}",
+            "ref": "${{ github.ref }}",
+            "lang": "python",
+            "uv-version": "0.11.6",
+            "test_cmd": "uv run --isolated --no-dev --group test --locked --with uvloop pytest tests/ --event-loop=uvloop -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+          },
+          {
+            "name": "python-lowest-deps",
+            "repo": "${{ github.repository }}",
+            "ref": "${{ github.ref }}",
+            "lang": "python",
+            "uv-version": "0.11.6",
+            "test_cmd": "uv run --isolated --no-project --resolution lowest-direct --with . --with 'pytest>=9.0' --with 'pytest-asyncio>=1.4' --with 'pytest-timeout>=2.3' pytest tests/ -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           }
         ]
