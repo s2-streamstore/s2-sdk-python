@@ -342,8 +342,8 @@ async def test_numbers(case: dict[str, Any], no_network: None) -> None:
 async def test_dates(case: dict[str, Any], no_network: None) -> None:
     secs = int(case["epoch_secs"])
     try:
-        instant = datetime.fromtimestamp(secs, timezone.utc) + timedelta(
-            milliseconds=case.get("subsec_millis", 0)
+        instant = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(
+            seconds=secs, milliseconds=case.get("subsec_millis", 0)
         )
     except (ValueError, OverflowError):
         pytest.skip(f"datetime cannot express epoch second {secs}")
