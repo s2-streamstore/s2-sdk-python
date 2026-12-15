@@ -470,13 +470,10 @@ class _ReadSessionBase(Generic[_T]):
                     break
 
                 if response._needs_ack():
-                    try:
-                        await response._flush_ack()
-                    except Exception as e:
-                        self._attempt_failed(attempt, normalize_exception(e))
+                    if not await self._flush_response_ack(attempt, response, loop):
+                        if self._state is not _State.OPEN:
+                            return None
                         break
-                    if self._state is not _State.OPEN:
-                        return None
 
                 chunk = response._pop_chunk_nowait()
                 if chunk is _EMPTY:
@@ -490,13 +487,11 @@ class _ReadSessionBase(Generic[_T]):
                     else:
                         attempt.eof = True
                     if response._pending_ack > 0:
-                        try:
-                            await response._flush_ack(force=True)
-                        except Exception as e:
-                            if attempt.error is None:
-                                attempt.error = normalize_exception(e)
-                        if self._state is not _State.OPEN:
-                            return None
+                        if not await self._flush_response_ack(
+                            attempt, response, loop, force=True
+                        ):
+                            if self._state is not _State.OPEN:
+                                return None
                     continue
                 assert isinstance(chunk, bytes)
                 decoder.feed(chunk)
@@ -526,6 +521,47 @@ class _ReadSessionBase(Generic[_T]):
 
             await self._wait_for_signal_until(deadline)
         return None
+
+    async def _flush_response_ack(
+        self,
+        attempt: _Attempt,
+        response: StreamingResponse,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Flush flow-control credit within the heartbeat deadline.
+
+        Returns ``False`` if the attempt failed or the session is no longer open.
+        """
+        now = loop.time()
+        if attempt.deadline is None:
+            attempt.deadline = now + _HEARTBEAT_TIMEOUT
+        deadline = attempt.deadline
+        if response.has_buffered() and deadline <= now:
+            # Buffered data arrived before the timer was checked: still bound
+            # any stalled socket drain rather than failing immediately.
+            deadline = now + _HEARTBEAT_TIMEOUT
+        try:
+            async with asyncio.timeout_at(deadline):
+                await response._flush_ack(force=force)
+        except builtins.TimeoutError:
+            err = TimeoutError("Read session heartbeat timeout")
+            if force:
+                if attempt.error is None:
+                    attempt.error = err
+            else:
+                self._attempt_failed(attempt, err)
+            return False
+        except Exception as e:
+            normalized = normalize_exception(e)
+            if force:
+                if attempt.error is None:
+                    attempt.error = normalized
+            else:
+                self._attempt_failed(attempt, normalized)
+            return False
+        return self._state is _State.OPEN
 
     async def _wait_for_signal_until(self, deadline: float | None) -> bool:
         """Whether something happened before ``deadline`` elapsed."""

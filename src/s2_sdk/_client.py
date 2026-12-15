@@ -985,6 +985,11 @@ class StreamingResponse:
             chunk = bytes(self._buf)
             self._buf.clear()
             return chunk
+        # Flush flow-control credit from previously returned chunks before
+        # reading more, so a failed write can never drop an already-received
+        # chunk before the caller decodes it.
+        if self._needs_ack():
+            await self._flush_ack()
         queue = self._data_queue
         item = queue.get_nowait() if not queue.empty() else await queue.get()
         if item is None:
@@ -1000,8 +1005,6 @@ class StreamingResponse:
             chunk, flow_bytes = _queue_item_parts(item)
         if self._ack is not None and flow_bytes > 0:
             self._pending_ack += flow_bytes
-            if self._pending_ack >= _ACK_THRESHOLD:
-                await self._flush_ack()
         return chunk
 
     def _needs_ack(self) -> bool:

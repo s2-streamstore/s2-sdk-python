@@ -1170,3 +1170,33 @@ def test_h2_connection_data_frame_fast_path(monkeypatch: pytest.MonkeyPatch):
     client3.receive_data(wire_data)
     after = client3._inbound_flow_control_window_manager.current_window_size
     assert before - after == len(b"late-payload")
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_next_chunk_returns_chunk_before_flushing_ack():
+    """A failed credit flush must not drop a chunk that was already received."""
+    from s2_sdk._client import _ACK_THRESHOLD, StreamingResponse
+
+    state = _StreamState()
+    q = state.data_queue
+    first_flow = _ACK_THRESHOLD + 1024
+    q.put_nowait((b"ack-payload", first_flow))
+    q.put_nowait((b"next-payload", 16))
+    state.unacked_flow_bytes = first_flow + 16
+
+    ack = AsyncMock(side_effect=ConnectionLostError("broken pipe"))
+    resp = StreamingResponse(
+        status_code=200,
+        data_queue=q,
+        ended=state.ended,
+        stream_state=state,
+        ack=ack,
+    )
+
+    chunk = await resp._next_chunk()
+    assert chunk == b"ack-payload"
+    ack.assert_not_awaited()
+
+    with pytest.raises(ConnectionLostError, match="broken pipe"):
+        await resp._next_chunk()
+    ack.assert_awaited_once_with(first_flow)
