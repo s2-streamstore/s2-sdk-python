@@ -154,18 +154,24 @@ def validate_append_input_and_meter(inp: AppendInput) -> int:
 
 
 def validate_append_input(inp: AppendInput, num_bytes: int) -> None:
-    num_records = len(inp.records)
+    records = inp.records
+    num_records = len(records)
     if not (1 <= num_records <= 1000 and num_bytes <= ONE_MIB):
         raise ValidationError(
             f"Invalid append input: num_records={num_records}, metered_bytes={num_bytes}"
         )
-    validate_fencing_token(inp.fencing_token)
-    for record in inp.records:
-        if record.timestamp is not None:
-            _check_int("record timestamp", record.timestamp)
-    if inp.match_seq_num is not None:
+    if inp.fencing_token is not None:
+        validate_fencing_token(inp.fencing_token)
+    for record in records:
+        ts = record.timestamp
+        if ts is not None and not (type(ts) is int and 0 <= ts <= _U64_MAX):
+            _check_int("record timestamp", ts)
+    match_seq_num = inp.match_seq_num
+    if match_seq_num is not None and not (
+        type(match_seq_num) is int and 0 <= match_seq_num <= _U64_MAX - num_records
+    ):
         # The last record of the batch must still have a representable seq num.
-        _check_int("match_seq_num", inp.match_seq_num, hi=_U64_MAX - num_records)
+        _check_int("match_seq_num", match_seq_num, hi=_U64_MAX - num_records)
 
 
 def encryption_key_header(key: bytes | str) -> str:

@@ -748,12 +748,31 @@ def append_record_to_proto(record: AppendRecord) -> pb.AppendRecord:
 
 
 def append_input_to_proto(inp: AppendInput) -> pb.AppendInput:
-    records = [append_record_to_proto(r) for r in inp.records]
-    return pb.AppendInput(
-        records=records,
-        match_seq_num=inp.match_seq_num,
-        fencing_token=inp.fencing_token,
-    )
+    proto = pb.AppendInput()
+    if inp.match_seq_num is not None:
+        proto.match_seq_num = inp.match_seq_num
+    if inp.fencing_token is not None:
+        proto.fencing_token = inp.fencing_token
+    add = proto.records.add
+    for record in inp.records:
+        rec = add()
+        body = record.body
+        if type(body) is bytes:
+            if body:
+                rec.body = body
+        else:
+            rec.body = bytes(body)
+        ts = record.timestamp
+        if ts is not None:
+            rec.timestamp = ts
+        headers = record.headers
+        if headers:
+            hadd = rec.headers.add
+            for name, value in headers:
+                h = hadd()
+                h.name = name if type(name) is bytes else bytes(name)
+                h.value = value if type(value) is bytes else bytes(value)
+    return proto
 
 
 def validated_append_ack(
@@ -768,60 +787,76 @@ def validated_append_ack(
     Raises:
         ProtocolError: The ack is not one the service can have sent for it.
     """
-    for field in ("start", "end", "tail"):
-        if not ack.HasField(field):
-            raise ProtocolError(f"Invalid ack: no {field} position")
-    start = StreamPosition(ack.start.seq_num, ack.start.timestamp)
-    end = StreamPosition(ack.end.seq_num, ack.end.timestamp)
-    tail = StreamPosition(ack.tail.seq_num, ack.tail.timestamp)
-    if end.seq_num != start.seq_num + num_records:
+    has_field = ack.HasField
+    if not (has_field("start") and has_field("end") and has_field("tail")):
+        for field in ("start", "end", "tail"):
+            if not has_field(field):
+                raise ProtocolError(f"Invalid ack: no {field} position")
+    pb_start = ack.start
+    pb_end = ack.end
+    pb_tail = ack.tail
+    start_seq = pb_start.seq_num
+    start_ts = pb_start.timestamp
+    end_seq = pb_end.seq_num
+    end_ts = pb_end.timestamp
+    tail_seq = pb_tail.seq_num
+    tail_ts = pb_tail.timestamp
+    if end_seq != start_seq + num_records:
         raise ProtocolError(
-            f"Invalid ack: covers seq nums {start.seq_num} to {end.seq_num} "
+            f"Invalid ack: covers seq nums {start_seq} to {end_seq} "
             f"for a batch of {num_records} records"
         )
-    if match_seq_num is not None and start.seq_num != match_seq_num:
+    if match_seq_num is not None and start_seq != match_seq_num:
         raise ProtocolError(
-            f"Invalid ack: starts at seq num {start.seq_num}, "
+            f"Invalid ack: starts at seq num {start_seq}, "
             f"but the batch matched {match_seq_num}"
         )
-    if start.timestamp > end.timestamp or (
-        num_records == 1 and start.timestamp != end.timestamp
-    ):
+    if start_ts > end_ts or (num_records == 1 and start_ts != end_ts):
         raise ProtocolError("Invalid ack: inconsistent start and end timestamps")
     if (
-        tail.seq_num < end.seq_num
-        or tail.timestamp < end.timestamp
-        or (tail.seq_num == end.seq_num and tail.timestamp != end.timestamp)
+        tail_seq < end_seq
+        or tail_ts < end_ts
+        or (tail_seq == end_seq and tail_ts != end_ts)
     ):
         raise ProtocolError("Invalid ack: tail is inconsistent with end")
     if prev is not None and (
-        start.seq_num < prev.end.seq_num
-        or start.timestamp < prev.end.timestamp
-        or tail.seq_num < prev.tail.seq_num
-        or tail.timestamp < prev.tail.timestamp
+        start_seq < prev.end.seq_num
+        or start_ts < prev.end.timestamp
+        or tail_seq < prev.tail.seq_num
+        or tail_ts < prev.tail.timestamp
     ):
         raise ProtocolError("Invalid ack: goes back from the previous ack")
-    return AppendAck(start=start, end=end, tail=tail)
+    return AppendAck(
+        StreamPosition(start_seq, start_ts),
+        StreamPosition(end_seq, end_ts),
+        StreamPosition(tail_seq, tail_ts),
+    )
 
 
 def read_batch_from_proto(batch: pb.ReadBatch) -> ReadBatch:
-    records = [sequenced_record_from_proto(sr) for sr in batch.records]
-    tail = None
-    if batch.HasField("tail"):
-        tail = StreamPosition(
-            seq_num=batch.tail.seq_num,
-            timestamp=batch.tail.timestamp,
+    records = [
+        SequencedRecord(
+            sr.seq_num,
+            sr.body,
+            [(h.name, h.value) for h in sr.headers] if sr.headers else [],
+            sr.timestamp,
         )
-    return ReadBatch(records=records, tail=tail)
+        for sr in batch.records
+    ]
+    if batch.HasField("tail"):
+        pb_tail = batch.tail
+        tail: StreamPosition | None = StreamPosition(pb_tail.seq_num, pb_tail.timestamp)
+    else:
+        tail = None
+    return ReadBatch(records, tail)
 
 
 def sequenced_record_from_proto(sr: pb.SequencedRecord) -> SequencedRecord:
-    headers = [(h.name, h.value) for h in sr.headers] if sr.headers else []
     return SequencedRecord(
-        seq_num=sr.seq_num,
-        body=sr.body,
-        headers=headers,
-        timestamp=sr.timestamp,
+        sr.seq_num,
+        sr.body,
+        [(h.name, h.value) for h in sr.headers] if sr.headers else [],
+        sr.timestamp,
     )
 
 

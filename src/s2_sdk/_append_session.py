@@ -35,7 +35,12 @@ from s2_sdk._retrier import (
     requires_reconnect,
 )
 from s2_sdk._s2s import _stream_records_path
-from s2_sdk._s2s._protocol import Message, frame_message, maybe_compress, read_messages
+from s2_sdk._s2s._protocol import (
+    Message,
+    MessageDecoder,
+    frame_message,
+    maybe_compress,
+)
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
@@ -611,20 +616,30 @@ class AppendSession:
                 response.check_session_headers()
 
                 started = loop.time()
-                messages = read_messages(response.aiter_bytes(), self._compression)
+                decoder = MessageDecoder(self._compression)
 
                 async def read_acks() -> None:
-                    async for message in messages:
-                        self._handle_ack(message, attempt, response)
-                        if self._state.ended or (attempt.advised and self._sent == 0):
-                            return
-                        if not self._pending:
-                            # The idle deadline can be sooner than the timer set
-                            # for the ack deadline.
-                            self._wake_reader(
-                                max(self._idle_since, started) + _IDLE_TIMEOUT
-                            )
-                    raise ConnectionLostError("Append session response ended")
+                    while True:
+                        chunk = await response._next_chunk()
+                        if chunk is None:
+                            if decoder.has_partial:
+                                raise ConnectionLostError(
+                                    "Session ended inside a message"
+                                )
+                            raise ConnectionLostError("Append session response ended")
+                        decoder.feed(chunk)
+                        while (message := decoder.next()) is not None:
+                            self._handle_ack(message, attempt, response)
+                            if self._state.ended or (
+                                attempt.advised and self._sent == 0
+                            ):
+                                return
+                            if not self._pending:
+                                # The idle deadline can be sooner than the timer set
+                                # for the ack deadline.
+                                self._wake_reader(
+                                    max(self._idle_since, started) + _IDLE_TIMEOUT
+                                )
 
                 def deadline() -> float:
                     if self._pending:

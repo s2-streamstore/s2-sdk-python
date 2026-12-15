@@ -10,7 +10,6 @@ Flag byte: [T][CC][A][RRRR]
 Terminal body: [2 bytes: status code big-endian] [JSON error]
 """
 
-import struct
 from collections.abc import AsyncIterator
 from typing import NamedTuple, Never
 
@@ -62,7 +61,7 @@ def frame_message(msg: Message) -> bytes:
     if msg.reconnect_advised:
         flag |= _RECONNECT_ADVISED_BIT
 
-    return struct.pack(">I", msg_len)[1:] + bytes([flag]) + msg.body
+    return (((msg_len & 0xFFFFFF) << 8) | flag).to_bytes(4, "big") + msg.body
 
 
 def _parse_flag(flag: int) -> tuple[bool, Compression, bool]:
@@ -96,54 +95,112 @@ def deframe_message(data: bytes) -> Message:
 class MessageDecoder:
     """Incrementally decodes a session response body into messages."""
 
-    __slots__ = ("_accept", "_buf")
+    __slots__ = ("_accept", "_buf", "_chunk", "_pos")
 
     def __init__(self, accept: Compression | None = None) -> None:
         self._buf = bytearray()
+        # Fast path when buffered unread bytes all belong to a single bytes chunk:
+        # invariant: either _chunk is None, or _buf is empty and _pos < len(_chunk).
+        self._chunk: bytes | None = None
+        self._pos = 0
         # The compression the session asked for; None accepts any.
         self._accept = accept
 
     def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self._chunk is None and not self._buf and type(chunk) is bytes:
+            self._chunk = chunk
+            self._pos = 0
+            return
+        if self._chunk is not None:
+            self._buf.extend(memoryview(self._chunk)[self._pos :])
+            self._chunk = None
+            self._pos = 0
         self._buf.extend(chunk)
+
+    @property
+    def buffered_bytes(self) -> int:
+        """Number of unread bytes currently buffered."""
+        if self._chunk is not None:
+            return len(self._chunk) - self._pos
+        return len(self._buf)
 
     @property
     def has_partial(self) -> bool:
         """Whether bytes of an incomplete message are buffered."""
-        return bool(self._buf)
+        return self._chunk is not None or bool(self._buf)
 
     @property
     def has_message(self) -> bool:
         """Whether :meth:`next` would return a message or raise."""
+        chunk = self._chunk
+        if chunk is not None:
+            pos = self._pos
+            avail = len(chunk) - pos
+            if avail < 3:
+                return False
+            msg_len = (chunk[pos] << 16) | (chunk[pos + 1] << 8) | chunk[pos + 2]
+            return (
+                msg_len < _FLAG_LEN or msg_len > MAX_MESSAGE_LEN or avail >= 3 + msg_len
+            )
         buf = self._buf
         if len(buf) < 3:
             return False
-        msg_len = int.from_bytes(buf[:3], "big")
-        return msg_len > MAX_MESSAGE_LEN or len(buf) >= 3 + msg_len
+        msg_len = (buf[0] << 16) | (buf[1] << 8) | buf[2]
+        return (
+            msg_len < _FLAG_LEN or msg_len > MAX_MESSAGE_LEN or len(buf) >= 3 + msg_len
+        )
 
     def next(self) -> Message | None:
         """The next complete message, decompressed, or ``None`` if more bytes
         are needed. Raises the ``ServerError`` carried by a terminal message."""
-        buf = self._buf
-        if len(buf) < 3:
-            return None
-        msg_len = int.from_bytes(buf[:3], "big")
-        if not _FLAG_LEN <= msg_len <= MAX_MESSAGE_LEN:
-            raise ProtocolError(f"Session message has invalid length {msg_len}")
-        frame_len = 3 + msg_len
-        if len(buf) < frame_len:
-            return None
-
-        terminal, compression, reconnect_advised = _parse_flag(buf[3])
-        # One copy of the body, however large the message is.
-        with memoryview(buf) as view:
-            body = bytes(view[4:frame_len])
-        if len(buf) == frame_len:
-            # Usually nothing follows the message, and a new buffer costs less
-            # than moving the old one's contents.
-            self._buf = bytearray()
+        chunk = self._chunk
+        if chunk is not None:
+            pos = self._pos
+            avail = len(chunk) - pos
+            if avail < 3:
+                return None
+            msg_len = (chunk[pos] << 16) | (chunk[pos + 1] << 8) | chunk[pos + 2]
+            if not _FLAG_LEN <= msg_len <= MAX_MESSAGE_LEN:
+                raise ProtocolError(f"Session message has invalid length {msg_len}")
+            frame_len = 3 + msg_len
+            if avail < frame_len:
+                return None
+            flag = chunk[pos + 3]
+            end = pos + frame_len
+            body = chunk[pos + 4 : end]
+            if end == len(chunk):
+                self._chunk = None
+                self._pos = 0
+            else:
+                self._pos = end
         else:
-            del buf[:frame_len]
+            buf = self._buf
+            buf_len = len(buf)
+            if buf_len < 3:
+                return None
+            msg_len = (buf[0] << 16) | (buf[1] << 8) | buf[2]
+            if not _FLAG_LEN <= msg_len <= MAX_MESSAGE_LEN:
+                raise ProtocolError(f"Session message has invalid length {msg_len}")
+            frame_len = 3 + msg_len
+            if buf_len < frame_len:
+                return None
+            flag = buf[3]
+            # One copy of the body, however large the message is.
+            with memoryview(buf) as view:
+                body = bytes(view[4:frame_len])
+            if buf_len == frame_len:
+                # Usually nothing follows the message, and a new buffer costs less
+                # than moving the old one's contents.
+                self._buf = bytearray()
+            else:
+                del buf[:frame_len]
 
+        if flag == 0:
+            return Message(body, False, Compression.NONE, False)
+
+        terminal, compression, reconnect_advised = _parse_flag(flag)
         if terminal:
             _handle_terminal(body)
 

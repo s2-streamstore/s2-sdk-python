@@ -47,6 +47,8 @@ _U32_MAX = 2**32 - 1
 
 def _check_int(name: str, value: object, lo: int = 0, hi: int = _U64_MAX) -> None:
     """Fail unless ``value`` is an ``int`` in ``lo..hi``; it is never coerced."""
+    if type(value) is int and lo <= value <= hi:
+        return
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValidationError(f"{name} must be an integer, got {value!r}")
     if not lo <= value <= hi:
@@ -648,12 +650,10 @@ def _record_metered_bytes(record: AppendRecord | SequencedRecord) -> int:
     headers = record.headers
     if not headers:
         return 8 + len(record.body)
-    return (
-        8
-        + 2 * len(headers)
-        + sum((len(name) + len(value)) for (name, value) in headers)
-        + len(record.body)
-    )
+    total = 8 + 2 * len(headers) + len(record.body)
+    for name, value in headers:
+        total += len(name) + len(value)
+    return total
 
 
 def metered_bytes(
@@ -677,7 +677,17 @@ def metered_bytes(
         return _record_metered_bytes(records)
     if isinstance(records, AppendInput):
         records = records.records
-    return sum(_record_metered_bytes(record) for record in records)
+    total = 0
+    for record in records:
+        headers = record.headers
+        if not headers:
+            total += 8 + len(record.body)
+        else:
+            hbytes = 8 + 2 * len(headers) + len(record.body)
+            for name, value in headers:
+                hbytes += len(name) + len(value)
+            total += hbytes
+    return total
 
 
 @dataclass(slots=True)

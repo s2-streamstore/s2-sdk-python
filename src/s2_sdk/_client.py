@@ -15,7 +15,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.metadata import version
-from typing import Any, NamedTuple, Never, Protocol, cast
+from typing import Any, Final, NamedTuple, Never, Protocol, cast
 from urllib.parse import urlencode, urlsplit
 
 import h2.config
@@ -23,7 +23,18 @@ import h2.connection
 import h2.errors
 import h2.events
 import h2.settings
+from h2.events import (
+    ConnectionTerminated,
+    DataReceived,
+    PingAckReceived,
+    RemoteSettingsChanged,
+    ResponseReceived,
+    StreamEnded,
+    StreamReset,
+    WindowUpdated,
+)
 from hpack import NeverIndexedHeaderTuple
+from hyperframe.frame import DataFrame
 
 from s2_sdk._compression import compress, decompress
 from s2_sdk._exceptions import (
@@ -56,7 +67,9 @@ _MAX_AUTO_REPLY_BUFFER_BYTES = 256 * 1024  # 256 KiB cap for unsent protocol rep
 _READ_SIZE = 256 * 1024
 _INITIAL_WINDOW_SIZE = 10 * 1024 * 1024  # 10 MiB — stream-level flow control window
 _CONNECTION_WINDOW_SIZE = 2**31 - 1
-_ACK_THRESHOLD = 32 * 1024  # 32 KiB — batch h2 flow-control acknowledgements
+_ACK_THRESHOLD = (
+    256 * 1024
+)  # 256 KiB — batch h2 flow-control acknowledgements (2.5% of stream window)
 _MAX_CLOSED_STREAMS = 1024
 _NEVER_INDEXED_HEADERS = frozenset(
     ("authorization", "proxy-authorization", "s2-encryption-key")
@@ -68,6 +81,21 @@ class _H2Connection(h2.connection.H2Connection):
     # 1,024 still absorbs late frames on recently-closed streams while keeping
     # steady-state memory bounded to ~100 KiB per connection.
     MAX_CLOSED_STREAMS = _MAX_CLOSED_STREAMS
+
+    def _receive_frame(self, frame: Any) -> list[h2.events.Event]:
+        # Base H2Connection._receive_frame evaluates repr(frame) eagerly for
+        # DummyLogger.trace(), which hex-encodes every inbound DATA payload just
+        # to truncate and discard it. Bypass that for open-stream DATA frames.
+        if (
+            type(frame) is DataFrame
+            and type(self.config.logger) is h2.config.DummyLogger
+            and frame.stream_id in self.streams
+        ):
+            frames, events = self._receive_data_frame(frame)
+            if frames:
+                self._prepare_for_sending(frames)
+            return events
+        return super()._receive_frame(frame)
 
 
 def _normalize_header(name: str, value: str) -> tuple[str, str]:
@@ -470,6 +498,7 @@ class HttpClient:
                     # What the response has not acknowledged is acknowledged below;
                     # an iterator finalized later must not acknowledge it again.
                     response._ack = None
+                    response._set_signal(None)
                 # Ack remaining flow bytes to keep connection window healthy
                 if stream_id is not None:
                     if state.unacked_flow_bytes > 0:
@@ -834,6 +863,9 @@ class Response:
         return json_lib.loads(self.content)
 
 
+_EMPTY: Final = object()
+
+
 class StreamingResponse:
     __slots__ = (
         "status_code",
@@ -842,6 +874,7 @@ class StreamingResponse:
         "_stream_state",
         "_buf",
         "_ack",
+        "_pending_ack",
         "_retire_connection",
         "_deadline",
         "_compression",
@@ -869,6 +902,7 @@ class StreamingResponse:
         self._stream_state = stream_state
         self._buf = bytearray()
         self._ack = ack
+        self._pending_ack = 0
         self._retire_connection = retire_connection
 
     def check_session_headers(self) -> None:
@@ -910,7 +944,77 @@ class StreamingResponse:
 
     def has_buffered(self) -> bool:
         """Whether response data, or the response's end, arrived and is unread."""
-        return not self._data_queue.empty()
+        return bool(self._buf) or not self._data_queue.empty()
+
+    def _set_signal(self, signal: asyncio.Event | None) -> None:
+        self._stream_state.on_readable = signal
+
+    def _stream_error(self) -> BaseException | None:
+        state = self._stream_state
+        if state.error is not None and not state.end_stream_received:
+            return state.error
+        return None
+
+    def _pop_chunk_nowait(self) -> bytes | None | object:
+        """Pop the next buffered chunk without waiting, or ``_EMPTY`` if none is queued.
+
+        Returns ``None`` on stream end. Callers must call :meth:`_flush_ack`
+        when :meth:`_needs_ack` is true (or with ``force=True`` on stream end).
+        """
+        if self._buf:
+            chunk = bytes(self._buf)
+            self._buf.clear()
+            return chunk
+        queue = self._data_queue
+        if queue.empty():
+            return _EMPTY
+        item = queue.get_nowait()
+        if item is None:
+            return None
+        if type(item) is tuple:
+            chunk, flow_bytes = item
+        else:
+            chunk, flow_bytes = _queue_item_parts(item)
+        if self._ack is not None and flow_bytes > 0:
+            self._pending_ack += flow_bytes
+        return chunk
+
+    async def _next_chunk(self) -> bytes | None:
+        """Return the next response chunk, or ``None`` at stream end."""
+        if self._buf:
+            chunk = bytes(self._buf)
+            self._buf.clear()
+            return chunk
+        queue = self._data_queue
+        item = queue.get_nowait() if not queue.empty() else await queue.get()
+        if item is None:
+            if self._pending_ack > 0:
+                await self._flush_ack(force=True)
+            err = self._stream_error()
+            if err is not None:
+                raise err
+            return None
+        if type(item) is tuple:
+            chunk, flow_bytes = item
+        else:
+            chunk, flow_bytes = _queue_item_parts(item)
+        if self._ack is not None and flow_bytes > 0:
+            self._pending_ack += flow_bytes
+            if self._pending_ack >= _ACK_THRESHOLD:
+                await self._flush_ack()
+        return chunk
+
+    def _needs_ack(self) -> bool:
+        return self._ack is not None and self._pending_ack >= _ACK_THRESHOLD
+
+    async def _flush_ack(self, *, force: bool = False) -> None:
+        ack = self._ack
+        pending = self._pending_ack
+        if ack is None or pending <= 0 or (not force and pending < _ACK_THRESHOLD):
+            return
+        self._pending_ack = 0
+        self._stream_state.unacked_flow_bytes -= pending
+        await ack(pending)
 
     async def aread(self, *, max_bytes: int | None = None) -> bytes:
         chunks: list[bytes] = []
@@ -1031,6 +1135,7 @@ class _StreamState:
     )
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     window_updated: asyncio.Event = field(default_factory=asyncio.Event)
+    on_readable: asyncio.Event | None = None
     error: BaseException | None = None
     end_stream_received: bool = False
     local_ended: bool = False
@@ -1110,6 +1215,7 @@ class Connection:
                     self._host,
                     self._port,
                     ssl=self._ssl_context,
+                    limit=_READ_SIZE,
                 )
         except builtins.TimeoutError:
             raise ConnectError(f"Connection to {self._host}:{self._port} timed out")
@@ -1669,12 +1775,35 @@ class Connection:
         return True
 
     def _handle_event(self, event: h2.events.Event) -> None:
-        if isinstance(event, h2.events.PingAckReceived):
-            self._ping_deadline = None
-
-        elif isinstance(event, h2.events.ResponseReceived):
+        event_type = type(event)
+        if event_type is DataReceived:
+            assert isinstance(event, DataReceived)
             state = self._streams.get(event.stream_id)
-            if state and not state.response_headers.done():
+            if state is not None:
+                state.data_queue.put_nowait((event.data, event.flow_controlled_length))
+                state.unacked_flow_bytes += event.flow_controlled_length
+                if state.on_readable is not None:
+                    state.on_readable.set()
+            elif event.flow_controlled_length > 0 and self._h2 is not None:
+                # Return connection-level flow-control credit for data arriving
+                # on a stream that was already released or reset (C13d).
+                self._h2.increment_flow_control_window(event.flow_controlled_length)
+
+        elif event_type is WindowUpdated:
+            assert isinstance(event, WindowUpdated)
+            if event.stream_id == 0:
+                # Connection-level window update — wake all streams.
+                for state in self._streams.values():
+                    state.window_updated.set()
+            else:
+                state = self._streams.get(event.stream_id)
+                if state is not None:
+                    state.window_updated.set()
+
+        elif event_type is ResponseReceived:
+            assert isinstance(event, ResponseReceived)
+            state = self._streams.get(event.stream_id)
+            if state is not None and not state.response_headers.done():
                 # h2 returns str tuples when header_encoding is set,
                 # but type stubs declare bytes.
                 state.response_headers.set_result(
@@ -1682,37 +1811,24 @@ class Connection:
                 )
                 state.window_updated.set()
 
-        elif isinstance(event, h2.events.DataReceived):
+        elif event_type is StreamEnded:
+            assert isinstance(event, StreamEnded)
             state = self._streams.get(event.stream_id)
-            if state:
-                state.data_queue.put_nowait((event.data, event.flow_controlled_length))
-                state.unacked_flow_bytes += event.flow_controlled_length
-            elif event.flow_controlled_length > 0 and self._h2 is not None:
-                # Return connection-level flow-control credit for data arriving
-                # on a stream that was already released or reset (C13d).
-                self._h2.increment_flow_control_window(event.flow_controlled_length)
-
-        elif isinstance(event, h2.events.StreamEnded):
-            state = self._streams.get(event.stream_id)
-            if state:
+            if state is not None:
                 state.end_stream_received = True
                 state.data_queue.put_nowait(None)
                 state.ended.set()
                 state.window_updated.set()
+                if state.on_readable is not None:
+                    state.on_readable.set()
 
-        elif isinstance(event, h2.events.WindowUpdated):
-            if event.stream_id == 0:
-                # Connection-level window update — wake all streams.
-                for state in self._streams.values():
-                    state.window_updated.set()
-            else:
-                state = self._streams.get(event.stream_id)
-                if state:
-                    state.window_updated.set()
+        elif event_type is PingAckReceived:
+            self._ping_deadline = None
 
-        elif isinstance(event, h2.events.StreamReset):
+        elif event_type is StreamReset:
+            assert isinstance(event, StreamReset)
             state = self._streams.get(event.stream_id)
-            if state:
+            if state is not None:
                 message = f"Stream reset with error code {event.error_code}"
                 self._fail_stream(
                     state,
@@ -1721,7 +1837,8 @@ class Connection:
                     else ConnectionLostError(message),
                 )
 
-        elif isinstance(event, h2.events.ConnectionTerminated):
+        elif event_type is ConnectionTerminated:
+            assert isinstance(event, ConnectionTerminated)
             self._goaway_received = True
             message = (
                 f"GOAWAY received: error_code={event.error_code}, "
@@ -1738,7 +1855,7 @@ class Connection:
             else:
                 self._fail_all_streams(ConnectionLostError(message))
 
-        elif isinstance(event, h2.events.RemoteSettingsChanged):
+        elif event_type is RemoteSettingsChanged:
             self._settings_received.set()
             for state in self._streams.values():
                 state.window_updated.set()
@@ -1750,6 +1867,8 @@ class Connection:
         if not state.ended.is_set():
             state.data_queue.put_nowait(None)
             state.ended.set()
+            if state.on_readable is not None:
+                state.on_readable.set()
         state.window_updated.set()
 
     def _fail_all_streams(self, e: BaseException) -> None:

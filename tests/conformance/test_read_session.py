@@ -103,13 +103,14 @@ async def test_cancelled_wait_stops_reading_a_message_that_arrives_in_pieces() -
         with pytest.raises(asyncio.CancelledError):
             await pull
 
-        # One read was in flight when the wait was cancelled. Nothing else is
-        # read until iteration asks again.
+        # Nothing else is read while no iteration wait is active.
         for i in range(4, 8):
             request.send(frame[i : i + 1])
             await asyncio.sleep(0.02)
         assert session._attempt is not None
-        assert len(session._attempt.decoder._buf) == 5
+        assert session._attempt.decoder.buffered_bytes == 4
+        assert session._attempt.response is not None
+        assert session._attempt.response.has_buffered()
 
         request.send(frame[8:])
         record = await asyncio.wait_for(session.__anext__(), 5)
