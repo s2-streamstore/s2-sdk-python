@@ -447,6 +447,7 @@ class _ReadSessionBase(Generic[_T]):
                             f"Read session got unexpected status {response.status_code}"
                         )
                     await response.raise_error()
+                response.check_session_headers()
                 attempt.response = response
                 self._signal.set()
                 chunks = response.aiter_bytes()

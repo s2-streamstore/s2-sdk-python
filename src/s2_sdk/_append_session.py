@@ -606,6 +606,7 @@ class AppendSession:
                         f"Append session got unexpected status {response.status_code}"
                     )
                 await response.raise_error()
+            response.check_session_headers()
 
             started = loop.time()
             messages = read_messages(response.aiter_bytes(), self._compression)

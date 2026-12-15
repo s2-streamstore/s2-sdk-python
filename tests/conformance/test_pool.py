@@ -19,6 +19,7 @@ from s2_sdk import (
     Compression,
     ConnectionLostError,
     Endpoints,
+    ProtocolError,
     ReadUnwrittenError,
     Retry,
     SeqNum,
@@ -454,4 +455,185 @@ async def test_abandoned_response_does_not_acknowledge_data_twice() -> None:
         gc.collect()
         await asyncio.sleep(0.05)
         assert window._bytes_processed == acknowledged
+        await client.close()
+
+
+@pytest.mark.rule("C6")
+async def test_unary_request_compression_threshold_and_shrink_check() -> None:
+    import os
+
+    async with MockServer() as server:
+        client = _client(server, compression=Compression.GZIP)
+        stream = client.basin("my-basin-1").stream("s")
+
+        # Body < 1 KiB stays uncompressed (no Content-Encoding).
+        small = asyncio.ensure_future(stream.append(AppendInput([AppendRecord(b"hi")])))
+        req = await server.next_request()
+        assert "content-encoding" not in req.headers
+        ack = pb.AppendAck(
+            start=pb.StreamPosition(seq_num=0, timestamp=1),
+            end=pb.StreamPosition(seq_num=1, timestamp=1),
+            tail=pb.StreamPosition(seq_num=1, timestamp=1),
+        ).SerializeToString()
+        req.respond(200, ack)
+        await asyncio.wait_for(small, 2)
+
+        # Compressible body >= 1 KiB is compressed.
+        large = asyncio.ensure_future(
+            stream.append(AppendInput([AppendRecord(b"a" * 2048)]))
+        )
+        req = await server.next_request()
+        assert req.headers.get("content-encoding") == "gzip"
+        req.respond(200, ack)
+        await asyncio.wait_for(large, 2)
+
+        # Incompressible body >= 1 KiB stays uncompressed.
+        random_payload = os.urandom(2048)
+        incompressible = asyncio.ensure_future(
+            stream.append(AppendInput([AppendRecord(random_payload)]))
+        )
+        req = await server.next_request()
+        assert "content-encoding" not in req.headers
+        req.respond(200, ack)
+        await asyncio.wait_for(incompressible, 2)
+        await client.close()
+
+
+@pytest.mark.rule("C6", "T9")
+async def test_unary_2xx_rejects_bad_content_encoding_before_reading_body() -> None:
+    async with MockServer() as server:
+        client = _client(
+            server,
+            timeout=Timeout(request=timedelta(seconds=5)),
+            retry=Retry(max_attempts=3, min_base_delay=timedelta(0)),
+        )
+        stream = client.basin("my-basin-1").stream("s")
+
+        # Server sends bad Content-Encoding and stalls body forever: must fail
+        # immediately with ProtocolError on attempt 1 without waiting or retrying.
+        call = asyncio.ensure_future(stream.check_tail())
+        req = await server.next_request()
+        req.respond(200, headers={"content-encoding": "gzip"})
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(call, 1)
+
+        # Stacked headers (identity + unsupported) are also rejected.
+        call2 = asyncio.ensure_future(stream.check_tail())
+        req2 = await server.next_request()
+        req2.conn.h2.send_headers(
+            req2.stream_id,
+            [
+                (":status", "200"),
+                ("content-encoding", "identity"),
+                ("content-encoding", "br"),
+            ],
+        )
+        req2.conn.flush()
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(call2, 1)
+        await client.close()
+
+
+@pytest.mark.rule("C6", "T9")
+async def test_unary_2xx_rejects_empty_compressed_and_oversized_identity_bodies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_module, "_MAX_RESPONSE_BYTES", 4096)
+    async with MockServer() as server:
+        client = _client(server, compression=Compression.ZSTD)
+        stream = client.basin("my-basin-1").stream("s")
+
+        # Empty body with Content-Encoding: zstd must fail with ProtocolError.
+        call = asyncio.ensure_future(stream.read(start=SeqNum(0)))
+        req = await server.next_request()
+        req.respond(200, b"", {"content-encoding": "zstd"})
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(call, 2)
+
+        # Oversized uncompressed (identity) body fails with ProtocolError.
+        call2 = asyncio.ensure_future(stream.check_tail())
+        req2 = await server.next_request()
+        req2.respond(200, b" " * 5000)
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(call2, 2)
+        await client.close()
+
+
+@pytest.mark.rule("C6", "T9")
+async def test_200_session_rejects_http_content_encoding() -> None:
+    async with MockServer() as server:
+        client = _client(server, compression=Compression.GZIP)
+        stream = client.basin("my-basin-1").stream("s")
+
+        read_pull = asyncio.ensure_future(
+            stream.read_session(start=SeqNum(0)).__anext__()
+        )
+        req = await server.next_request()
+        req.respond(200, headers={"content-encoding": "gzip"})
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(read_pull, 2)
+
+        session = stream.append_session()
+        ticket = await session.submit(AppendInput([AppendRecord(b"x")]))
+        req = await server.next_request()
+        req.respond(200, headers={"content-encoding": "gzip"})
+        with pytest.raises(ProtocolError):
+            await asyncio.wait_for(ticket, 2)
+        with pytest.raises(ProtocolError):
+            await session.close()
+        await client.close()
+
+
+@pytest.mark.rule("E2", "T9")
+async def test_non_2xx_mid_body_reset_preserves_server_error() -> None:
+    async with MockServer() as server:
+        client = _client(
+            server, retry=Retry(max_attempts=3, min_base_delay=timedelta(0))
+        )
+        stream = client.basin("my-basin-1").stream("s")
+
+        # Unary 412 reset mid-body stays definite ServerError(412), not retried.
+        call = asyncio.ensure_future(stream.append(AppendInput([AppendRecord(b"x")])))
+        req = await server.next_request()
+        req.respond(412)
+        req.send(b'{"seq_num_')
+        req.conn.h2.reset_stream(req.stream_id, error_code=8)
+        req.conn.flush()
+        with pytest.raises(ServerError) as raised:
+            await asyncio.wait_for(call, 2)
+        assert raised.value.status == 412 and raised.value.has_no_side_effects
+
+        # Session 404 reset mid-body stays ServerError(404).
+        pull = asyncio.ensure_future(stream.read_session(start=SeqNum(0)).__anext__())
+        req = await server.next_request()
+        req.respond(404)
+        req.send(b'{"code":')
+        req.conn.h2.reset_stream(req.stream_id, error_code=8)
+        req.conn.flush()
+        with pytest.raises(ServerError) as raised:
+            await asyncio.wait_for(pull, 2)
+        assert raised.value.status == 404 and raised.value.code is None
+        await client.close()
+
+
+@pytest.mark.rule("C13")
+async def test_pool_shares_connections_across_normalized_origins() -> None:
+    async with MockServer() as server:
+        client = S2(
+            "token",
+            endpoints=Endpoints(
+                account=f"http://LOCALHOST:{server.port}",
+                basin=f"http://localhost:{server.port}/",
+            ),
+        )
+        t1 = asyncio.ensure_future(client.list_basins())
+        req1 = await server.next_request()
+        req1.respond(200, b'{"basins":[],"has_more":false}')
+        await asyncio.wait_for(t1, 2)
+
+        t2 = asyncio.ensure_future(client.basin("my-basin-1").stream("s").check_tail())
+        req2 = await server.next_request()
+        req2.respond(200, _TAIL)
+        await asyncio.wait_for(t2, 2)
+        assert req1.conn is req2.conn
         await client.close()

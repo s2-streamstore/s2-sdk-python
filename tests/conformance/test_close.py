@@ -53,6 +53,7 @@ async def test_close_fails_in_flight_and_later_calls(
     with pytest.raises(AbortedError) as aborted:
         await in_flight
     assert not aborted.value.has_no_side_effects
+    assert aborted.value.__cause__ is None
     assert not in_flight.cancelled()
 
     calls: list[Any] = [
@@ -76,6 +77,26 @@ async def test_caller_cancellation_is_not_reported_as_abort(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started = _hang_requests(monkeypatch)
+    client = S2("token")
+    in_flight = asyncio.create_task(client.list_basins())
+    await started.wait()
+    in_flight.cancel()
+    await client.close()
+    with pytest.raises(asyncio.CancelledError):
+        await in_flight
+
+
+@pytest.mark.rule("C12")
+async def test_caller_cancellation_during_dial_is_not_reported_as_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = asyncio.Event()
+
+    async def slow_dial(self: ConnectionPool, base_url: str) -> Any:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ConnectionPool, "_dial", slow_dial)
     client = S2("token")
     in_flight = asyncio.create_task(client.list_basins())
     await started.wait()

@@ -1,18 +1,39 @@
 import gzip
+import threading
 import zlib
 
 import zstandard
 
 from s2_sdk._types import Compression
 
-_zstd_compressor = zstandard.ZstdCompressor()
-_zstd_dctx = zstandard.ZstdDecompressor()
+# RFC 9659 / Go SDK 8 MiB ceiling for zstd decompression windows.
+_MAX_ZSTD_WINDOW_SIZE = 8 * 1024 * 1024
+
+# python-zstandard compressor/decompressor contexts wrap C ZSTD_CCtx/ZSTD_DCtx
+# and are not thread-safe; keep one per thread (C11).
+_zstd_local = threading.local()
+
+
+def _get_zstd_compressor() -> zstandard.ZstdCompressor:
+    cctx: zstandard.ZstdCompressor | None = getattr(_zstd_local, "cctx", None)
+    if cctx is None:
+        cctx = zstandard.ZstdCompressor()
+        _zstd_local.cctx = cctx
+    return cctx
+
+
+def _get_zstd_decompressor() -> zstandard.ZstdDecompressor:
+    dctx: zstandard.ZstdDecompressor | None = getattr(_zstd_local, "dctx", None)
+    if dctx is None:
+        dctx = zstandard.ZstdDecompressor(max_window_size=_MAX_ZSTD_WINDOW_SIZE)
+        _zstd_local.dctx = dctx
+    return dctx
 
 
 def compress(data: bytes, compression: Compression) -> bytes:
     match compression:
         case Compression.ZSTD:
-            return _zstd_compressor.compress(data)
+            return _get_zstd_compressor().compress(data)
         case Compression.GZIP:
             return gzip.compress(data)
         case _:
@@ -41,13 +62,19 @@ def decompress(
     read_size = -1 if max_size is None else max_size + 1
     match compression:
         case Compression.ZSTD:
+            if not data:
+                raise ValueError("invalid zstd data: empty payload")
             # stream_reader handles frames without content size in header.
             try:
-                with _zstd_dctx.stream_reader(data, read_across_frames=True) as reader:
+                with _get_zstd_decompressor().stream_reader(
+                    data, read_across_frames=True
+                ) as reader:
                     out = reader.read(read_size)
             except zstandard.ZstdError as e:
                 raise ValueError(f"invalid zstd data: {e}") from e
         case Compression.GZIP:
+            if not data:
+                raise ValueError("invalid gzip data: empty payload")
             try:
                 if max_size is None:
                     out = gzip.decompress(data)
