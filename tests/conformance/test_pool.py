@@ -723,3 +723,71 @@ async def test_response_complete_before_the_peer_ends_the_connection_is_returned
 
         assert (await asyncio.wait_for(tail, 2)).seq_num == 0
         await client.close()
+
+
+async def test_close_closes_all_connections_for_same_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_module, "DEFAULT_MAX_STREAMS_PER_CONN", 1)
+    async with MockServer() as server:
+        client = _client(server)
+        stream = client.basin("my-basin-1").stream("s")
+
+        # Two concurrent requests on a 1-stream server open two connections to
+        # the same origin.
+        first = asyncio.create_task(stream.check_tail())
+        req1 = await server.next_request()
+        second = asyncio.create_task(stream.check_tail())
+        req2 = await server.next_request()
+        assert req1.conn is not req2.conn
+        req1.respond(200, _TAIL)
+        req2.respond(200, _TAIL)
+        await asyncio.wait_for(asyncio.gather(first, second), 2)
+
+        (conns,) = client._pool._hosts.values()
+        assert len(conns) == 2
+        transports = [
+            pc._conn._writer.transport  # type: ignore[union-attr]
+            for pc in conns
+        ]
+        recv_tasks = [pc._conn._recv_task for pc in conns]
+
+        await client.close()
+        assert all(t.is_closing() for t in transports)
+        assert all(t is not None and t.done() for t in recv_tasks)
+
+
+async def test_cancelled_dial_is_not_joined_by_next_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        origin = f"http://127.0.0.1:{server.port}"
+        pool = client._pool
+        real_connect = client_module.Connection.connect
+        first_connecting = asyncio.Event()
+        release_first = asyncio.Event()
+        calls = 0
+
+        async def slow_first_connect(conn: client_module.Connection) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_connecting.set()
+                await release_first.wait()
+            await real_connect(conn)
+
+        monkeypatch.setattr(client_module.Connection, "connect", slow_first_connect)
+
+        first = asyncio.create_task(pool.checkout(origin))
+        await asyncio.wait_for(first_connecting.wait(), 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        # Immediately join before _dial_done() runs for the cancelled dial.
+        second = asyncio.create_task(pool.checkout(origin))
+        pc, state = await asyncio.wait_for(second, 2)
+        pc._conn.release_stream(None, state)
+        assert calls == 2
+        await client.close()

@@ -57,7 +57,8 @@ def pytest_runtest_makereport(item, call):
     if report.when == "call" or report.skipped:
         for marker in item.iter_markers("rule"):
             outcome = "failed" if hasattr(report, "wasxfail") else report.outcome
-            _outcomes.setdefault(marker.args[0], set()).add(outcome)
+            for rule in marker.args:
+                _outcomes.setdefault(rule, set()).add(outcome)
     id = _vector_id(item)
     if id is not None and report.when == "call" and report.failed:
         _failed.add(id)

@@ -568,7 +568,15 @@ class ConnectionPool:
             # carry; the rest dial further connections at the same time.
             dials = self._dials.setdefault(origin_key, [])
             dial = next(
-                (d for d in dials if d.joined < DEFAULT_MAX_STREAMS_PER_CONN), None
+                (
+                    d
+                    for d in dials
+                    if not d.abandoned
+                    and d.joined < DEFAULT_MAX_STREAMS_PER_CONN
+                    and not d.task.cancelling()
+                    and not d.task.cancelled()
+                ),
+                None,
             )
             if dial is None:
                 dial = _Dial(asyncio.create_task(self._dial(origin_key)))
@@ -593,6 +601,7 @@ class ConnectionPool:
             finally:
                 dial.waiting -= 1
                 if dial.waiting == 0 and not dial.task.done():
+                    dial.abandoned = True
                     dial.task.cancel()
 
             conn = pc._conn
@@ -756,17 +765,17 @@ class ConnectionPool:
             await asyncio.gather(*dial_tasks, return_exceptions=True)
 
             for conns in tuple(self._hosts.values()):
-                for pc in conns:
+                for pc in tuple(conns):
                     await pc.close(immediate=True)
             self._hosts.clear()
         except BaseException:
             # Cancelled part way. A later close() returns early, so drop the
             # sockets now without waiting.
-            for dials in self._dials.values():
-                for dial in dials:
+            for dials in tuple(self._dials.values()):
+                for dial in tuple(dials):
                     dial.task.cancel()
-            for conns in self._hosts.values():
-                for pc in conns:
+            for conns in tuple(self._hosts.values()):
+                for pc in tuple(conns):
                     pc._conn._abort_socket()
             self._hosts.clear()
             raise
@@ -1737,13 +1746,14 @@ def _raise_response_error(response: Response) -> Never:
 class _Dial:
     """A connection being established, and the checkouts waiting for it."""
 
-    __slots__ = ("joined", "task", "waiting")
+    __slots__ = ("abandoned", "joined", "task", "waiting")
 
     def __init__(self, task: asyncio.Task[_PooledConnection]) -> None:
         self.task = task
         # Checkouts that ever joined, and those still waiting.
         self.joined = 0
         self.waiting = 0
+        self.abandoned = False
 
 
 class _Checkout(NamedTuple):
