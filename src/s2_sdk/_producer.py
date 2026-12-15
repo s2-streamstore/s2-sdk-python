@@ -257,9 +257,10 @@ class Producer:
         """The session closed. Returns whether lingering records were dropped."""
         _, futs, _ = self._take_lingering()
         for fut in futs:
-            set_and_retrieve_future_exception(
-                fut, SessionClosedError("Producer is closed", failure)
-            )
+            err = SessionClosedError("Producer is closed", failure)
+            if failure is None:
+                err._in("Producer", self._error_scope)
+            set_and_retrieve_future_exception(fut, err)
         return bool(futs)
 
 

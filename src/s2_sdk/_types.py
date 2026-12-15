@@ -132,7 +132,7 @@ def _parse_endpoint(kind: str, value: object, *, basin: bool = False) -> _Endpoi
     else:
         host, sep, port_text = rest.partition(":")
         has_port = bool(sep)
-        is_ip = _is_ipv4(host[:-1] if host.endswith(".") else host)
+        is_ip = _is_ipv4(host)
         if not is_ip and not _is_dns_name(host):
             raise invalid("host must be a DNS name or an IP address")
     if has_port:
@@ -234,6 +234,7 @@ class Endpoints:
 
     __slots__ = ("_account", "_basin", "_direct")
 
+    @fallible
     def __init__(self, account: str | None = None, basin: str | None = None):
         if account is None or basin is None:
             raise ValidationError(

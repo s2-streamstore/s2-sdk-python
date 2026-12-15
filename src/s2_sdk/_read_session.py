@@ -304,7 +304,10 @@ class _ReadSessionBase(Generic[_T]):
 
     def _ending_of_iteration(self) -> BaseException:
         if self._state is _State.CLOSED:
-            return SessionClosedError(f"{self._name} is closed")
+            err = SessionClosedError(f"{self._name} is closed")
+            err._read_only = True
+            err._in(self._name, self._error_scope)
+            return err
         if self._failure is not None:
             return self._failure
         return StopAsyncIteration()
@@ -315,7 +318,8 @@ class _ReadSessionBase(Generic[_T]):
         self._state = state
         if failure is not None:
             failure._read_only = True
-            failure._in(self._name, self._error_scope, self._retries + 1)
+            attempts = None if isinstance(failure, AbortedError) else self._retries + 1
+            failure._in(self._name, self._error_scope, attempts)
         self._failure = failure
         self._buffer.clear()
         self._end_attempt()

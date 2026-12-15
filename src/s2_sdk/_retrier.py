@@ -8,15 +8,16 @@ import random
 import time
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from s2_sdk._exceptions import (
     ConnectionLostError,
     IndefiniteAppendError,
     S2Error,
     ServerError,
+    _current_read_only,
     current_operation,
-    operation_scope,
+    normalize_exception,
 )
 from s2_sdk._frame_signal import FrameSignal
 from s2_sdk._types import AppendRetryPolicy, RetryEvent
@@ -49,23 +50,46 @@ class Retrier:
         self.max_base_delay = max_base_delay
         self.track_append_uncertainty = track_append_uncertainty
 
-    async def __call__(self, f: Callable, *args, **kwargs):
+    async def __call__(
+        self,
+        f: Callable,
+        *args,
+        _parse: Callable[[Any], Any] | None = None,
+        **kwargs,
+    ):
         if self.pool is None:
-            return await self._call(f, *args, **kwargs)
+            return await self._call(f, *args, _parse=_parse, **kwargs)
         with self.pool.call():
-            return await self._call(f, *args, **kwargs)
+            return await self._call(f, *args, _parse=_parse, **kwargs)
 
-    async def _call(self, f: Callable, *args, **kwargs):
+    async def _call(
+        self,
+        f: Callable,
+        *args,
+        _parse: Callable[[Any], Any] | None = None,
+        **kwargs,
+    ):
         max_retries = self.max_retries
         attempt = 0
         prior_uncertainty = False
+        read_only = _current_read_only.get()
         while True:
             try:
-                return await f(*args, attempt=attempt + 1, **kwargs)
+                result = await f(*args, attempt=attempt + 1, **kwargs)
+                if _parse is not None:
+                    result = _parse(result)
+                return result
             except Exception as e:
+                if _parse is not None and not isinstance(e, S2Error):
+                    e = normalize_exception(e)
+                if read_only and isinstance(e, S2Error):
+                    e._read_only = True
+                closed = self.pool is not None and self.pool._closed
                 if (
-                    max_retries is None or attempt < max_retries
-                ) and self.should_retry_on(e):
+                    not closed
+                    and (max_retries is None or attempt < max_retries)
+                    and self.should_retry_on(e)
+                ):
                     if self.track_append_uncertainty and not has_no_side_effects(e):
                         prior_uncertainty = True
                     delay = compute_backoff(
@@ -85,7 +109,10 @@ class Retrier:
                         else max_retries - attempt - 1,
                     )
                     if self.on_retry is not None and isinstance(e, S2Error):
-                        operation, owner = current_operation.get() or ("", None)
+                        operation, scope = current_operation.get() or (
+                            "",
+                            (None, None),
+                        )
                         notify_retry(
                             self.on_retry,
                             e,
@@ -93,7 +120,7 @@ class Retrier:
                             None if max_retries is None else max_retries + 1,
                             delay,
                             operation,
-                            operation_scope(owner),
+                            scope,
                         )
                     await asyncio.sleep(delay)
                     attempt += 1

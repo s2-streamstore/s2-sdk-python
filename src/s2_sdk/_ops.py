@@ -12,7 +12,7 @@ import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk import _types as types
 from s2_sdk._append_session import AppendSession
 from s2_sdk._batching import validate_batching, validate_fencing_token
-from s2_sdk._client import ConnectionPool, HttpClient
+from s2_sdk._client import ConnectionPool, HttpClient, Response
 from s2_sdk._exceptions import (
     ProtocolError,
     ServerError,
@@ -234,7 +234,7 @@ class S2:
             )
         return self._basin_clients[name]
 
-    @fallible
+    @fallible(basin_arg=(1, "name"))
     async def create_basin(
         self,
         name: str,
@@ -268,16 +268,16 @@ class S2:
         if location is not None:
             json["location"] = location
 
-        response = await self._retrier(
+        return await self._retrier(
             self._account_client.unary_request,
             "POST",
             "/v1/basins",
             json=json,
             headers={"s2-request-token": _s2_request_token()},
+            _parse=lambda r: basin_info_from_json(r.json()),
         )
-        return basin_info_from_json(response.json())
 
-    @fallible
+    @fallible(basin_arg=(1, "name"))
     async def ensure_basin(
         self,
         name: str,
@@ -318,14 +318,17 @@ class S2:
                 json["config"] = basin_config_to_json(config)
             if location is not None:
                 json["location"] = location
-        response = await self._retrier(
-            self._account_client.unary_request, "PUT", _basin_path(name), json=json
-        )
-        return ensured_basin_info_from_json_and_headers(
-            response.json(), response.status_code, response.headers
+        return await self._retrier(
+            self._account_client.unary_request,
+            "PUT",
+            _basin_path(name),
+            json=json,
+            _parse=lambda r: ensured_basin_info_from_json_and_headers(
+                r.json(), r.status_code, r.headers
+            ),
         )
 
-    @fallible
+    @fallible(basin_arg=(1, "name"))
     def basin(self, name: str) -> "S2Basin":
         """Get an :class:`S2Basin` for performing basin-level operations.
 
@@ -377,13 +380,17 @@ class S2:
         if limit != 1000:
             params["limit"] = limit
 
-        response = await self._retrier(
-            self._account_client.unary_request, "GET", "/v1/basins", params=params
-        )
-        data = response.json()
-        return types.Page(
-            items=[basin_info_from_json(b) for b in data["basins"]],
-            has_more=data["has_more"],
+        def parse_page(r: Response) -> types.Page[types.BasinInfo]:
+            data = r.json()
+            items = [basin_info_from_json(b) for b in data["basins"]]
+            return _make_page(items, data["has_more"])
+
+        return await self._retrier(
+            self._account_client.unary_request,
+            "GET",
+            "/v1/basins",
+            params=params,
+            _parse=parse_page,
         )
 
     @read_only
@@ -426,10 +433,12 @@ class S2:
         Returns:
             Locations available to the account.
         """
-        response = await self._retrier(
-            self._account_client.unary_request, "GET", "/v1/locations"
+        return await self._retrier(
+            self._account_client.unary_request,
+            "GET",
+            "/v1/locations",
+            _parse=lambda r: [location_info_from_json(loc) for loc in r.json()],
         )
-        return [location_info_from_json(loc) for loc in response.json()]
 
     @read_only
     @fallible
@@ -439,10 +448,12 @@ class S2:
         Returns:
             The account's default location.
         """
-        response = await self._retrier(
-            self._account_client.unary_request, "GET", "/v1/locations/default"
+        return await self._retrier(
+            self._account_client.unary_request,
+            "GET",
+            "/v1/locations/default",
+            _parse=lambda r: location_info_from_json(r.json()),
         )
-        return location_info_from_json(response.json())
 
     @fallible
     async def set_default_location(self, location: str) -> types.LocationInfo:
@@ -455,15 +466,15 @@ class S2:
             The account's updated default location.
         """
         validate_location(location)
-        response = await self._retrier(
+        return await self._retrier(
             self._account_client.unary_request,
             "PUT",
             "/v1/locations/default",
             json=location,
+            _parse=lambda r: location_info_from_json(r.json()),
         )
-        return location_info_from_json(response.json())
 
-    @fallible
+    @fallible(basin_arg=(1, "name"))
     async def delete_basin(self, name: str) -> None:
         """Delete a basin. Succeeds if the basin does not exist.
 
@@ -473,6 +484,7 @@ class S2:
         Note:
             Basin deletion is asynchronous and may take several minutes to complete.
         """
+        validate_basin(name)
         await _ensure_deleted(
             self._retrier(
                 self._account_client.unary_request, "DELETE", _basin_path(name)
@@ -481,7 +493,7 @@ class S2:
         )
 
     @read_only
-    @fallible
+    @fallible(basin_arg=(1, "name"))
     async def get_basin_config(self, name: str) -> types.BasinConfig:
         """Get basin configuration.
 
@@ -491,12 +503,15 @@ class S2:
         Returns:
             Current configuration of the basin.
         """
-        response = await self._retrier(
-            self._account_client.unary_request, "GET", _basin_path(name)
+        validate_basin(name)
+        return await self._retrier(
+            self._account_client.unary_request,
+            "GET",
+            _basin_path(name),
+            _parse=lambda r: basin_config_from_json(r.json()),
         )
-        return basin_config_from_json(response.json())
 
-    @fallible
+    @fallible(basin_arg=(1, "name"))
     async def reconfigure_basin(
         self,
         name: str,
@@ -516,14 +531,15 @@ class S2:
         Note:
             Modifying ``default_stream_config`` only affects newly created streams.
         """
+        validate_basin(name)
         json = basin_reconfiguration_to_json(config)
-        response = await self._retrier(
+        return await self._retrier(
             self._account_client.unary_request,
             "PATCH",
             _basin_path(name),
             json=json,
+            _parse=lambda r: basin_config_from_json(r.json()),
         )
-        return basin_config_from_json(response.json())
 
     @fallible
     async def issue_access_token(
@@ -554,13 +570,13 @@ class S2:
         json = access_token_info_to_json(
             id, scope, auto_prefix_streams, expires_at, network_policy
         )
-        response = await self._definite_retrier(
+        return await self._definite_retrier(
             self._account_client.unary_request,
             "POST",
             "/v1/access-tokens",
             json=json,
+            _parse=lambda r: r.json()["access_token"],
         )
-        return response.json()["access_token"]
 
     @read_only
     @fallible
@@ -595,16 +611,19 @@ class S2:
         if limit != 1000:
             params["limit"] = limit
 
-        response = await self._retrier(
+        def parse_page(r: Response) -> types.Page[types.AccessTokenInfo]:
+            data = r.json()
+            items = [
+                access_token_info_from_json(info) for info in data["access_tokens"]
+            ]
+            return _make_page(items, data["has_more"])
+
+        return await self._retrier(
             self._account_client.unary_request,
             "GET",
             "/v1/access-tokens",
             params=params,
-        )
-        data = response.json()
-        return types.Page(
-            items=[access_token_info_from_json(info) for info in data["access_tokens"]],
-            has_more=data["has_more"],
+            _parse=parse_page,
         )
 
     @read_only
@@ -682,18 +701,19 @@ class S2:
         if limit != 1000:
             params["limit"] = limit
 
-        response = await self._retrier(
+        def parse_page(r: Response) -> types.Page[types.NetworkPolicyInfo]:
+            data = r.json()
+            items = [
+                network_policy_info_from_json(info) for info in data["network_policies"]
+            ]
+            return _make_page(items, data["has_more"])
+
+        return await self._retrier(
             self._account_client.unary_request,
             "GET",
             "/v1/network-policies",
             params=params,
-        )
-        data = response.json()
-        return types.Page(
-            items=[
-                network_policy_info_from_json(info) for info in data["network_policies"]
-            ],
-            has_more=data["has_more"],
+            _parse=parse_page,
         )
 
     @read_only
@@ -747,13 +767,13 @@ class S2:
         Returns:
             Information about the created policy.
         """
-        response = await self._definite_retrier(
+        return await self._definite_retrier(
             self._account_client.unary_request,
             "POST",
             "/v1/network-policies",
             json={"slug": slug, "policy": network_policy_to_json(policy)},
+            _parse=lambda r: network_policy_info_from_json(r.json()),
         )
-        return network_policy_info_from_json(response.json())
 
     @read_only
     @fallible
@@ -763,10 +783,12 @@ class S2:
         Args:
             id: Slug, or full ``<slug>.<nonce>`` reference.
         """
-        response = await self._retrier(
-            self._account_client.unary_request, "GET", _network_policy_path(id)
+        return await self._retrier(
+            self._account_client.unary_request,
+            "GET",
+            _network_policy_path(id),
+            _parse=lambda r: network_policy_info_from_json(r.json()),
         )
-        return network_policy_info_from_json(response.json())
 
     @fallible
     async def delete_network_policy(self, id: str) -> None:
@@ -809,16 +831,16 @@ class S2:
         Returns:
             List of metric values.
         """
-        response = await self._retrier(
+        return await self._retrier(
             self._account_client.unary_request,
             "GET",
             "/v1/metrics",
             params=_metrics_params(set.value, start, end, interval),
+            _parse=lambda r: metric_set_from_json(r.json()),
         )
-        return metric_set_from_json(response.json())
 
     @read_only
-    @fallible
+    @fallible(basin_arg=(1, "basin"))
     async def basin_metrics(
         self,
         basin: str,
@@ -842,16 +864,17 @@ class S2:
         Returns:
             List of metric values.
         """
-        response = await self._retrier(
+        validate_basin(basin)
+        return await self._retrier(
             self._account_client.unary_request,
             "GET",
             f"/v1/metrics/{_encode_path_segment(basin)}",
             params=_metrics_params(set.value, start, end, interval),
+            _parse=lambda r: metric_set_from_json(r.json()),
         )
-        return metric_set_from_json(response.json())
 
     @read_only
-    @fallible
+    @fallible(basin_arg=(1, "basin"), stream_arg=(2, "stream"))
     async def stream_metrics(
         self,
         basin: str,
@@ -877,7 +900,8 @@ class S2:
         Returns:
             List of metric values.
         """
-        response = await self._retrier(
+        validate_basin(basin)
+        return await self._retrier(
             self._account_client.unary_request,
             "GET",
             (
@@ -885,8 +909,8 @@ class S2:
                 f"/{_encode_path_segment(stream)}"
             ),
             params=_metrics_params(set.value, start, end, interval),
+            _parse=lambda r: metric_set_from_json(r.json()),
         )
-        return metric_set_from_json(response.json())
 
 
 class S2Basin:
@@ -940,7 +964,7 @@ class S2Basin:
         """Basin name."""
         return self._name
 
-    @fallible
+    @fallible(stream_arg=(1, "name"))
     async def create_stream(
         self,
         name: str,
@@ -966,16 +990,16 @@ class S2Basin:
         if config is not None:
             json["config"] = stream_config_to_json(config)
 
-        response = await self._retrier(
+        return await self._retrier(
             self._client.unary_request,
             "POST",
             "/v1/streams",
             json=json,
             headers={"s2-request-token": _s2_request_token()},
+            _parse=lambda r: stream_info_from_json(r.json()),
         )
-        return stream_info_from_json(response.json())
 
-    @fallible
+    @fallible(stream_arg=(1, "name"))
     async def ensure_stream(
         self,
         name: str,
@@ -1005,14 +1029,17 @@ class S2Basin:
         """
         validate_stream(name)
         json = stream_config_to_json(config)
-        response = await self._retrier(
-            self._client.unary_request, "PUT", _stream_path(name), json=json
-        )
-        return ensured_stream_info_from_json_and_headers(
-            response.json(), response.status_code, response.headers
+        return await self._retrier(
+            self._client.unary_request,
+            "PUT",
+            _stream_path(name),
+            json=json,
+            _parse=lambda r: ensured_stream_info_from_json_and_headers(
+                r.json(), r.status_code, r.headers
+            ),
         )
 
-    @fallible
+    @fallible(stream_arg=(1, "name"))
     def stream(
         self,
         name: str,
@@ -1090,13 +1117,17 @@ class S2Basin:
         if limit != 1000:
             params["limit"] = limit
 
-        response = await self._retrier(
-            self._client.unary_request, "GET", "/v1/streams", params=params
-        )
-        data = response.json()
-        return types.Page(
-            items=[stream_info_from_json(s) for s in data["streams"]],
-            has_more=data["has_more"],
+        def parse_page(r: Response) -> types.Page[types.StreamInfo]:
+            data = r.json()
+            items = [stream_info_from_json(s) for s in data["streams"]]
+            return _make_page(items, data["has_more"])
+
+        return await self._retrier(
+            self._client.unary_request,
+            "GET",
+            "/v1/streams",
+            params=params,
+            _parse=parse_page,
         )
 
     @read_only
@@ -1133,7 +1164,7 @@ class S2Basin:
             assert last is not None
             start_after = last
 
-    @fallible
+    @fallible(stream_arg=(1, "name"))
     async def delete_stream(self, name: str) -> None:
         """Delete a stream. Succeeds if the stream does not exist.
 
@@ -1149,7 +1180,7 @@ class S2Basin:
         )
 
     @read_only
-    @fallible
+    @fallible(stream_arg=(1, "name"))
     async def get_stream_config(self, name: str) -> types.StreamConfig:
         """Get stream configuration.
 
@@ -1159,12 +1190,14 @@ class S2Basin:
         Returns:
             Current configuration of the stream.
         """
-        response = await self._retrier(
-            self._client.unary_request, "GET", _stream_path(name)
+        return await self._retrier(
+            self._client.unary_request,
+            "GET",
+            _stream_path(name),
+            _parse=lambda r: stream_config_from_json(r.json()),
         )
-        return stream_config_from_json(response.json())
 
-    @fallible
+    @fallible(stream_arg=(1, "name"))
     async def reconfigure_stream(
         self,
         name: str,
@@ -1182,10 +1215,13 @@ class S2Basin:
             Updated stream configuration.
         """
         json = stream_reconfiguration_to_json(config)
-        response = await self._retrier(
-            self._client.unary_request, "PATCH", _stream_path(name), json=json
+        return await self._retrier(
+            self._client.unary_request,
+            "PATCH",
+            _stream_path(name),
+            json=json,
+            _parse=lambda r: stream_config_from_json(r.json()),
         )
-        return stream_config_from_json(response.json())
 
 
 class S2Stream:
@@ -1283,13 +1319,13 @@ class S2Stream:
             The tail position — the next sequence number to be assigned and the
             timestamp of the last record on the stream.
         """
-        response = await self._retrier(
+        return await self._retrier(
             self._client.unary_request,
             "GET",
             _stream_path(self.name, "/records/tail"),
             headers=self._request_headers(encrypted=False),
+            _parse=lambda r: tail_from_json(r.json()),
         )
-        return tail_from_json(response.json())
 
     @fallible
     async def append(self, inp: types.AppendInput) -> types.AppendAck:
@@ -1307,7 +1343,15 @@ class S2Stream:
         proto = append_input_to_proto(inp)
         body = proto.SerializeToString()
 
-        response = await self._append_retrier(
+        def parse_ack(response: Response) -> types.AppendAck:
+            ack = pb.AppendAck()
+            try:
+                ack.ParseFromString(response.content)
+            except DecodeError as e:
+                raise ProtocolError(f"Append ack could not be decoded: {e}") from e
+            return validated_append_ack(ack, num_records, match_seq_num)
+
+        return await self._append_retrier(
             self._client.unary_request,
             "POST",
             _stream_path(self.name, "/records"),
@@ -1318,13 +1362,8 @@ class S2Stream:
                     "accept": "application/x-protobuf",
                 },
             ),
+            _parse=parse_ack,
         )
-        ack = pb.AppendAck()
-        try:
-            ack.ParseFromString(response.content)
-        except DecodeError as e:
-            raise ProtocolError(f"Append ack could not be decoded: {e}") from e
-        return validated_append_ack(ack, num_records, match_seq_num)
 
     @fallible
     def append_session(
@@ -1466,19 +1505,23 @@ class S2Stream:
             else self._retrier
         )
 
-        response = await retrier(
+        def parse_read(response: Response) -> types.ReadBatch:
+            proto_batch = pb.ReadBatch()
+            try:
+                proto_batch.ParseFromString(response.content)
+            except DecodeError as e:
+                raise ProtocolError(f"Read batch could not be decoded: {e}") from e
+            return read_batch_from_proto(proto_batch)
+
+        return await retrier(
             self._client.unary_request,
             "GET",
             _stream_path(self.name, "/records"),
             params=params,
             headers=self._request_headers({"accept": "application/x-protobuf"}),
             extra_timeout=float(wait or 0),
+            _parse=parse_read,
         )
-
-        proto_batch = pb.ReadBatch()
-        proto_batch.ParseFromString(response.content)
-        batch = read_batch_from_proto(proto_batch)
-        return batch
 
     @fallible
     def read_session(
@@ -1584,11 +1627,21 @@ def _encode_path_segment(value: str) -> str:
     return quote(value, safe="")
 
 
+def _make_page(items: list[Any], has_more: Any) -> types.Page[Any]:
+    if not isinstance(has_more, bool):
+        raise ProtocolError(f"Listing returned invalid has_more: {has_more!r}")
+    if not items and has_more:
+        raise ProtocolError("Listing returned an empty page with more to come")
+    return types.Page(items=items, has_more=has_more)
+
+
 def _check_page(last: str | None, has_more: bool, start_after: str) -> None:
     """Reject a page that would make listing loop forever or go backwards."""
     if last is None:
         if has_more:
             raise ProtocolError("Listing returned an empty page with more to come")
+    elif has_more and last == "":
+        raise ProtocolError("Listing returned an empty key with more to come")
     elif start_after and last.encode() <= start_after.encode():
         raise ProtocolError(
             f"Listing returned {last!r}, which is not after {start_after!r}"

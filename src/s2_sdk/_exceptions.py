@@ -451,7 +451,9 @@ def normalize_exception(e: BaseException) -> BaseException:
     return error
 
 
-def _raise_normalized_exception(e: Exception, f: Any, args: tuple[Any, ...]):
+def _raise_normalized_exception(
+    e: Exception, f: Any, scope: tuple[str | None, str | None]
+):
     # A TypeError with no frame below the wrapper came from binding the call's
     # arguments. It is a bug in the calling code, so it is not turned into an S2Error.
     if (
@@ -461,10 +463,15 @@ def _raise_normalized_exception(e: Exception, f: Any, args: tuple[Any, ...]):
     ):
         raise
     normalized = normalize_exception(e)
-    _locate(normalized, f, args)
+    _locate(normalized, f, scope)
     if normalized is e:
         raise
     raise normalized from e
+
+
+# True while a read-only coroutine is running, so Retrier marks errors definite
+# before notifying on_retry.
+_current_read_only: ContextVar[bool] = ContextVar("s2_sdk_read_only", default=False)
 
 
 def read_only(f: _F) -> _F:
@@ -484,29 +491,29 @@ def read_only(f: _F) -> _F:
 
     @wraps(f)
     async def coro_wrapper(*args, **kwargs):
+        token = _current_read_only.set(True)
         try:
             return await f(*args, **kwargs)
         except S2Error as e:
             e._read_only = True
             raise
+        finally:
+            _current_read_only.reset(token)
 
     return cast(_F, async_gen_wrapper if isasyncgenfunction(f) else coro_wrapper)
 
 
-def _locate(e: Exception, f: Any, args: tuple[Any, ...]) -> None:
+def _locate(e: Exception, f: Any, scope: tuple[str | None, str | None]) -> None:
     if isinstance(e, S2Error):
-        owner = args[0] if args else None
-        e._in(
-            f.__qualname__.removesuffix(".__init__"),
-            operation_scope(owner),
-        )
+        op = f.__qualname__.removesuffix(".__init__")
+        e._in(op, scope)
+        if isinstance(e, IndefiniteAppendError):
+            e.final_attempt_error._in(op, scope, e._attempts)
 
 
-# The innermost public call in progress and the object it was called on. The
-# object's basin and stream are looked up only when an error or retry needs
-# them, since this is set on every call.
-current_operation: ContextVar[tuple[str, Any] | None] = ContextVar(
-    "s2_sdk_operation", default=None
+# The innermost public call in progress and its (basin, stream) scope.
+current_operation: ContextVar[tuple[str, tuple[str | None, str | None]] | None] = (
+    ContextVar("s2_sdk_operation", default=None)
 )
 
 
@@ -515,13 +522,43 @@ def operation_scope(owner: Any) -> tuple[str | None, str | None]:
     return getattr(owner, "_error_scope", (None, None))
 
 
-def _fallible(f: _F, requests: bool) -> _F:
+def _extract_str_arg(
+    args: tuple[Any, ...], kwargs: dict[str, Any], index: int, name: str
+) -> str | None:
+    val = args[index] if len(args) > index else kwargs.get(name)
+    return val if isinstance(val, str) else None
+
+
+def _resolve_scope(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    basin_arg: tuple[int, str] | None,
+    stream_arg: tuple[int, str] | None,
+) -> tuple[str | None, str | None]:
+    owner = args[0] if args else None
+    basin, stream = operation_scope(owner)
+    if basin_arg is not None:
+        basin = _extract_str_arg(args, kwargs, *basin_arg)
+    if stream_arg is not None:
+        stream = _extract_str_arg(args, kwargs, *stream_arg)
+    return basin, stream
+
+
+def _fallible(
+    f: _F,
+    requests: bool,
+    *,
+    basin_arg: tuple[int, str] | None = None,
+    stream_arg: tuple[int, str] | None = None,
+) -> _F:
     @wraps(f)
     def sync_wrapper(*args, **kwargs):
         try:
             return f(*args, **kwargs)
         except Exception as e:
-            _raise_normalized_exception(e, f, args)
+            _raise_normalized_exception(
+                e, f, _resolve_scope(args, kwargs, basin_arg, stream_arg)
+            )
 
     @wraps(f)
     async def async_gen_wrapper(*args, **kwargs):
@@ -529,16 +566,18 @@ def _fallible(f: _F, requests: bool) -> _F:
             async for val in f(*args, **kwargs):
                 yield val
         except Exception as e:
-            _raise_normalized_exception(e, f, args)
+            _raise_normalized_exception(
+                e, f, _resolve_scope(args, kwargs, basin_arg, stream_arg)
+            )
 
     @wraps(f)
     async def coro_wrapper(*args, **kwargs):
-        owner = args[0] if args else None
-        token = current_operation.set((f.__qualname__, owner))
+        scope = _resolve_scope(args, kwargs, basin_arg, stream_arg)
+        token = current_operation.set((f.__qualname__, scope))
         try:
             return await f(*args, **kwargs)
         except Exception as e:
-            _raise_normalized_exception(e, f, args)
+            _raise_normalized_exception(e, f, scope)
         finally:
             current_operation.reset(token)
 
@@ -547,7 +586,9 @@ def _fallible(f: _F, requests: bool) -> _F:
         try:
             return await f(*args, **kwargs)
         except Exception as e:
-            _raise_normalized_exception(e, f, args)
+            _raise_normalized_exception(
+                e, f, _resolve_scope(args, kwargs, basin_arg, stream_arg)
+            )
 
     if iscoroutinefunction(f):
         return cast(_F, coro_wrapper if requests else local_coro_wrapper)
@@ -557,8 +598,25 @@ def _fallible(f: _F, requests: bool) -> _F:
         return cast(_F, sync_wrapper)
 
 
-def fallible(f: _F) -> _F:
-    return _fallible(f, requests=True)
+@overload
+def fallible(f: _F) -> _F: ...
+@overload
+def fallible(
+    *,
+    basin_arg: tuple[int, str] | None = None,
+    stream_arg: tuple[int, str] | None = None,
+) -> Callable[[_F], _F]: ...
+def fallible(
+    f: _F | None = None,
+    *,
+    basin_arg: tuple[int, str] | None = None,
+    stream_arg: tuple[int, str] | None = None,
+) -> _F | Callable[[_F], _F]:
+    if f is not None:
+        return _fallible(f, requests=True)
+    return lambda fn: _fallible(
+        fn, requests=True, basin_arg=basin_arg, stream_arg=stream_arg
+    )
 
 
 def fallible_local(f: _F) -> _F:

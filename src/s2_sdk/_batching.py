@@ -173,6 +173,7 @@ class BatchAccumulator:
         self._bytes = 0
 
 
+@fallible
 def batch_records(
     records: Iterable[AppendRecord],
     *,
@@ -257,6 +258,7 @@ class Batcher(AsyncIterator[AppendInput]):
         "_records",
     )
 
+    @fallible
     def __init__(
         self,
         records: AsyncIterable[AppendRecord],

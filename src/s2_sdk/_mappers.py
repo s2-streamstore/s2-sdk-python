@@ -1,4 +1,5 @@
 import json
+import math
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -7,6 +8,7 @@ import s2_sdk._generated.s2.v1.s2_pb2 as pb
 from s2_sdk._exceptions import ProtocolError, ValidationError
 from s2_sdk._types import (
     _U32_MAX,
+    _U64_MAX,
     UNSET,
     AccessTokenInfo,
     AccessTokenScope,
@@ -240,6 +242,12 @@ def stream_config_header(config: StreamConfig) -> str:
     return json.dumps(stream_config_to_json(config) or {}, separators=(",", ":"))
 
 
+def _check_server_int(name: str, value: Any, hi: int = _U64_MAX) -> int:
+    if type(value) is not int or not (0 <= value <= hi):
+        raise ProtocolError(f"Invalid {name}: {value!r}")
+    return value
+
+
 def stream_config_from_json(data: dict[str, Any]) -> StreamConfig:
     retention_policy: int | Literal["infinite"] | Unknown | None = None
     rp = data.get("retention_policy")
@@ -256,7 +264,13 @@ def stream_config_from_json(data: dict[str, Any]) -> StreamConfig:
         )
 
     doe = data.get("delete_on_empty")
-    delete_on_empty_min_age = doe.get("min_age_secs") if doe else None
+    delete_on_empty_min_age: int | None = None
+    if doe:
+        raw_min_age = doe.get("min_age_secs")
+        if raw_min_age is not None:
+            delete_on_empty_min_age = _check_server_int(
+                "delete_on_empty.min_age_secs", raw_min_age
+            )
 
     return StreamConfig(
         storage_class=data.get("storage_class"),
@@ -283,7 +297,7 @@ def _retention_policy_from_json(
     if "infinite" in data:
         return "infinite"
     if "age" in data:
-        return data["age"]
+        return _check_server_int("retention_policy.age", data["age"])
     return _unknown_kind(data)
 
 
@@ -434,6 +448,12 @@ def access_token_info_to_json(
         "auto_prefix_streams": auto_prefix_streams,
     }
     if expires_at is not None:
+        if (
+            not isinstance(expires_at, datetime)
+            or expires_at.tzinfo is None
+            or expires_at.utcoffset() is None
+        ):
+            raise ValidationError("expires_at must be a timezone-aware datetime")
         result["expires_at"] = expires_at.isoformat()
     if network_policy is not None:
         result["network_policy"] = network_policy
@@ -527,10 +547,22 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def _datapoints(values: list[Any]) -> list[tuple[datetime, float]]:
-    try:
-        return [(_EPOCH + timedelta(seconds=int(v[0])), float(v[1])) for v in values]
-    except (OverflowError, OSError, ValueError) as e:
-        raise ProtocolError(f"Metric timestamp is out of range: {e}") from e
+    if not isinstance(values, list):
+        raise ProtocolError(f"Invalid metric datapoints: {values!r}")
+    result: list[tuple[datetime, float]] = []
+    for v in values:
+        if not isinstance(v, (list, tuple)) or len(v) != 2:
+            raise ProtocolError(f"Invalid metric datapoint: {v!r}")
+        ts = _check_server_int("metric timestamp", v[0], hi=_U32_MAX)
+        val = v[1]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+        ):
+            raise ProtocolError(f"Invalid metric value: {val!r}")
+        result.append((_EPOCH + timedelta(seconds=ts), float(val)))
+    return result
 
 
 def metric_set_from_json(
@@ -582,7 +614,12 @@ def metric_set_from_json(
 
 def tail_from_json(data: dict[str, Any]) -> StreamPosition:
     tail = data["tail"]
-    return StreamPosition(seq_num=tail["seq_num"], timestamp=tail["timestamp"])
+    if not isinstance(tail, dict):
+        raise ProtocolError(f"Invalid tail response: {tail!r}")
+    return StreamPosition(
+        seq_num=_check_server_int("tail.seq_num", tail["seq_num"]),
+        timestamp=_check_server_int("tail.timestamp", tail["timestamp"]),
+    )
 
 
 def append_record_to_proto(record: AppendRecord) -> pb.AppendRecord:

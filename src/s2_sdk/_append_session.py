@@ -456,7 +456,8 @@ class AppendSession:
         decides the outcome of each pending batch."""
         for e in (error, failure):
             if e is not None:
-                e._in(self._name, self._error_scope, self._retries + 1)
+                attempts = None if isinstance(e, AbortedError) else self._retries + 1
+                e._in(self._name, self._error_scope, attempts)
         batches = tuple(self._pending)
         self._pending.clear()
         self._sent = 0

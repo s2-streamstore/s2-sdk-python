@@ -1,5 +1,5 @@
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -7,14 +7,19 @@ import pytest
 
 from s2_sdk import (
     S2,
+    AbortedError,
     AccessTokenScope,
     AppendInput,
     AppendRecord,
+    BasinMetricSet,
     BasinReconfiguration,
+    Batcher,
+    Batching,
     ConnectError,
     Encryption,
     Endpoints,
     EnsureStatus,
+    IndefiniteAppendError,
     NetworkPolicy,
     ProtocolError,
     PublicNetCidrs,
@@ -25,7 +30,9 @@ from s2_sdk import (
     S2Error,
     SeqNum,
     ServerError,
+    SessionClosedError,
     StreamConfig,
+    StreamMetricSet,
     StreamReconfiguration,
     Timeout,
     TimeoutError,
@@ -33,6 +40,7 @@ from s2_sdk import (
     TimestampingReconfiguration,
     Unknown,
     ValidationError,
+    batch_records,
 )
 from s2_sdk._client import HttpClient
 from s2_sdk._mappers import (
@@ -382,3 +390,250 @@ async def test_enum_and_bool_settings_validate_eagerly() -> None:
     with pytest.raises(ValidationError):
         await stream.read(start=SeqNum(0), clamp=1)  # type: ignore[arg-type]
     await client.close()
+
+
+@pytest.mark.rule("C9")
+async def test_basin_name_validated_across_all_basin_taking_ops() -> None:
+    client = _client()
+    for bad in ("bad", "abcdefgh\n", "Bad-Basin"):
+        with pytest.raises(ValidationError):
+            await client.delete_basin(bad)
+        with pytest.raises(ValidationError):
+            await client.get_basin_config(bad)
+        with pytest.raises(ValidationError):
+            await client.reconfigure_basin(bad, config=BasinReconfiguration())
+        with pytest.raises(ValidationError):
+            await client.basin_metrics(bad, set=BasinMetricSet.STORAGE)
+        with pytest.raises(ValidationError):
+            await client.stream_metrics(bad, "s", set=StreamMetricSet.STORAGE)
+    await client.close()
+
+
+@pytest.mark.rule("C1", "C3", "E7")
+def test_access_token_ows_and_trailing_dot_ipv4_and_fallible_constructors() -> None:
+    for bad_token in (" ", "\t", " tok", "tok ", "tok\t", "\ttok"):
+        with pytest.raises(ValidationError):
+            S2(bad_token)
+
+    with pytest.raises(ValidationError) as ep_err:
+        Endpoints(account="127.0.0.1.", basin="127.0.0.1.")
+    assert str(ep_err.value).startswith("Endpoints:")
+
+    with pytest.raises(ValidationError) as br_err:
+        batch_records([], batching=Batching(max_batch_records=0))
+    assert "max_batch_records" in str(br_err.value)
+
+    async def empty():
+        return
+        yield
+
+    with pytest.raises(ValidationError) as b_err:
+        Batcher(empty(), batching=Batching(max_batch_records=0))
+    assert "max_batch_records" in str(b_err.value)
+
+
+@pytest.mark.rule("D4")
+async def test_issue_access_token_rejects_naive_expires_at() -> None:
+    client = _client()
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        await client.issue_access_token(
+            "tok",
+            scope=AccessTokenScope(),
+            expires_at=datetime(2026, 1, 1, 0, 0, 0),
+        )
+    await client.close()
+
+
+@pytest.mark.rule("M6", "M7")
+async def test_list_page_rejects_empty_with_has_more_and_empty_key_loop() -> None:
+    async with MockServer() as server:
+        client = _mock_client(server, retry=Retry(max_attempts=1))
+        basin = client.basin(_BASIN)
+
+        # M6: empty page with has_more=True fails on all 4 list_* page methods.
+        cases = [
+            (lambda: client.list_basins(), b'{"basins":[],"has_more":true}'),
+            (
+                lambda: client.list_access_tokens(),
+                b'{"access_tokens":[],"has_more":true}',
+            ),
+            (
+                lambda: client.list_network_policies(),
+                b'{"network_policies":[],"has_more":true}',
+            ),
+            (lambda: basin.list_streams(), b'{"streams":[],"has_more":true}'),
+        ]
+        for call, payload in cases:
+            task: asyncio.Future[Any] = asyncio.ensure_future(call())
+            req = await server.next_request()
+            req.respond(200, payload, headers={"content-type": "application/json"})
+            with pytest.raises(ProtocolError):
+                await task
+
+        # M7: non-empty page whose last key is "" with has_more=True would loop on page 1.
+        async def drain_streams() -> None:
+            async for _ in basin.list_all_streams():
+                pass
+
+        drain_task = asyncio.ensure_future(drain_streams())
+        req = await server.next_request()
+        req.respond(
+            200,
+            b'{"streams":[{"name":"","created_at":"2026-01-01T00:00:00Z"}],"has_more":true}',
+            headers={"content-type": "application/json"},
+        )
+        with pytest.raises(ProtocolError):
+            await drain_task
+        await client.close()
+
+
+@pytest.mark.rule("E4", "E7", "T11")
+async def test_retry_event_read_only_and_argument_scopes_and_closed_client() -> None:
+    events: list[RetryEvent] = []
+    async with MockServer() as server:
+        client = _mock_client(
+            server,
+            retry=Retry(
+                max_attempts=2,
+                min_base_delay=timedelta(0),
+                max_base_delay=timedelta(0),
+                on_retry=events.append,
+            ),
+        )
+        basin = client.basin(_BASIN)
+        stream = basin.stream("my-stream")
+
+        # Read-only on_retry sees has_no_side_effects == True on indefinite errors.
+        call: asyncio.Future[Any] = asyncio.ensure_future(stream.check_tail())
+        req = await server.next_request()
+        req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        req = await server.next_request()
+        req.respond(
+            200,
+            b'{"tail":{"seq_num":1,"timestamp":2}}',
+            headers={"content-type": "application/json"},
+        )
+        await call
+        assert len(events) == 1
+        assert events[0].error.has_no_side_effects is True
+        assert events[0].basin == _BASIN and events[0].stream == "my-stream"
+
+        # Argument-scoped basin on S2.get_basin_config and S2.basin_metrics.
+        events.clear()
+        call = asyncio.ensure_future(client.get_basin_config(_BASIN))
+        for _ in range(2):
+            req = await server.next_request()
+            req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        with pytest.raises(ServerError) as err:
+            await call
+        assert f"basin={_BASIN!r}" in str(err.value)
+        assert "(after 2 attempts)" in str(err.value)
+        assert (
+            len(events) == 1 and events[0].basin == _BASIN and events[0].stream is None
+        )
+
+        # Argument-scoped basin + stream on S2.stream_metrics and S2Basin.reconfigure_stream.
+        events.clear()
+        call = asyncio.ensure_future(
+            client.stream_metrics(_BASIN, "my-stream", set=StreamMetricSet.STORAGE)
+        )
+        for _ in range(2):
+            req = await server.next_request()
+            req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        with pytest.raises(ServerError) as err:
+            await call
+        assert f"basin={_BASIN!r}" in str(err.value)
+        assert "stream='my-stream'" in str(err.value)
+        assert events[0].basin == _BASIN and events[0].stream == "my-stream"
+
+        events.clear()
+        call = asyncio.ensure_future(
+            basin.reconfigure_stream("my-stream", config=StreamReconfiguration())
+        )
+        for _ in range(2):
+            req = await server.next_request()
+            req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        with pytest.raises(ServerError) as err:
+            await call
+        assert f"basin={_BASIN!r}" in str(err.value)
+        assert "stream='my-stream'" in str(err.value)
+        assert events[0].basin == _BASIN and events[0].stream == "my-stream"
+
+        # Post-retry ProtocolError reports attempt count (E7).
+        call = asyncio.ensure_future(stream.check_tail())
+        req = await server.next_request()
+        req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        req = await server.next_request()
+        req.respond(
+            200,
+            b'{"tail":{"seq_num":-1,"timestamp":0}}',
+            headers={"content-type": "application/json"},
+        )
+        with pytest.raises(ProtocolError) as proto_err:
+            await call
+        assert "(after 2 attempts)" in str(proto_err.value)
+
+        # IndefiniteAppendError locates final_attempt_error too (E7).
+        call = asyncio.ensure_future(
+            stream.append(AppendInput([AppendRecord(b"hi")], match_seq_num=0))
+        )
+        req = await server.next_request()
+        req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        req = await server.next_request()
+        req.respond(412, b'{"seq_num_mismatch":5}')
+        with pytest.raises(IndefiniteAppendError) as indef_err:
+            await call
+        assert f"basin={_BASIN!r}" in str(indef_err.value.final_attempt_error)
+        assert "stream='my-stream'" in str(indef_err.value.final_attempt_error)
+        assert "(after 2 attempts)" in str(indef_err.value.final_attempt_error)
+
+        # Clean-close ReadSession and ReadBatchSession SessionClosedError carry scope (E7).
+        rs = stream.read_session(start=SeqNum(0))
+        await rs.close()
+        with pytest.raises(SessionClosedError) as rs_err:
+            await anext(rs)
+        assert f"ReadSession basin={_BASIN!r} stream='my-stream':" in str(rs_err.value)
+
+        rbs = stream.read_batch_session(start=SeqNum(0))
+        await rbs.close()
+        with pytest.raises(SessionClosedError) as rbs_err:
+            await anext(rbs)
+        assert f"ReadBatchSession basin={_BASIN!r} stream='my-stream':" in str(
+            rbs_err.value
+        )
+
+        # Out-of-band AbortedError on session after retry does not report attempts (E7).
+        rs2 = stream.read_session(start=SeqNum(0))
+        pull = asyncio.ensure_future(anext(rs2))
+        req = await server.next_request()
+        req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        req = await server.next_request()
+        await client.close()
+        with pytest.raises(AbortedError) as ab_err:
+            await pull
+        assert "after 2 attempts" not in str(ab_err.value)
+
+
+@pytest.mark.rule("T11")
+async def test_on_retry_skipped_when_client_closes_as_attempt_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[RetryEvent] = []
+    client = S2(
+        "token",
+        retry=Retry(
+            max_attempts=3,
+            min_base_delay=timedelta(0),
+            max_base_delay=timedelta(0),
+            on_retry=events.append,
+        ),
+    )
+
+    async def fail_and_close(self, *args, **kwargs):
+        await client.close()
+        raise ServerError(503, "busy", "unavailable")
+
+    monkeypatch.setattr(HttpClient, "unary_request", fail_and_close)
+    with pytest.raises(AbortedError):
+        await client.list_basins()
+    assert events == []

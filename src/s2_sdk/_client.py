@@ -509,16 +509,23 @@ class _Call:
         self._pool._calls.discard(self)
         if not self._aborted:
             return
-        # Same accounting as asyncio.timeout(): the cancellation is ours unless
-        # the caller has canceled the task as well.
-        ours = self._task.uncancel() <= self._cancelling
-        if exc is None or not (ours or isinstance(exc, Exception)):
-            return
-        raise AbortedError("Client was closed while the call was in flight") from None
+        if exc_type is asyncio.CancelledError:
+            # Same accounting as asyncio.timeout(): the cancellation is ours unless
+            # the caller has canceled the task as well.
+            if self._task.uncancel() > self._cancelling:
+                return
+            raise AbortedError(
+                "Client was closed while the call was in flight"
+            ) from None
+        if isinstance(exc, Exception):
+            raise AbortedError(
+                "Client was closed while the call was in flight"
+            ) from None
 
     def _abort(self) -> None:
         self._aborted = True
-        self._task.cancel()
+        if asyncio.current_task() is not self._task:
+            self._task.cancel()
 
 
 class ConnectionPool:

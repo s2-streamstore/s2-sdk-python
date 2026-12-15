@@ -17,14 +17,14 @@ from s2_sdk._types import (
     _check_int,
 )
 
-_BASIN_NAME_REGEX = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+_BASIN_NAME_REGEX = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 
 def validate_basin(name: str) -> None:
     if (
         isinstance(name, str)
         and (8 <= len(name) <= 48)
-        and _BASIN_NAME_REGEX.match(name)
+        and _BASIN_NAME_REGEX.fullmatch(name)
     ):
         return
     raise ValidationError(f"Invalid basin name: {name}")
@@ -42,7 +42,9 @@ def validate_stream(name: str) -> None:
     raise ValidationError(f"Invalid stream name: {name!r}")
 
 
-_ACCESS_TOKEN_REGEX = re.compile(r"[\t\x20-\x7e\x80-\xff]+")
+_ACCESS_TOKEN_REGEX = re.compile(
+    r"[\x21-\x7e\x80-\xff](?:[\t\x20-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?"
+)
 
 
 def validate_access_token(token: str) -> None:
