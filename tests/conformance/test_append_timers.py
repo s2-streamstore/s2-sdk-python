@@ -69,8 +69,9 @@ async def test_ack_timer_restarts_with_each_ack_and_idle_timer_follows_the_last(
             request.respond(200)
             request.send_ack(_ack(0))
             await asyncio.wait_for(ticket, STEP_TIMEOUT)
-            await asyncio.sleep(1.5 * idle_timeout)
-            assert request.closed.is_set()
+            acked_at = loop.time()
+            await asyncio.wait_for(request.closed.wait(), STEP_TIMEOUT)
+            assert loop.time() - acked_at < request_timeout
             await session.close()
 
 
@@ -207,3 +208,62 @@ async def test_bytearray_and_in_flight_mutation_snapshotted_for_append() -> None
             req2.send_ack(_ack(1))
             await asyncio.wait_for(ticket, STEP_TIMEOUT)
             await session.close()
+
+
+async def test_producer_record_acks_have_independent_batch_acks() -> None:
+    async with MockServer() as server:
+        url = f"http://127.0.0.1:{server.port}"
+        async with S2("token", endpoints=Endpoints(account=url, basin=url)) as client:
+            stream = client.basin("my-basin-1").stream("test")
+            producer = stream.producer(
+                batching=Batching(max_batch_records=2, linger=timedelta(seconds=5))
+            )
+            t0 = await producer.submit(AppendRecord(b"a"))
+            t1 = await producer.submit(AppendRecord(b"b"))
+            req = await server.next_request()
+            req.respond(200)
+            req.send_ack(
+                {
+                    "start": {"seq_num": 0, "timestamp": 100},
+                    "end": {"seq_num": 2, "timestamp": 100},
+                    "tail": {"seq_num": 2, "timestamp": 100},
+                }
+            )
+            ack0 = await asyncio.wait_for(t0, STEP_TIMEOUT)
+            ack1 = await asyncio.wait_for(t1, STEP_TIMEOUT)
+            ack0.batch.tail.seq_num = 9999
+            assert ack1.batch.tail.seq_num == 2
+            await producer.close()
+
+
+async def test_abort_during_definite_error_teardown_gives_session_closed_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import s2_sdk._client as client_module
+    from s2_sdk import SessionClosedError
+
+    teardown_entered = asyncio.Event()
+    release_teardown = asyncio.Event()
+    real_reset = client_module.Connection.reset_stream
+
+    async def slow_reset(self: client_module.Connection, stream_id: int) -> None:
+        teardown_entered.set()
+        await release_teardown.wait()
+        await real_reset(self, stream_id)
+
+    monkeypatch.setattr(client_module.Connection, "reset_stream", slow_reset)
+
+    async with MockServer() as server:
+        url = f"http://127.0.0.1:{server.port}"
+        async with S2("token", endpoints=Endpoints(account=url, basin=url)) as client:
+            stream = client.basin("my-basin-1").stream("test")
+            session = stream.append_session()
+            ticket = await session.submit(AppendInput([AppendRecord(b"x")]))
+            req = await server.next_request()
+            req.respond(404, b'{"code":"stream_not_found","message":"missing"}')
+            await asyncio.wait_for(teardown_entered.wait(), STEP_TIMEOUT)
+
+            session.abort()
+            release_teardown.set()
+            with pytest.raises(SessionClosedError):
+                await asyncio.wait_for(ticket, STEP_TIMEOUT)

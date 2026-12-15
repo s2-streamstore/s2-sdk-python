@@ -69,8 +69,6 @@
 .. autoclass:: StreamPosition()
     :members:
 
-    :members:
-
 .. autoclass:: ReadBatch()
     :members:
 
@@ -85,6 +83,10 @@
 
 .. autoclass:: HeartbeatEvent()
     :members:
+
+.. autodata:: ReadEvent
+
+.. autodata:: ReadBatchEvent
 
 .. autoclass:: RetryEvent()
     :members:
@@ -106,6 +108,16 @@
 
 
 .. autofunction:: metered_bytes
+
+.. autodata:: MIN_RECORD_BYTES
+
+.. autodata:: MAX_RECORD_BYTES
+
+.. autodata:: MAX_BATCH_RECORDS
+
+.. autodata:: MAX_BATCH_BYTES
+
+.. autodata:: MAX_FENCING_TOKEN_BYTES
 
 .. autoclass:: Batcher
     :members:

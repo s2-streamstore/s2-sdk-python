@@ -46,9 +46,8 @@ from s2_sdk._types import (
     Compression,
     Retry,
     _AppendStatus,
-    metered_bytes,
 )
-from s2_sdk._validators import validate_append_input
+from s2_sdk._validators import validate_append_input_and_meter
 
 if TYPE_CHECKING:
     from s2_sdk._producer import Producer
@@ -115,11 +114,13 @@ class _Batch:
 
 
 class _Attempt:
-    __slots__ = ("advised", "ended", "progress", "reader", "retired")
+    __slots__ = ("advised", "definite_error", "ended", "progress", "reader", "retired")
 
     def __init__(self) -> None:
         # Ended: nothing more is sent on this request.
         self.ended = False
+        # Failed with a definite (no-side-effects) error before teardown completed.
+        self.definite_error = False
         # Acting on reconnect advice: no further batch starts on this request.
         self.advised = False
         # Received at least one ack.
@@ -247,8 +248,7 @@ class AppendSession:
                 accepted.
         """
         self._check_open()
-        nbytes = metered_bytes(inp.records)
-        validate_append_input(inp, nbytes)
+        nbytes = validate_append_input_and_meter(inp)
         encoded = _encode_input(inp, self._compression)
         num_records = len(inp.records)
         match_seq_num = inp.match_seq_num
@@ -306,8 +306,9 @@ class AppendSession:
     def _abort(self, cause: BaseException | None = None) -> None:
         if self._state.ended:
             return
-        for batch in islice(self._pending, self._sent):
-            batch.maybe_appended = True
+        if not self._attempt.definite_error:
+            for batch in islice(self._pending, self._sent):
+                batch.maybe_appended = True
         error = AbortedError(f"{self._name} was aborted")
         error.__cause__ = cause
         lingering = self._owner is not None and self._owner._has_lingering()
@@ -316,10 +317,10 @@ class AppendSession:
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         if exc_val is not None and not isinstance(exc_val, Exception):
             self._abort(exc_val)
-            return False
+            return
         try:
             await self.close()
         except asyncio.CancelledError as e:
@@ -330,7 +331,6 @@ class AppendSession:
             # the session's failure.
             if exc_val is None:
                 raise
-        return False
 
     def _check_open(self) -> None:
         if self._state.status != "open":
@@ -601,69 +601,74 @@ class AppendSession:
             content=self._body(attempt),
             attempt=number,
         ) as response:
-            if response.status_code != 200:
-                if 200 <= response.status_code < 300:
-                    raise ProtocolError(
-                        f"Append session got unexpected status {response.status_code}"
-                    )
-                await response.raise_error()
-            response.check_session_headers()
-
-            started = loop.time()
-            messages = read_messages(response.aiter_bytes(), self._compression)
-
-            async def read_acks() -> None:
-                async for message in messages:
-                    self._handle_ack(message, attempt, response)
-                    if self._state.ended or (attempt.advised and self._sent == 0):
-                        return
-                    if not self._pending:
-                        # The idle deadline can be sooner than the timer set
-                        # for the ack deadline.
-                        self._wake_reader(
-                            max(self._idle_since, started) + _IDLE_TIMEOUT
-                        )
-                raise ConnectionLostError("Append session response ended")
-
-            def deadline() -> float:
-                if self._pending:
-                    return max(self._oldest_since, started) + ack_timeout
-                return max(self._idle_since, started) + _IDLE_TIMEOUT
-
-            # One task reads every ack: a task and a timed wait per ack cost
-            # more than handling the ack.
-            reader = attempt.reader = loop.create_task(read_acks())
             try:
-                while not self._state.ended:
-                    if attempt.advised and self._sent == 0:
-                        logger.debug("reconnecting append session on server advice")
-                        return
-                    target = deadline()
-                    wake = self._read_wake = loop.create_future()
-                    self._read_deadline = target
-                    try:
-                        await asyncio.wait(
-                            (reader, wake),
-                            timeout=max(0.0, target - loop.time()),
-                            return_when=asyncio.FIRST_COMPLETED,
+                if response.status_code != 200:
+                    if 200 <= response.status_code < 300:
+                        raise ProtocolError(
+                            f"Append session got unexpected status {response.status_code}"
                         )
-                    finally:
-                        self._read_wake = None
-                        self._read_deadline = None
-                    if reader.done():
-                        reader.result()
-                    elif not wake.done() and loop.time() >= deadline():
-                        # Acks move the deadline later without resetting the
-                        # timer, so it is checked again when the timer fires.
-                        if self._pending:
-                            response.retire_connection()
-                            raise TimeoutError("Append session ack timeout")
-                        return
-            finally:
-                attempt.ended = True
-                if not reader.done():
-                    reader.cancel()
-                await asyncio.gather(reader, return_exceptions=True)
+                    await response.raise_error()
+                response.check_session_headers()
+
+                started = loop.time()
+                messages = read_messages(response.aiter_bytes(), self._compression)
+
+                async def read_acks() -> None:
+                    async for message in messages:
+                        self._handle_ack(message, attempt, response)
+                        if self._state.ended or (attempt.advised and self._sent == 0):
+                            return
+                        if not self._pending:
+                            # The idle deadline can be sooner than the timer set
+                            # for the ack deadline.
+                            self._wake_reader(
+                                max(self._idle_since, started) + _IDLE_TIMEOUT
+                            )
+                    raise ConnectionLostError("Append session response ended")
+
+                def deadline() -> float:
+                    if self._pending:
+                        return max(self._oldest_since, started) + ack_timeout
+                    return max(self._idle_since, started) + _IDLE_TIMEOUT
+
+                # One task reads every ack: a task and a timed wait per ack cost
+                # more than handling the ack.
+                reader = attempt.reader = loop.create_task(read_acks())
+                try:
+                    while not self._state.ended:
+                        if attempt.advised and self._sent == 0:
+                            logger.debug("reconnecting append session on server advice")
+                            return
+                        target = deadline()
+                        wake = self._read_wake = loop.create_future()
+                        self._read_deadline = target
+                        try:
+                            await asyncio.wait(
+                                (reader, wake),
+                                timeout=max(0.0, target - loop.time()),
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            self._read_wake = None
+                            self._read_deadline = None
+                        if reader.done():
+                            reader.result()
+                        elif not wake.done() and loop.time() >= deadline():
+                            # Acks move the deadline later without resetting the
+                            # timer, so it is checked again when the timer fires.
+                            if self._pending:
+                                response.retire_connection()
+                                raise TimeoutError("Append session ack timeout")
+                            return
+                finally:
+                    attempt.ended = True
+                    if not reader.done():
+                        reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+            except Exception as e:
+                if normalize_exception(e).has_no_side_effects:
+                    attempt.definite_error = True
+                raise
 
     def _handle_ack(
         self, message: Message, attempt: _Attempt, response: StreamingResponse

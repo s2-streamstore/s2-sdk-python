@@ -34,6 +34,42 @@ class TestCompression:
         with pytest.raises(ValueError):
             decompress(data[:-8], Compression.GZIP, 100)
 
+    def test_decompress_rejects_truncated_zstd(self):
+        import io
+
+        data = compress(b"hello world " * 500, Compression.ZSTD)
+        for cut in (1, 2, 5, 10, len(data) - 1):
+            with pytest.raises(ValueError):
+                decompress(data[:-cut], Compression.ZSTD, 100_000)
+            with pytest.raises(ValueError):
+                decompress(data[:-cut], Compression.ZSTD)
+
+        # Streaming frame (no content size in header) truncated by 1 byte.
+        buf = io.BytesIO()
+        with zstandard.ZstdCompressor().stream_writer(buf, closefd=False) as w:
+            w.write(b"hello world " * 500)
+        stream_frame = buf.getvalue()
+        assert (
+            decompress(stream_frame, Compression.ZSTD, 100_000) == b"hello world " * 500
+        )
+        with pytest.raises(ValueError):
+            decompress(stream_frame[:-1], Compression.ZSTD, 100_000)
+
+        # Multi-frame payload with truncated second frame or trailing garbage.
+        part1 = compress(b"part1", Compression.ZSTD)
+        part2 = compress(b"part2", Compression.ZSTD)
+        with pytest.raises(ValueError):
+            decompress(part1 + part2[:-1], Compression.ZSTD, 100_000)
+        with pytest.raises(ValueError):
+            decompress(part1 + b"junk", Compression.ZSTD, 100_000)
+
+        # Streaming zip-bomb without content size in header still enforces max_size.
+        bomb_buf = io.BytesIO()
+        with zstandard.ZstdCompressor().stream_writer(bomb_buf, closefd=False) as w:
+            w.write(b"\x00" * (2 * 1024 * 1024))
+        with pytest.raises(ValueError):
+            decompress(bomb_buf.getvalue(), Compression.ZSTD, 64 * 1024)
+
     def test_none_passthrough(self):
         data = b"hello world"
         assert compress(data, Compression.NONE) == data

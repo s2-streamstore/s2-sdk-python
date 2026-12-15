@@ -791,3 +791,185 @@ async def test_cancelled_dial_is_not_joined_by_next_caller(
         pc._conn.release_stream(None, state)
         assert calls == 2
         await client.close()
+
+
+async def test_cancelled_uploads_reset_h2_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling during send_headers/send_headers_with_body flush must reset
+    the HTTP/2 stream so h2 does not leak open streams until TooManyStreamsError."""
+    async with MockServer() as server:
+        client = _client(server, retry=Retry(max_attempts=1))
+        stream = client.basin("my-basin-1").stream("s")
+
+        # Establish one pooled connection first.
+        warm = asyncio.create_task(stream.check_tail())
+        (await server.next_request()).respond(200, _TAIL)
+        await asyncio.wait_for(warm, 2)
+        (pooled,) = (pc for pcs in client._pool._hosts.values() for pc in pcs)
+        conn = pooled._conn
+        assert conn._h2 is not None
+
+        drain_started = asyncio.Event()
+        real_drain = asyncio.StreamWriter.drain
+        block_drain = True
+
+        async def maybe_block_drain(self: asyncio.StreamWriter) -> None:
+            if block_drain:
+                drain_started.set()
+                await asyncio.Future()
+            await real_drain(self)
+
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", maybe_block_drain)
+
+        payload = AppendInput([AppendRecord(b"x" * 1024)])
+        for _ in range(10):
+            drain_started.clear()
+            call = asyncio.create_task(stream.append(payload))
+            await asyncio.wait_for(drain_started.wait(), 2)
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            assert conn._h2.open_outbound_streams == 0
+
+        # The same connection remains usable for subsequent requests.
+        block_drain = False
+        tail = asyncio.create_task(stream.check_tail())
+        while True:
+            req = await server.next_request()
+            if req.headers[":method"] == "GET":
+                break
+        req.respond(200, _TAIL)
+        assert (await asyncio.wait_for(tail, 2)).seq_num == 0
+        await client.close()
+
+
+@pytest.mark.rule("E2")
+async def test_early_error_response_to_large_upload_is_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the server answers a large upload with 404/429 before granting
+    window updates (or before the upload finishes), the caller gets the server
+    error instead of TimeoutError or ConnectionLostError."""
+    monkeypatch.setattr(
+        h2.connection.H2Connection,
+        "acknowledge_received_data",
+        lambda self, size, stream_id: None,
+    )
+    async with MockServer() as server:
+        client = _client(
+            server,
+            timeout=Timeout(request=timedelta(seconds=1.0)),
+            retry=Retry(max_attempts=1),
+        )
+        stream = client.basin("my-basin-1").stream("s")
+        big_input = AppendInput([AppendRecord(b"x" * 200_000)])
+
+        call = asyncio.create_task(stream.append(big_input))
+        req = await server.next_request()
+        req.respond(404, b'{"code":"stream_not_found","message":"no such stream"}')
+        with pytest.raises(ServerError) as err:
+            await asyncio.wait_for(call, 2)
+        assert err.value.status == 404
+        assert err.value.code == "stream_not_found"
+        assert err.value.has_no_side_effects is True
+        await client.close()
+
+
+async def test_cancelled_connection_close_aborts_socket_and_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        tail = asyncio.create_task(client.basin("my-basin-1").stream("s").check_tail())
+        (await server.next_request()).respond(200, _TAIL)
+        await asyncio.wait_for(tail, 2)
+        (pooled,) = (pc for pcs in client._pool._hosts.values() for pc in pcs)
+        conn = pooled._conn
+        assert conn._writer is not None
+        transport = conn._writer.transport
+        tasks = [t for t in (conn._keepalive_task, conn._recv_task) if t is not None]
+
+        drain_started = asyncio.Event()
+
+        async def stalled_drain(self: asyncio.StreamWriter) -> None:
+            drain_started.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", stalled_drain)
+
+        closing = asyncio.create_task(conn.close())
+        await asyncio.wait_for(drain_started.wait(), 2)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+
+        await asyncio.sleep(0)
+        assert transport.is_closing()
+        assert all(t.done() for t in tasks)
+        await client.close()
+
+
+@pytest.mark.rule("T8")
+async def test_cancelling_unary_call_on_stalled_socket_returns_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        stream = client.basin("my-basin-1").stream("s")
+        call = asyncio.create_task(stream.check_tail())
+        await server.next_request()
+
+        async def never_drains(self: asyncio.StreamWriter) -> None:
+            await asyncio.Future()
+
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", never_drains)
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert loop.time() - started < 0.5
+        await client.close()
+
+
+@pytest.mark.rule("C13b")
+async def test_keepalive_wakes_immediately_after_idle_period(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_module, "KEEPALIVE_INTERVAL", 0.15)
+    monkeypatch.setattr(client_module, "KEEPALIVE_TIMEOUT", 0.08)
+    async with MockServer() as server:
+        client = _client(server, retry=Retry(max_attempts=1))
+        stream = client.basin("my-basin-1").stream("s")
+
+        # Use the connection once, then let it sit idle past KEEPALIVE_INTERVAL.
+        tail = asyncio.create_task(stream.check_tail())
+        req1 = await server.next_request()
+        req1.respond(200, _TAIL)
+        await asyncio.wait_for(tail, 2)
+
+        await asyncio.sleep(0.22)
+        # Pause the server transport so keep-alive PINGs go unacknowledged.
+        transport = req1.conn.transport
+        assert transport is not None
+        transport.pause_reading()
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(ConnectionLostError, match="PING"):
+            await asyncio.wait_for(stream.check_tail(), 2)
+        # Must probe promptly on reuse (around KEEPALIVE_TIMEOUT), not wait a
+        # full extra KEEPALIVE_INTERVAL before sending the first PING.
+        assert loop.time() - started < 0.2
+        await client.close()
+
+
+async def test_retire_gives_each_pending_stream_its_own_error() -> None:
+    conn = client_module.Connection("127.0.0.1", 1, None, 1.0)
+    s1 = conn.reserve_stream()
+    s2 = conn.reserve_stream()
+    conn.retire()
+    assert isinstance(s1.error, ConnectionLostError)
+    assert isinstance(s2.error, ConnectionLostError)
+    assert s1.error is not s2.error

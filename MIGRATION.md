@@ -104,6 +104,10 @@ subclasses changed:
 - `SeqNumMismatchError.expected_seq_num` is now `assignable_seq_num`.
 - `FencingTokenMismatchError.expected_fencing_token` is now
   `current_fencing_token`.
+- `SeqNumMismatchError`, `FencingTokenMismatchError`, and `ReadUnwrittenError`
+  now take `(message, assignable_seq_num)`, `(message, current_fencing_token)`,
+  and `(message, tail)` instead of `(code, message, status_code, ...)` (the
+  HTTP status is fixed by each subclass).
 - `AppendIndefiniteFailureError` is now `IndefiniteAppendError`.
 - Every error has `is_retryable`, `has_no_side_effects` and `root_cause()`.
   Use them instead of matching on codes to decide whether to retry.
@@ -484,9 +488,10 @@ integers, and `start` / `end` accept a `datetime` as well as an `int`.
 - After `S2.close()`, calls on the client and on its basins and streams fail
   with `ClientClosedError`.
 - `Retry.on_retry` is a new optional callback. The SDK calls it with a
-  `RetryEvent` (error, attempt, delay, operation, basin and stream) each time a
-  failed attempt of a call or session is about to be retried. Use it to count
-  retries or to notice a session that keeps reconnecting.
+  `RetryEvent` (error, attempt, max_attempts, delay, operation, basin and
+  stream) each time a failed attempt of a call or session is about to be
+  retried. Use it to count retries or to notice a session that keeps
+  reconnecting.
 
 ### Behavior changes
 

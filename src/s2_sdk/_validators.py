@@ -1,8 +1,9 @@
 import base64
 import re
+from collections.abc import Sequence
 from inspect import iscoroutinefunction
 
-from s2_sdk._batching import validate_fencing_token
+from s2_sdk._batching import validate_fencing_token, validate_record_shape
 from s2_sdk._exceptions import ValidationError
 from s2_sdk._types import (
     _U64_MAX,
@@ -15,6 +16,7 @@ from s2_sdk._types import (
     Timeout,
     _check_duration,
     _check_int,
+    metered_bytes,
 )
 
 _BASIN_NAME_REGEX = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
@@ -118,6 +120,23 @@ def validate_retry(retry: Retry) -> None:
             raise ValidationError(
                 "Retry.on_retry must be a plain function, not a coroutine function"
             )
+
+
+def validate_append_input_and_meter(inp: AppendInput) -> int:
+    if not isinstance(inp, AppendInput):
+        raise ValidationError(f"inp must be an AppendInput, got {type(inp).__name__}")
+    records = inp.records
+    if not isinstance(records, Sequence) or isinstance(
+        records, (str, bytes, bytearray)
+    ):
+        raise ValidationError(
+            f"AppendInput.records must be a sequence of AppendRecord, got {type(records).__name__}"
+        )
+    for record in records:
+        validate_record_shape(record)
+    num_bytes = metered_bytes(records)
+    validate_append_input(inp, num_bytes)
+    return num_bytes
 
 
 def validate_append_input(inp: AppendInput, num_bytes: int) -> None:

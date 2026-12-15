@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence
 from typing import Any, Self
 
 from s2_sdk._exceptions import ValidationError, fallible
@@ -23,13 +23,21 @@ from s2_sdk._types import (
 
 
 def validate_fencing_token(token: str | None) -> None:
-    if token is not None and len(token.encode()) > MAX_FENCING_TOKEN_BYTES:
+    if token is None:
+        return
+    if not isinstance(token, str):
+        raise ValidationError(f"fencing_token must be a str or None, got {token!r}")
+    if len(token.encode()) > MAX_FENCING_TOKEN_BYTES:
         raise ValidationError(
             f"Fencing token must not exceed {MAX_FENCING_TOKEN_BYTES} bytes"
         )
 
 
 def validate_batching(batching: Batching) -> None:
+    if not isinstance(batching, Batching):
+        raise ValidationError(
+            f"batching must be a Batching, got {type(batching).__name__}"
+        )
     _check_int("max_batch_records", batching.max_batch_records, 1, MAX_BATCH_RECORDS)
     _check_int(
         "max_batch_bytes", batching.max_batch_bytes, MIN_RECORD_BYTES, MAX_BATCH_BYTES
@@ -37,8 +45,36 @@ def validate_batching(batching: Batching) -> None:
     _check_duration("linger", batching.linger)
 
 
+def validate_record_shape(record: object) -> None:
+    """Validate that ``record`` is an :class:`AppendRecord` with bytes/bytearray body and headers."""
+    if not isinstance(record, AppendRecord):
+        raise ValidationError(
+            f"record must be an AppendRecord, got {type(record).__name__}"
+        )
+    if not isinstance(record.body, (bytes, bytearray)):
+        raise ValidationError(
+            f"record.body must be bytes or bytearray, got {type(record.body).__name__}"
+        )
+    headers = record.headers
+    if not isinstance(headers, Sequence) or isinstance(
+        headers, (str, bytes, bytearray)
+    ):
+        raise ValidationError(
+            "record.headers must be a sequence of (bytes, bytes) pairs"
+        )
+    for item in headers:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not isinstance(item[0], (bytes, bytearray))
+            or not isinstance(item[1], (bytes, bytearray))
+        ):
+            raise ValidationError("record.headers items must be (bytes, bytes) pairs")
+
+
 def validate_record(record: AppendRecord, max_batch_bytes: int) -> int:
     """Check a record that is to be batched, returning its metered bytes."""
+    validate_record_shape(record)
     nbytes = _record_metered_bytes(record)
     if nbytes > MAX_RECORD_BYTES:
         raise ValidationError(

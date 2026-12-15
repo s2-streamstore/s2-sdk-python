@@ -62,13 +62,12 @@ from s2_sdk._types import (
     Retry,
     Timeout,
     _UnsetType,
-    metered_bytes,
 )
 from s2_sdk._validators import (
     encryption_key_header,
     validate_access_token,
     validate_access_token_id,
-    validate_append_input,
+    validate_append_input_and_meter,
     validate_basin,
     validate_compression,
     validate_location,
@@ -204,9 +203,8 @@ class S2:
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type, exc_value, traceback) -> bool:
+    async def __aexit__(self, exc_type, exc_value, traceback) -> None:
         await self.close()
-        return False
 
     def __getitem__(self, name: str) -> "S2Basin":
         return self.basin(name)
@@ -945,6 +943,10 @@ class S2:
         Returns:
             List of metric values.
         """
+        if not isinstance(set, types.AccountMetricSet):
+            raise ValidationError(
+                f"set must be an AccountMetricSet enum value, got {set!r}"
+            )
         params = _metrics_params(set.value, start, end, interval)
         if token_ids is not None:
             if isinstance(token_ids, (str, bytes)):
@@ -998,6 +1000,10 @@ class S2:
             List of metric values.
         """
         validate_basin(basin)
+        if not isinstance(set, types.BasinMetricSet):
+            raise ValidationError(
+                f"set must be a BasinMetricSet enum value, got {set!r}"
+            )
         return await self._retrier(
             self._account_client.unary_request,
             "GET",
@@ -1039,6 +1045,11 @@ class S2:
             List of metric values.
         """
         validate_basin(basin)
+        validate_stream(stream)
+        if not isinstance(set, types.StreamMetricSet):
+            raise ValidationError(
+                f"set must be a StreamMetricSet enum value, got {set!r}"
+            )
         return await self._retrier(
             self._account_client.unary_request,
             "GET",
@@ -1581,7 +1592,7 @@ class S2Stream:
         Returns:
             Acknowledgement with assigned sequence numbers and tail position.
         """
-        validate_append_input(inp, metered_bytes(inp.records))
+        validate_append_input_and_meter(inp)
         num_records = len(inp.records)
         match_seq_num = inp.match_seq_num
         proto = append_input_to_proto(inp)
@@ -1963,6 +1974,10 @@ def _metrics_params(
     if end is not None:
         params["end"] = _metrics_timestamp("end", end)
     if interval is not None:
+        if not isinstance(interval, types.TimeseriesInterval):
+            raise ValidationError(
+                f"interval must be a TimeseriesInterval enum value, got {interval!r}"
+            )
         params["interval"] = interval.value
     return params
 

@@ -1,6 +1,6 @@
 import json
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -79,10 +79,22 @@ def basin_config_to_json(config: BasinConfig | None) -> dict[str, Any] | None:
             config.default_stream_config
         )
     if config.stream_cipher is not None:
+        if not isinstance(config.stream_cipher, Encryption):
+            raise ValidationError(
+                f"stream_cipher must be an Encryption enum value, got {config.stream_cipher!r}"
+            )
         result["stream_cipher"] = config.stream_cipher.value
     if config.create_stream_on_append is not None:
+        if not isinstance(config.create_stream_on_append, bool):
+            raise ValidationError(
+                f"create_stream_on_append must be a bool, got {config.create_stream_on_append!r}"
+            )
         result["create_stream_on_append"] = config.create_stream_on_append
     if config.create_stream_on_read is not None:
+        if not isinstance(config.create_stream_on_read, bool):
+            raise ValidationError(
+                f"create_stream_on_read must be a bool, got {config.create_stream_on_read!r}"
+            )
         result["create_stream_on_read"] = config.create_stream_on_read
     return result
 
@@ -170,14 +182,30 @@ def stream_config_to_json(config: StreamConfig | None) -> dict[str, Any] | None:
         )
     result: dict[str, Any] = {}
     if config.storage_class is not None:
+        if not isinstance(config.storage_class, str):
+            raise ValidationError(
+                f"storage_class must be a str, got {config.storage_class!r}"
+            )
         result["storage_class"] = config.storage_class
     if config.retention_policy is not None:
         result["retention_policy"] = _retention_policy_to_json(config.retention_policy)
     if config.timestamping is not None:
+        if not isinstance(config.timestamping, Timestamping):
+            raise ValidationError(
+                f"timestamping must be a Timestamping, got {type(config.timestamping).__name__}"
+            )
         ts: dict[str, Any] = {}
         if config.timestamping.mode is not None:
+            if not isinstance(config.timestamping.mode, TimestampingMode):
+                raise ValidationError(
+                    f"timestamping.mode must be a TimestampingMode enum value, got {config.timestamping.mode!r}"
+                )
             ts["mode"] = config.timestamping.mode.value
         if config.timestamping.uncapped is not None:
+            if not isinstance(config.timestamping.uncapped, bool):
+                raise ValidationError(
+                    f"timestamping.uncapped must be a bool, got {config.timestamping.uncapped!r}"
+                )
             ts["uncapped"] = config.timestamping.uncapped
         result["timestamping"] = ts
     if config.delete_on_empty_min_age is not None:
@@ -409,6 +437,10 @@ def _rw_perms_to_json(perm: Permission | None) -> dict[str, bool] | None:
             return {"write": True}
         case Permission.READ_WRITE:
             return {"read": True, "write": True}
+        case _:
+            raise ValidationError(
+                f"permission must be a Permission enum value, got {perm!r}"
+            )
 
 
 def _rw_perms_from_json(data: dict[str, Any] | None) -> Permission | None:
@@ -432,6 +464,14 @@ def access_token_info_to_json(
     expires_at: datetime | None,
     network_policy: str | None = None,
 ) -> dict[str, Any]:
+    if not isinstance(scope, AccessTokenScope):
+        raise ValidationError(
+            f"scope must be an AccessTokenScope, got {type(scope).__name__}"
+        )
+    if not isinstance(auto_prefix_streams, bool):
+        raise ValidationError(
+            f"auto_prefix_streams must be a bool, got {auto_prefix_streams!r}"
+        )
     scope_json: dict[str, Any] = {}
     if scope.basins is not None:
         scope_json["basins"] = _resource_set_to_json(scope.basins)
@@ -440,6 +480,10 @@ def access_token_info_to_json(
     if scope.access_tokens is not None:
         scope_json["access_tokens"] = _resource_set_to_json(scope.access_tokens)
     if scope.op_groups is not None:
+        if not isinstance(scope.op_groups, OperationGroupPermissions):
+            raise ValidationError(
+                f"scope.op_groups must be an OperationGroupPermissions, got {type(scope.op_groups).__name__}"
+            )
         og: dict[str, Any] = {}
         if scope.op_groups.account is not None:
             og["account"] = _rw_perms_to_json(scope.op_groups.account)
@@ -449,7 +493,18 @@ def access_token_info_to_json(
             og["stream"] = _rw_perms_to_json(scope.op_groups.stream)
         scope_json["op_groups"] = og
     if scope.ops:
-        scope_json["ops"] = [op.value for op in scope.ops]
+        if not isinstance(scope.ops, Sequence) or isinstance(
+            scope.ops, (str, bytes, bytearray)
+        ):
+            raise ValidationError("scope.ops must be a sequence of Operation values")
+        ops_json: list[str] = []
+        for op in scope.ops:
+            if not isinstance(op, Operation):
+                raise ValidationError(
+                    f"scope.ops items must be Operation enum values, got {op!r}"
+                )
+            ops_json.append(op.value)
+        scope_json["ops"] = ops_json
 
     result: dict[str, Any] = {
         "id": id,
@@ -465,6 +520,10 @@ def access_token_info_to_json(
             raise ValidationError("expires_at must be a timezone-aware datetime")
         result["expires_at"] = expires_at.isoformat()
     if network_policy is not None:
+        if not isinstance(network_policy, str):
+            raise ValidationError(
+                f"network_policy must be a str, got {network_policy!r}"
+            )
         result["network_policy"] = network_policy
     return result
 
@@ -501,20 +560,48 @@ def access_token_info_from_json(data: dict[str, Any]) -> AccessTokenInfo:
 
 
 def network_policy_to_json(policy: NetworkPolicy) -> dict[str, Any]:
+    if not isinstance(policy, NetworkPolicy):
+        raise ValidationError(
+            f"policy must be a NetworkPolicy, got {type(policy).__name__}"
+        )
     result: dict[str, Any] = {}
     match policy.public_net:
+        case None:
+            pass
         case PublicNetCidrs(cidrs=cidrs):
+            if (
+                not isinstance(cidrs, Sequence)
+                or isinstance(cidrs, (str, bytes, bytearray))
+                or not all(isinstance(c, str) for c in cidrs)
+            ):
+                raise ValidationError("public_net.cidrs must be a sequence of str")
             result["public_net"] = {"cidrs": list(cidrs)}
         case Unknown(kind=kind):
             raise ValidationError(
                 f"Cannot send unrecognized public network policy {kind!r}"
             )
+        case other:
+            raise ValidationError(
+                f"public_net must be PublicNetCidrs or None, got {type(other).__name__}"
+            )
     match policy.private_net:
+        case None:
+            pass
         case AwsPrivateNetPolicy(vpce_ids=vpce_ids):
+            if (
+                not isinstance(vpce_ids, Sequence)
+                or isinstance(vpce_ids, (str, bytes, bytearray))
+                or not all(isinstance(v, str) for v in vpce_ids)
+            ):
+                raise ValidationError("private_net.vpce_ids must be a sequence of str")
             result["private_net"] = {"aws": {"vpce_ids": list(vpce_ids)}}
         case Unknown(kind=kind):
             raise ValidationError(
                 f"Cannot send unrecognized private network policy {kind!r}"
+            )
+        case other:
+            raise ValidationError(
+                f"private_net must be AwsPrivateNetPolicy or None, got {type(other).__name__}"
             )
     return result
 

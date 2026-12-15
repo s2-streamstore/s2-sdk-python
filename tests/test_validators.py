@@ -100,3 +100,48 @@ async def test_list_rejects_a_limit_that_is_not_a_non_negative_integer(limit):
         ):
             with pytest.raises(ValidationError, match="limit"):
                 await call(limit=limit)
+
+
+async def test_wrong_typed_configs_and_inputs_raise_validation_error():
+    from s2_sdk import (
+        S2,
+        AccessTokenScope,
+        BasinConfig,
+        NetworkPolicy,
+        StreamConfig,
+        Timestamping,
+    )
+
+    async with S2("token") as s2:
+        basin = s2.basin("my-basin-1")
+        stream = basin.stream("my-stream")
+
+        bad_calls = [
+            s2.create_basin(
+                "my-basin-1",
+                config=BasinConfig(stream_cipher="aegis-256"),  # type: ignore[arg-type]
+            ),
+            basin.create_stream(
+                "my-stream",
+                config=StreamConfig(
+                    timestamping=Timestamping(mode="client-prefer")  # type: ignore[arg-type]
+                ),
+            ),
+            s2.issue_access_token(
+                "tok-1",
+                scope=AccessTokenScope(ops=["read"]),  # type: ignore[list-item]
+            ),
+            s2.create_network_policy(
+                "slug",
+                policy=NetworkPolicy(public_net="1.2.3.4/32"),  # type: ignore[arg-type]
+            ),
+            s2.account_metrics(set="active-basins"),  # type: ignore[arg-type]
+            s2.basin_metrics("my-basin-1", set="storage"),  # type: ignore[arg-type]
+            s2.stream_metrics("my-basin-1", "my-stream", set="storage"),  # type: ignore[arg-type]
+            stream.append(AppendInput(records=None)),  # type: ignore[arg-type]
+            stream.append_session().submit(AppendInput(records=None)),  # type: ignore[arg-type]
+        ]
+        for coro in bad_calls:
+            with pytest.raises(ValidationError) as exc:
+                await coro
+            assert exc.value.has_no_side_effects is True

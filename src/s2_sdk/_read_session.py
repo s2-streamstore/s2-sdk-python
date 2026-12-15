@@ -361,9 +361,8 @@ class _ReadSessionBase(Generic[_T]):
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         await self.close()
-        return False
 
     async def _pull(self, *, until_caught_up: bool) -> _T:
         while True:

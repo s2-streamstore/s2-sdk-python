@@ -193,10 +193,10 @@ class Producer:
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         if exc_val is not None and not isinstance(exc_val, Exception):
             self._session._abort(exc_val)
-            return False
+            return
         try:
             await self.close()
         except asyncio.CancelledError as e:
@@ -205,7 +205,6 @@ class Producer:
         except S2Error:
             if exc_val is None:
                 raise
-        return False
 
     def _has_lingering(self) -> bool:
         return bool(self._lingering)
@@ -237,7 +236,10 @@ class Producer:
                 return
             for i, fut in enumerate(futs):
                 fut.set_result(
-                    RecordAck(seq_num=outcome.start.seq_num + i, batch=outcome)
+                    RecordAck(
+                        seq_num=outcome.start.seq_num + i,
+                        batch=outcome if i == 0 else outcome._copy(),
+                    )
                 )
 
         inp = pb.AppendInput(

@@ -305,10 +305,8 @@ async def _number_validity(field: str, value: Any) -> str:
 
 
 async def _opens(open_and_close: Callable[[], Awaitable[None]]) -> str:
-    """Validity of opening a session. Only ``ValidationError`` rejects the options:
-    failing to reach a server afterwards does not."""
-    outcome = await _async_validity(open_and_close)
-    return outcome if outcome == "ValidationError" else "valid"
+    """Validity of opening a session without submitting any work."""
+    return await _async_validity(open_and_close)
 
 
 async def _opens_producer(stream: s2_sdk.S2Stream, **kwargs: Any) -> str:
