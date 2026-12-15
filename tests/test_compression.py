@@ -70,6 +70,54 @@ class TestCompression:
         with pytest.raises(ValueError):
             decompress(bomb_buf.getvalue(), Compression.ZSTD, 64 * 1024)
 
+    def test_zstd_multiframe_zero_and_unknown_first_frames(self):
+        import io
+
+        def stream_compress(payload: bytes) -> bytes:
+            buf = io.BytesIO()
+            with zstandard.ZstdCompressor().stream_writer(buf, closefd=False) as w:
+                w.write(payload)
+            return buf.getvalue()
+
+        empty_known = compress(b"", Compression.ZSTD)
+        empty_unknown = stream_compress(b"")
+        u1 = stream_compress(b"first ")
+        u2 = stream_compress(b"second")
+        known_second = compress(b"records", Compression.ZSTD)
+
+        # Declared-empty first frame followed by valid second frame or bad trailing bytes.
+        assert (
+            decompress(empty_known + known_second, Compression.ZSTD, 1024) == b"records"
+        )
+        assert decompress(empty_known + known_second, Compression.ZSTD) == b"records"
+        assert decompress(empty_known + u2, Compression.ZSTD, 1024) == b"second"
+        with pytest.raises(ValueError):
+            decompress(empty_known + b"junk", Compression.ZSTD, 1024)
+        with pytest.raises(ValueError):
+            decompress(empty_known + b"junk", Compression.ZSTD)
+        with pytest.raises(ValueError):
+            decompress(empty_known + known_second[:-1], Compression.ZSTD, 1024)
+        with pytest.raises(ValueError):
+            decompress(empty_known[:-1], Compression.ZSTD, 1024)
+        with pytest.raises(ValueError):
+            decompress(empty_known + known_second, Compression.ZSTD, 3)
+
+        # Unknown-size first frame (decoding below max_size) followed by second frame or bad trailing bytes.
+        assert decompress(u1 + u2, Compression.ZSTD, 1024) == b"first second"
+        assert decompress(u1 + u2, Compression.ZSTD) == b"first second"
+        assert decompress(u1 + known_second, Compression.ZSTD, 1024) == b"first records"
+        assert decompress(empty_unknown + u2, Compression.ZSTD, 1024) == b"second"
+        with pytest.raises(ValueError):
+            decompress(u1 + b"junk", Compression.ZSTD, 1024)
+        with pytest.raises(ValueError):
+            decompress(u1 + b"junk", Compression.ZSTD)
+        with pytest.raises(ValueError):
+            decompress(u1 + u2[:-1], Compression.ZSTD, 1024)
+        with pytest.raises(ValueError):
+            decompress(empty_unknown + b"junk", Compression.ZSTD, 1024)
+        with pytest.raises(ValueError):
+            decompress(u1 + u2, Compression.ZSTD, len(b"first "))
+
     def test_none_passthrough(self):
         data = b"hello world"
         assert compress(data, Compression.NONE) == data

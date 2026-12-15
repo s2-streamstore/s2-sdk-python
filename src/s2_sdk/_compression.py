@@ -72,28 +72,17 @@ def _unzstd(data: bytes, max_size: int | None) -> bytes:
     if max_size is not None and has_size and fcs > max_size:
         raise ValueError(f"decompressed size exceeds {max_size} bytes")
 
-    # Fast single-frame path (handles both known and streaming content sizes
-    # while rejecting truncated frames and enforcing max_size without OOM).
-    if has_size:
+    # Fast single-frame path only when content size is known and nonzero.
+    # python-zstandard's decompress(allow_extra_data=False) skips the trailing-
+    # input check when content_size == 0, or when content_size is unknown and
+    # the decoded frame is smaller than max_output_size.
+    if has_size and fcs > 0:
         try:
             return dctx.decompress(data, allow_extra_data=False)
         except zstandard.ZstdError:
             pass
-    elif max_size is not None:
-        try:
-            out = dctx.decompress(
-                data,
-                max_output_size=max(max_size, 1),
-                allow_extra_data=False,
-            )
-        except zstandard.ZstdError:
-            pass
-        else:
-            if len(out) > max_size:
-                raise ValueError(f"decompressed size exceeds {max_size} bytes")
-            return out
 
-    # Multi-frame (or unknown-size without max_size, or corrupt/truncated):
+    # Multi-frame, zero-size, unknown-size, or corrupt/truncated:
     # first cap total output with stream_reader so a zip-bomb cannot OOM.
     if max_size is not None:
         try:
@@ -119,7 +108,10 @@ def _unzstd(data: bytes, max_size: int | None) -> bytes:
         out_buf.extend(chunk)
         if max_size is not None and len(out_buf) > max_size:
             raise ValueError(f"decompressed size exceeds {max_size} bytes")
-        rem = dobj.unused_data
+        nxt = dobj.unused_data
+        if len(nxt) >= len(rem):
+            raise ValueError("invalid zstd data: decoder made no progress")
+        rem = nxt
     return bytes(out_buf)
 
 
