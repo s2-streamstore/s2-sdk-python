@@ -871,6 +871,7 @@ async def test_recv_loop_processes_events_while_sender_blocked_in_drain():
     release_drain = asyncio.Event()
 
     writer = MagicMock()
+    writer.transport.get_write_buffer_size.return_value = 0
     writer.write = MagicMock(side_effect=lambda data: server_h2.receive_data(data))
 
     async def slow_drain() -> None:
@@ -918,3 +919,57 @@ async def test_recv_loop_processes_events_while_sender_blocked_in_drain():
         conn._closed = True
         reader.feed_eof()
         await asyncio.wait_for(recv_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_recv_loop_aborts_when_automatic_replies_exceed_write_buffer_cap():
+    """A peer flooding PING frames without reading ACKs must hit the write-buffer
+    cap and have its connection aborted rather than growing memory unboundedly."""
+    import h2.config
+    import h2.connection
+
+    from s2_sdk._client import _MAX_WRITE_BUFFER_BYTES, _H2Connection
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    writer = MagicMock()
+    # Pretend the transport buffer is already at the cap so the next PING ACK trips it.
+    writer.transport.get_write_buffer_size.return_value = _MAX_WRITE_BUFFER_BYTES
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+
+    state = _StreamState()
+    conn._streams[1] = state
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    server_h2.ping(b"12345678")
+    reader.feed_data(server_h2.data_to_send())
+
+    await asyncio.wait_for(recv_task, timeout=2.0)
+
+    assert conn._send_dead is True
+    assert conn._recv_dead is True
+    writer.transport.abort.assert_called_once()
+    writer.write.assert_not_called()
+    assert isinstance(state.error, ConnectionLostError)
+    assert "Write buffer limit exceeded" in str(state.error)

@@ -50,6 +50,7 @@ KEEPALIVE_INTERVAL = 20.0
 KEEPALIVE_TIMEOUT = 10.0
 REAPER_INTERVAL = 30.0
 _MAX_BYTES_BETWEEN_DRAINS = 65536  # 64 KiB (TODO: revisit)
+_MAX_WRITE_BUFFER_BYTES = 1024 * 1024  # 1 MiB cap for non-blocking protocol replies
 _READ_SIZE = 256 * 1024
 _INITIAL_WINDOW_SIZE = 10 * 1024 * 1024  # 10 MiB — stream-level flow control window
 _CONNECTION_WINDOW_SIZE = 2**31 - 1
@@ -1244,7 +1245,7 @@ class Connection:
             except Exception:
                 pass
 
-    def _write_pending(self) -> bool:
+    def _write_pending(self, *, max_buffer: int | None = None) -> bool:
         """Write queued h2 frames to the transport without awaiting drain."""
         assert self._h2 is not None
         assert self._writer is not None
@@ -1253,6 +1254,12 @@ class Connection:
             return False
         if self._send_dead:
             raise ConnectionLostError("Connection is closed")
+        if max_buffer is not None:
+            transport = self._writer.transport
+            if transport.get_write_buffer_size() + len(data) > max_buffer:
+                self._send_dead = True
+                transport.abort()
+                raise ConnectionLostError("Write buffer limit exceeded")
         try:
             self._writer.write(data)
         except OSError as e:
@@ -1297,11 +1304,18 @@ class Connection:
                 for event in events:
                     self._handle_event(event)
                 # Flush protocol-level frames (e.g. SETTINGS/PING ACKs) without
-                # awaiting drain(), so a full send buffer cannot stall reads.
-                self._write_pending()
+                # awaiting drain(), so a full send buffer cannot stall reads,
+                # while capping queued output so a peer flooding control frames
+                # without reading replies cannot exhaust memory.
+                self._write_pending(max_buffer=_MAX_WRITE_BUFFER_BYTES)
         except Exception as e:
             if not self._closed:
-                self._fail_all_streams(ConnectionLostError(f"recv_loop error: {e}"))
+                err = (
+                    e
+                    if isinstance(e, ConnectionLostError)
+                    else ConnectionLostError(f"recv_loop error: {e}")
+                )
+                self._fail_all_streams(err)
         finally:
             self._recv_dead = True
             if (
