@@ -38,6 +38,7 @@ from s2_sdk._types import (
     PrefixMatch,
     PublicNetCidrs,
     ReadBatch,
+    RecordMetric,
     Scalar,
     SeqNum,
     SequencedRecord,
@@ -68,6 +69,10 @@ _ENSURE_STATUS_FROM_PROVISION_RESULT = {
 def basin_config_to_json(config: BasinConfig | None) -> dict[str, Any] | None:
     if config is None:
         return None
+    if not isinstance(config, BasinConfig):
+        raise ValidationError(
+            f"config must be a BasinConfig, got {type(config).__name__}"
+        )
     result: dict[str, Any] = {}
     if config.default_stream_config is not None:
         result["default_stream_config"] = stream_config_to_json(
@@ -159,6 +164,10 @@ def _private_net_from_json(
 def stream_config_to_json(config: StreamConfig | None) -> dict[str, Any] | None:
     if config is None:
         return None
+    if not isinstance(config, StreamConfig):
+        raise ValidationError(
+            f"config must be a StreamConfig, got {type(config).__name__}"
+        )
     result: dict[str, Any] = {}
     if config.storage_class is not None:
         result["storage_class"] = config.storage_class
@@ -567,8 +576,8 @@ def _datapoints(values: list[Any]) -> list[tuple[datetime, float]]:
 
 def metric_set_from_json(
     data: dict[str, Any],
-) -> list[Scalar | Accumulation | Gauge | Label | Unknown]:
-    result: list[Scalar | Accumulation | Gauge | Label | Unknown] = []
+) -> list[Scalar | Accumulation | Gauge | Label | RecordMetric | Unknown]:
+    result: list[Scalar | Accumulation | Gauge | Label | RecordMetric | Unknown] = []
     for metric in data.get("values", []):
         if "scalar" in metric:
             s = metric["scalar"]
@@ -605,6 +614,21 @@ def metric_set_from_json(
                 Label(
                     name=lb["name"],
                     values=lb["values"],
+                )
+            )
+        elif "record" in metric:
+            rec = metric["record"]
+            ts = _check_server_int("metric timestamp", rec["timestamp"], hi=_U32_MAX)
+            fields = rec["fields"]
+            if not isinstance(fields, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in fields.items()
+            ):
+                raise ProtocolError(f"Invalid record metric fields: {fields!r}")
+            result.append(
+                RecordMetric(
+                    name=rec["name"],
+                    timestamp=_EPOCH + timedelta(seconds=ts),
+                    fields=dict(fields),
                 )
             )
         elif (unknown := _unknown_kind(metric)) is not None:

@@ -96,3 +96,32 @@ def test_server_integer_bounds_raise_protocol_error():
                     ]
                 }
             )
+    for bad_ts in (-1, 2**32, True, "100"):
+        with pytest.raises(ProtocolError):
+            metric_set_from_json(
+                {
+                    "values": [
+                        {
+                            "record": {
+                                "name": "token-activity",
+                                "timestamp": bad_ts,
+                                "fields": {"k": "v"},
+                            }
+                        }
+                    ]
+                }
+            )
+    with pytest.raises(ProtocolError):
+        metric_set_from_json(
+            {
+                "values": [
+                    {
+                        "record": {
+                            "name": "token-activity",
+                            "timestamp": 100,
+                            "fields": {"k": 123},
+                        }
+                    }
+                ]
+            }
+        )

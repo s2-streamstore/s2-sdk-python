@@ -143,6 +143,9 @@
 .. autoclass:: BasinReconfiguration
     :members:
 
+.. autodata:: UNSET
+    :no-value:
+
 .. autoclass:: LocationInfo()
     :members:
 
@@ -214,6 +217,9 @@
     :members:
 
 .. autoclass:: Label()
+    :members:
+
+.. autoclass:: RecordMetric()
     :members:
 
 .. autoclass:: Unknown()

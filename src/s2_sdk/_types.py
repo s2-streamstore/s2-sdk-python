@@ -258,6 +258,17 @@ class Endpoints:
 
     @classmethod
     @fallible
+    def single(cls, endpoint: str) -> Endpoints:
+        """Construct endpoints where one direct endpoint serves both account and
+        basin requests.
+
+        Args:
+            endpoint: Direct endpoint URL (without ``{basin}.``).
+        """
+        return cls(account=endpoint, basin=endpoint)
+
+    @classmethod
+    @fallible
     def from_env(cls) -> Endpoints:
         """Construct endpoints from ``S2_ACCOUNT_ENDPOINT`` and ``S2_BASIN_ENDPOINT`` environment variables."""
         endpoints = cls._from_env()
@@ -811,6 +822,7 @@ class AccountMetricSet(_DocEnum):
     ACTIVE_BASINS = "active-basins"
     ACCOUNT_OPS = "account-ops"
     ESTIMATED_BILLABLE_USAGE = "estimated-billable-usage"
+    TOKEN_ACTIVITY = "token-activity"
 
 
 class BasinMetricSet(_DocEnum):
@@ -1160,3 +1172,12 @@ class Label:
 
     name: str
     values: list[str]
+
+
+@dataclass(slots=True)
+class RecordMetric:
+    """Named set of string attributes observed at a point in time."""
+
+    name: str
+    timestamp: datetime
+    fields: dict[str, str]

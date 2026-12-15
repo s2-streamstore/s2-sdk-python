@@ -145,6 +145,8 @@ def encryption_key_header(key: bytes | str) -> str:
             raise ValidationError(
                 "encryption_key given as str must be standard base64"
             ) from None
+    elif not isinstance(key, (bytes, bytearray)):
+        raise ValidationError("encryption_key must be bytes or standard base64 str")
     if len(key) == 0:
         raise ValidationError("encryption_key must not be empty")
     return base64.b64encode(key).decode()

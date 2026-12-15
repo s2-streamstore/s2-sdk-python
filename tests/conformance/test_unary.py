@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,12 +9,14 @@ from s2_sdk import (
     S2,
     AbortedError,
     AccessTokenScope,
+    AccountMetricSet,
     AppendInput,
     AppendRecord,
     BasinMetricSet,
     BasinReconfiguration,
     Batcher,
     Batching,
+    ClientClosedError,
     ConnectError,
     Encryption,
     Endpoints,
@@ -24,6 +26,7 @@ from s2_sdk import (
     ProtocolError,
     PublicNetCidrs,
     ReadRetryPolicy,
+    RecordMetric,
     Retry,
     RetryEvent,
     S2Basin,
@@ -637,3 +640,218 @@ async def test_on_retry_skipped_when_client_closes_as_attempt_fails(
     with pytest.raises(AbortedError):
         await client.list_basins()
     assert events == []
+
+
+@pytest.mark.rule("C3")
+async def test_endpoints_single_routes_both_and_rejects_placeholder() -> None:
+    with pytest.raises(ValidationError):
+        Endpoints.single("https://{basin}.b.s2.dev")
+    with pytest.raises(ValidationError):
+        Endpoints.single("http://example.com/v1")
+
+    async with MockServer() as server:
+        ep = Endpoints.single(f"http://127.0.0.1:{server.port}")
+        async with S2("token", endpoints=ep) as client:
+            acct = asyncio.ensure_future(client.list_locations())
+            req = await server.next_request()
+            assert "s2-basin" not in req.headers
+            req.respond(200, b"[]", headers={"content-type": "application/json"})
+            assert await acct == []
+
+            tail = asyncio.ensure_future(client.basin(_BASIN).stream("s").check_tail())
+            req = await server.next_request()
+            assert req.headers.get("s2-basin") == _BASIN
+            req.respond(
+                200,
+                b'{"tail":{"seq_num":0,"timestamp":0}}',
+                headers={"content-type": "application/json"},
+            )
+            await tail
+
+
+@pytest.mark.rule("C13", "C12", "C2", "C4", "T11")
+async def test_derived_handles_share_pool_inherit_settings_and_validate_eagerly() -> (
+    None
+):
+    parent_events: list[RetryEvent] = []
+    child_events: list[RetryEvent] = []
+
+    async with MockServer() as server:
+        ep = Endpoints.single(f"http://127.0.0.1:{server.port}")
+        parent = S2(
+            "parent-token",
+            endpoints=ep,
+            retry=Retry(
+                max_attempts=3,
+                min_base_delay=timedelta(0),
+                max_base_delay=timedelta(milliseconds=10),
+                on_retry=parent_events.append,
+            ),
+        )
+
+        # Validation is eager on every derivation method.
+        with pytest.raises(ValidationError):
+            parent.with_access_token("")
+        with pytest.raises(ValidationError):
+            parent.with_retry(max_attempts=0)
+        with pytest.raises(ValidationError):
+            # Cross-field constraint checked against inherited max_base_delay (10 ms).
+            parent.with_retry(min_base_delay=timedelta(seconds=1))
+        with pytest.raises(ValidationError):
+            parent.basin(_BASIN).with_retry(max_attempts=0)
+        base_stream = parent.basin(_BASIN).stream(
+            "s",
+            stream_config=StreamConfig(retention_policy=60),
+            encryption_key=b"\x01" * 32,
+        )
+        with pytest.raises(ValidationError):
+            base_stream.with_retry(min_base_delay=timedelta(seconds=1))
+        with pytest.raises(ValidationError):
+            base_stream.with_stream_config(StreamConfig(retention_policy=-1))
+        with pytest.raises(ValidationError):
+            base_stream.with_encryption_key(b"")
+
+        # with_access_token sends new token on both account and basin ops, sharing pool.
+        alt = parent.with_access_token("child-token")
+        assert alt._pool is parent._pool
+
+        t1 = asyncio.ensure_future(parent.list_locations())
+        r1 = await server.next_request()
+        assert r1.headers.get("authorization") == "Bearer parent-token"
+        r1.respond(200, b"[]", headers={"content-type": "application/json"})
+        await t1
+
+        t2 = asyncio.ensure_future(alt.basin(_BASIN).stream("s").check_tail())
+        r2 = await server.next_request()
+        assert r2.headers.get("authorization") == "Bearer child-token"
+        r2.respond(
+            200,
+            b'{"tail":{"seq_num":0,"timestamp":0}}',
+            headers={"content-type": "application/json"},
+        )
+        await t2
+        # Both requests reused the same pooled connection.
+        assert len(server.connections) == 1
+
+        # with_retry inherits unset fields (delays + on_retry) without mutating parent.
+        fast = parent.with_retry(max_attempts=2)
+        call = asyncio.ensure_future(fast.list_locations())
+        for _ in range(2):
+            req = await server.next_request()
+            req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        with pytest.raises(ServerError):
+            await call
+        assert len(parent_events) == 1 and parent_events[0].max_attempts == 2
+
+        # Replacing on_retry replaces rather than chaining; None clears it.
+        parent_events.clear()
+        replaced = parent.basin(_BASIN).with_retry(
+            max_attempts=2, on_retry=child_events.append
+        )
+        call2 = asyncio.ensure_future(replaced.stream("s").check_tail())
+        for _ in range(2):
+            req = await server.next_request()
+            req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        with pytest.raises(ServerError):
+            await call2
+        assert parent_events == [] and len(child_events) == 1
+
+        child_events.clear()
+        silenced = replaced.stream("s").with_retry(on_retry=None)
+        call3 = asyncio.ensure_future(silenced.check_tail())
+        for _ in range(2):
+            req = await server.next_request()
+            req.respond(503, b'{"code":"unavailable","message":"busy"}')
+        with pytest.raises(ServerError):
+            await call3
+        assert parent_events == [] and child_events == []
+
+        # with_stream_config and with_encryption_key override and clear headers cleanly.
+        cleared = base_stream.with_stream_config(None).with_encryption_key(None)
+        t_cleared = asyncio.ensure_future(cleared.read(start=SeqNum(0)))
+        req = await server.next_request()
+        assert "s2-stream-config" not in req.headers
+        assert "s2-encryption-key" not in req.headers
+        req.respond(200, b"")
+        await t_cleared
+
+        # Parent stream handle still sends its original headers.
+        t_orig = asyncio.ensure_future(base_stream.read(start=SeqNum(0)))
+        req = await server.next_request()
+        assert "s2-stream-config" in req.headers
+        assert "s2-encryption-key" in req.headers
+        req.respond(200, b"")
+        await t_orig
+
+        # Closing derived client closes the shared lifecycle for parent too.
+        await alt.close()
+        with pytest.raises(ClientClosedError):
+            await parent.list_locations()
+
+
+@pytest.mark.rule("D4", "C10")
+async def test_account_metrics_token_activity_and_record_metric() -> None:
+    async with MockServer() as server:
+        client = _mock_client(
+            server,
+            retry=Retry(
+                max_attempts=2,
+                min_base_delay=timedelta(0),
+                max_base_delay=timedelta(0),
+            ),
+        )
+
+        # Validate token_ids eagerly.
+        with pytest.raises(ValidationError):
+            await client.account_metrics(
+                set=AccountMetricSet.TOKEN_ACTIVITY,
+                token_ids="tok-1",  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValidationError):
+            await client.account_metrics(
+                set=AccountMetricSet.TOKEN_ACTIVITY, token_ids=[]
+            )
+        with pytest.raises(ValidationError):
+            await client.account_metrics(
+                set=AccountMetricSet.TOKEN_ACTIVITY,
+                token_ids=[f"t-{i}" for i in range(51)],
+            )
+        with pytest.raises(ValidationError):
+            await client.account_metrics(
+                set=AccountMetricSet.TOKEN_ACTIVITY, token_ids=["bad\0id"]
+            )
+
+        ids = ["tok-1", "tok-2"]
+        task = asyncio.ensure_future(
+            client.account_metrics(
+                set=AccountMetricSet.TOKEN_ACTIVITY,
+                token_ids=ids,
+            )
+        )
+        req1 = await server.next_request()
+        assert (
+            req1.headers[":path"]
+            == "/v1/metrics?set=token-activity&token_id=tok-1&token_id=tok-2"
+        )
+        # Mutate caller list while in flight before retry; retry keeps snapshot.
+        ids.append("tok-3")
+        req1.respond(503, b'{"code":"unavailable","message":"busy"}')
+        req2 = await server.next_request()
+        assert (
+            req2.headers[":path"]
+            == "/v1/metrics?set=token-activity&token_id=tok-1&token_id=tok-2"
+        )
+        req2.respond(
+            200,
+            b'{"values":[{"record":{"name":"token-activity","timestamp":1700000000,"fields":{"token_id":"tok-1","last_used":"now"}}}]}',
+            headers={"content-type": "application/json"},
+        )
+        metrics = await task
+        assert metrics == [
+            RecordMetric(
+                name="token-activity",
+                timestamp=datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc),
+                fields={"token_id": "tok-1", "last_used": "now"},
+            )
+        ]
+        await client.close()

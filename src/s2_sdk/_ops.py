@@ -1,9 +1,9 @@
 import os
 import uuid
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Self
+from typing import Any, Literal, Self
 from urllib.parse import quote
 
 from google.protobuf.message import DecodeError
@@ -56,10 +56,12 @@ from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
     ONE_MIB,
+    UNSET,
     Compression,
     Endpoints,
     Retry,
     Timeout,
+    _UnsetType,
     metered_bytes,
 )
 from s2_sdk._validators import (
@@ -218,6 +220,110 @@ class S2:
         :class:`ClientClosedError`. Closing again has no effect.
         """
         await self._pool.close()
+
+    @classmethod
+    def _from_parts(
+        cls,
+        *,
+        pool: ConnectionPool,
+        endpoints: Endpoints,
+        request_timeout: float,
+        auth_header: tuple[str, str],
+        retry: Retry,
+        compression: Compression,
+        account_client: HttpClient | None = None,
+        basin_clients: dict[str, HttpClient] | None = None,
+    ) -> Self:
+        obj = cls.__new__(cls)
+        obj._endpoints = endpoints
+        obj._retry = retry
+        obj._compression = compression
+        obj._auth_header = auth_header
+        obj._pool = pool
+        obj._request_timeout = request_timeout
+        obj._account_client = (
+            account_client
+            if account_client is not None
+            else HttpClient(
+                pool=pool,
+                base_url=endpoints._account_url(),
+                request_timeout=request_timeout,
+                headers={auth_header[0]: auth_header[1]},
+                compression=compression,
+            )
+        )
+        obj._basin_clients = {} if basin_clients is None else basin_clients
+        obj._retrier = Retrier(
+            should_retry_on=http_retry_on,
+            max_retries=retry._max_retries(),
+            min_base_delay=retry.min_base_delay.total_seconds(),
+            max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
+            pool=pool,
+        )
+        obj._definite_retrier = Retrier(
+            should_retry_on=definite_retry_on,
+            max_retries=retry._max_retries(),
+            min_base_delay=retry.min_base_delay.total_seconds(),
+            max_base_delay=retry.max_base_delay.total_seconds(),
+            on_retry=retry.on_retry,
+            pool=pool,
+        )
+        return obj
+
+    @fallible
+    def with_access_token(self, access_token: str) -> Self:
+        """Derive a client that authenticates with a different access token.
+
+        The derived client shares this client's connection pool and :meth:`close`
+        lifecycle, and inherits all other settings.
+        """
+        validate_access_token(access_token)
+        return self._from_parts(
+            pool=self._pool,
+            endpoints=self._endpoints,
+            request_timeout=self._request_timeout,
+            auth_header=("authorization", f"Bearer {access_token}"),
+            retry=self._retry,
+            compression=self._compression,
+        )
+
+    @fallible
+    def with_retry(
+        self,
+        *,
+        max_attempts: int | Literal[_UnsetType.UNSET] = UNSET,
+        min_base_delay: timedelta | Literal[_UnsetType.UNSET] = UNSET,
+        max_base_delay: timedelta | Literal[_UnsetType.UNSET] = UNSET,
+        append_retry_policy: types.AppendRetryPolicy
+        | Literal[_UnsetType.UNSET] = UNSET,
+        on_retry: Callable[[types.RetryEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+    ) -> Self:
+        """Derive a client with overridden retry settings.
+
+        Fields left as ``UNSET`` are inherited from this client. The derived
+        client shares this client's connection pool and :meth:`close` lifecycle.
+        """
+        retry = _derive_retry(
+            self._retry,
+            max_attempts=max_attempts,
+            min_base_delay=min_base_delay,
+            max_base_delay=max_base_delay,
+            append_retry_policy=append_retry_policy,
+            on_retry=on_retry,
+        )
+        return self._from_parts(
+            pool=self._pool,
+            endpoints=self._endpoints,
+            request_timeout=self._request_timeout,
+            auth_header=self._auth_header,
+            retry=retry,
+            compression=self._compression,
+            account_client=self._account_client,
+            basin_clients=self._basin_clients,
+        )
 
     def _get_basin_client(self, name: str) -> HttpClient:
         if name not in self._basin_clients:
@@ -813,8 +919,14 @@ class S2:
         start: datetime | int | None = None,
         end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
+        token_ids: Sequence[str] | None = None,
     ) -> list[
-        types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
+        types.Scalar
+        | types.Accumulation
+        | types.Gauge
+        | types.Label
+        | types.RecordMetric
+        | types.Unknown
     ]:
         """Get account metrics.
 
@@ -827,15 +939,31 @@ class S2:
             start: Start of the time range (epoch seconds).
             end: End of the time range (epoch seconds).
             interval: Accumulation interval for timeseries metrics.
+            token_ids: Access token IDs to query (between 1 and 50, required for
+                ``token-activity``).
 
         Returns:
             List of metric values.
         """
+        params = _metrics_params(set.value, start, end, interval)
+        if token_ids is not None:
+            if isinstance(token_ids, (str, bytes)):
+                raise ValidationError(
+                    "token_ids must be a sequence of access token IDs"
+                )
+            ids = list(token_ids)
+            if not (1 <= len(ids) <= 50):
+                raise ValidationError(
+                    f"token_ids must contain between 1 and 50 IDs, got {len(ids)}"
+                )
+            for tid in ids:
+                validate_access_token_id(tid)
+            params["token_id"] = ids
         return await self._retrier(
             self._account_client.unary_request,
             "GET",
             "/v1/metrics",
-            params=_metrics_params(set.value, start, end, interval),
+            params=params,
             _parse=lambda r: metric_set_from_json(r.json()),
         )
 
@@ -850,7 +978,12 @@ class S2:
         end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
     ) -> list[
-        types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
+        types.Scalar
+        | types.Accumulation
+        | types.Gauge
+        | types.Label
+        | types.RecordMetric
+        | types.Unknown
     ]:
         """Get basin metrics.
 
@@ -885,7 +1018,12 @@ class S2:
         end: datetime | int | None = None,
         interval: types.TimeseriesInterval | None = None,
     ) -> list[
-        types.Scalar | types.Accumulation | types.Gauge | types.Label | types.Unknown
+        types.Scalar
+        | types.Accumulation
+        | types.Gauge
+        | types.Label
+        | types.RecordMetric
+        | types.Unknown
     ]:
         """Get stream metrics.
 
@@ -963,6 +1101,39 @@ class S2Basin:
     def name(self) -> str:
         """Basin name."""
         return self._name
+
+    @fallible
+    def with_retry(
+        self,
+        *,
+        max_attempts: int | Literal[_UnsetType.UNSET] = UNSET,
+        min_base_delay: timedelta | Literal[_UnsetType.UNSET] = UNSET,
+        max_base_delay: timedelta | Literal[_UnsetType.UNSET] = UNSET,
+        append_retry_policy: types.AppendRetryPolicy
+        | Literal[_UnsetType.UNSET] = UNSET,
+        on_retry: Callable[[types.RetryEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+    ) -> "S2Basin":
+        """Derive a basin handle with overridden retry settings.
+
+        Fields left as ``UNSET`` are inherited from this handle. The derived
+        handle shares the parent client's connection pool and close lifecycle.
+        """
+        retry = _derive_retry(
+            self._retry,
+            max_attempts=max_attempts,
+            min_base_delay=min_base_delay,
+            max_base_delay=max_base_delay,
+            append_retry_policy=append_retry_policy,
+            on_retry=on_retry,
+        )
+        return S2Basin(
+            self._name,
+            self._client,
+            retry=retry,
+            compression=self._compression,
+        )
 
     @fallible(stream_arg=(1, "name"))
     async def create_stream(
@@ -1298,6 +1469,79 @@ class S2Stream:
         """Stream name."""
         return self._name
 
+    @fallible
+    def with_retry(
+        self,
+        *,
+        max_attempts: int | Literal[_UnsetType.UNSET] = UNSET,
+        min_base_delay: timedelta | Literal[_UnsetType.UNSET] = UNSET,
+        max_base_delay: timedelta | Literal[_UnsetType.UNSET] = UNSET,
+        append_retry_policy: types.AppendRetryPolicy
+        | Literal[_UnsetType.UNSET] = UNSET,
+        on_retry: Callable[[types.RetryEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+    ) -> "S2Stream":
+        """Derive a stream handle with overridden retry settings.
+
+        Fields left as ``UNSET`` are inherited from this handle. The derived
+        handle shares the parent client's connection pool and close lifecycle.
+        """
+        retry = _derive_retry(
+            self._retry,
+            max_attempts=max_attempts,
+            min_base_delay=min_base_delay,
+            max_base_delay=max_base_delay,
+            append_retry_policy=append_retry_policy,
+            on_retry=on_retry,
+        )
+        return S2Stream(
+            self._name,
+            self._client,
+            retry=retry,
+            compression=self._compression,
+            encryption_key=self._encryption_key,
+            stream_config=self._stream_config,
+        )
+
+    @fallible
+    def with_stream_config(
+        self, stream_config: types.StreamConfig | None
+    ) -> "S2Stream":
+        """Derive a stream handle with a different create-on-first-use configuration.
+
+        Pass ``None`` to clear the configuration. The derived handle shares the
+        parent client's connection pool and close lifecycle.
+        """
+        header = None if stream_config is None else stream_config_header(stream_config)
+        return S2Stream(
+            self._name,
+            self._client,
+            retry=self._retry,
+            compression=self._compression,
+            encryption_key=self._encryption_key,
+            stream_config=header,
+        )
+
+    @fallible
+    def with_encryption_key(self, encryption_key: bytes | str | None) -> "S2Stream":
+        """Derive a stream handle with a different encryption key.
+
+        Pass ``None`` to clear the encryption key. The derived handle shares the
+        parent client's connection pool and close lifecycle.
+        """
+        header = (
+            None if encryption_key is None else encryption_key_header(encryption_key)
+        )
+        return S2Stream(
+            self._name,
+            self._client,
+            retry=self._retry,
+            compression=self._compression,
+            encryption_key=header,
+            stream_config=self._stream_config,
+        )
+
     def _request_headers(
         self, headers: dict[str, str] | None = None, *, encrypted: bool = True
     ) -> dict[str, str] | None:
@@ -1617,6 +1861,36 @@ class S2Stream:
         )
         self._client._pool.register_session(session)
         return session
+
+
+def _derive_retry(
+    base: Retry,
+    *,
+    max_attempts: int | Literal[_UnsetType.UNSET] = UNSET,
+    min_base_delay: timedelta | Literal[_UnsetType.UNSET] = UNSET,
+    max_base_delay: timedelta | Literal[_UnsetType.UNSET] = UNSET,
+    append_retry_policy: types.AppendRetryPolicy | Literal[_UnsetType.UNSET] = UNSET,
+    on_retry: Callable[[types.RetryEvent], object]
+    | None
+    | Literal[_UnsetType.UNSET] = UNSET,
+) -> Retry:
+    derived = Retry(
+        max_attempts=base.max_attempts if max_attempts is UNSET else max_attempts,
+        min_base_delay=(
+            base.min_base_delay if min_base_delay is UNSET else min_base_delay
+        ),
+        max_base_delay=(
+            base.max_base_delay if max_base_delay is UNSET else max_base_delay
+        ),
+        append_retry_policy=(
+            base.append_retry_policy
+            if append_retry_policy is UNSET
+            else append_retry_policy
+        ),
+        on_retry=base.on_retry if on_retry is UNSET else on_retry,
+    )
+    validate_retry(derived)
+    return derived
 
 
 def _s2_request_token() -> str:

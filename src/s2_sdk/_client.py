@@ -1762,7 +1762,7 @@ def _origin_key(base_url: str) -> str:
 def _build_path(path: str, params: dict[str, Any] | None) -> str:
     if not params:
         return path
-    qs = urlencode({k: v for k, v in params.items() if v is not None})
+    qs = urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
     return f"{path}?{qs}" if qs else path
 
 

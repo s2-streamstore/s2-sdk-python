@@ -167,7 +167,9 @@ except S2Error as e:
 | `ignore_command_records=True` | removed; skip them with `record.is_command_record()` |
 
 `ReadLimit` is removed. `count` and `bytes` must be at least 1.
-Unary `read()` still returns a `ReadBatch` with a `records` list.
+Unary `read()` still returns a `ReadBatch` with a `records` list, and also
+accepts `retry_policy=ReadRetryPolicy.UNBOUNDED` to retry retryable errors
+without being capped by `Retry.max_attempts`.
 
 #### Before
 ```python
@@ -427,19 +429,37 @@ context exit, or an explicit `abort()` aborts the session. An unsent record
 still waiting for linger gets `SessionClosedError`. A sent record may already
 have been appended.
 
-### Deleting
+### Management: ensure, reconfigure and delete
 
-`delete_basin()` and `delete_stream()` no longer take `ignore_not_found`.
-They succeed when the resource is already gone, as do `revoke_access_token()`
-and `delete_network_policy()`.
+- `EnsureStatus.CONFIG_UPDATED` and `EnsureStatus.CONFIG_UNCHANGED` are now
+  `EnsureStatus.UPDATED` and `EnsureStatus.NOOP`.
+- `reconfigure_basin()` and `reconfigure_stream()` now take
+  `BasinReconfiguration` and `StreamReconfiguration` (with
+  `TimestampingReconfiguration` for nested timestamping updates). Fields default
+  to `UNSET` (left unchanged on the server); passing `None` resets a field to
+  the server's default.
+- `delete_basin()` and `delete_stream()` no longer take `ignore_not_found`.
+  They succeed when the resource is already gone, as do `revoke_access_token()`
+  and `delete_network_policy()`.
 
 #### Before
 ```python
+await s2.reconfigure_basin(
+    "my-basin",
+    config=BasinConfig(create_stream_on_append=True),
+)
 await s2.delete_basin("my-basin", ignore_not_found=True)
 ```
 
 #### After
 ```python
+await s2.reconfigure_basin(
+    "my-basin",
+    config=BasinReconfiguration(
+        create_stream_on_append=True,
+        default_stream_config=StreamReconfiguration(retention_policy=None),
+    ),
+)
 await s2.delete_basin("my-basin")
 ```
 
@@ -447,13 +467,20 @@ await s2.delete_basin("my-basin")
 
 Metric datapoint timestamps are timezone-aware `datetime` values instead of
 integers, and `start` / `end` accept a `datetime` as well as an `int`.
+`AccountMetricSet.TOKEN_ACTIVITY`, the `token_ids` parameter on
+`account_metrics()`, and `RecordMetric` are also available.
 
 ### Client
 
 - `S2.from_env()` builds a client from `S2_ACCESS_TOKEN`, and from
   `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT` when both are set.
-- `Endpoints` must give the account and basin endpoints together. An endpoint
+- `Endpoints` must give the account and basin endpoints together, or use
+  `Endpoints.single(endpoint)` when one direct endpoint serves both. An endpoint
   with a path, query or credentials is a `ValidationError`.
+- Derived handles share the parent client's connection pool and `close()`
+  lifecycle, inheriting any settings left unset: `S2.with_access_token()`,
+  `with_retry()` on `S2`, `S2Basin` and `S2Stream`, and
+  `S2Stream.with_stream_config()` / `S2Stream.with_encryption_key()`.
 - After `S2.close()`, calls on the client and on its basins and streams fail
   with `ClientClosedError`.
 - `Retry.on_retry` is a new optional callback. The SDK calls it with a
