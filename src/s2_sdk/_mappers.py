@@ -1,6 +1,6 @@
 import json
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
@@ -418,12 +418,12 @@ def network_policy_info_from_json(data: dict[str, Any]) -> NetworkPolicyInfo:
     )
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def _datapoints(values: list[Any]) -> list[tuple[datetime, float]]:
     try:
-        return [
-            (datetime.fromtimestamp(int(v[0]), timezone.utc), float(v[1]))
-            for v in values
-        ]
+        return [(_EPOCH + timedelta(seconds=int(v[0])), float(v[1])) for v in values]
     except (OverflowError, OSError, ValueError) as e:
         raise ProtocolError(f"Metric timestamp is out of range: {e}") from e
 

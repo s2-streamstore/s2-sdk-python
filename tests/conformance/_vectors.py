@@ -28,7 +28,9 @@ def case_id(file: str, case: dict[str, Any], variant: str | None = None) -> str:
 
 
 def load_cases(file: str) -> list[dict[str, Any]]:
-    return json.loads((VECTORS_DIR / f"{file}.json").read_text())["cases"]
+    return json.loads((VECTORS_DIR / f"{file}.json").read_text(encoding="utf-8"))[
+        "cases"
+    ]
 
 
 def vector_params(file: str, variants: tuple[str, ...] = ()) -> list[Any]:
@@ -50,7 +52,7 @@ def vector_params(file: str, variants: tuple[str, ...] = ()) -> list[Any]:
 def known_gaps() -> set[str]:
     return {
         line
-        for line in KNOWN_GAPS_PATH.read_text().splitlines()
+        for line in KNOWN_GAPS_PATH.read_text(encoding="utf-8").splitlines()
         if line and not line.startswith("#")
     }
 
