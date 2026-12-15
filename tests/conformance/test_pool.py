@@ -637,3 +637,23 @@ async def test_pool_shares_connections_across_normalized_origins() -> None:
         await asyncio.wait_for(t2, 2)
         assert req1.conn is req2.conn
         await client.close()
+
+
+async def test_connection_loss_seen_by_a_read_stays_indefinite_for_an_append() -> None:
+    async with MockServer() as server:
+        client = _client(server, retry=Retry(max_attempts=1))
+        stream = client.basin("my-basin-1").stream("s")
+        tail = asyncio.create_task(stream.check_tail())
+        read_request = await server.next_request()
+        append = asyncio.create_task(stream.append(AppendInput([AppendRecord(b"x")])))
+        append_request = await server.next_request()
+        assert append_request.conn is read_request.conn
+        read_request.conn.abort()
+
+        with pytest.raises(ConnectionLostError) as read_error:
+            await asyncio.wait_for(tail, 2)
+        assert read_error.value.has_no_side_effects
+        with pytest.raises(ConnectionLostError) as append_error:
+            await asyncio.wait_for(append, 2)
+        assert not append_error.value.has_no_side_effects
+        await client.close()

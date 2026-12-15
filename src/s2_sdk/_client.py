@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import copy
 import functools
 import json as json_lib
 import logging
@@ -1635,9 +1636,9 @@ class Connection:
                 unprocessed = ConnectionLostError(message, unprocessed=True)
                 for stream_id, state in self._streams.items():
                     if stream_id > event.last_stream_id:
-                        self._fail_stream(state, unprocessed)
+                        self._fail_stream(state, copy.copy(unprocessed))
                 for state in self._pending_streams.values():
-                    self._fail_stream(state, unprocessed)
+                    self._fail_stream(state, copy.copy(unprocessed))
             else:
                 self._fail_all_streams(ConnectionLostError(message))
 
@@ -1657,9 +1658,9 @@ class Connection:
 
     def _fail_all_streams(self, e: BaseException) -> None:
         for state in self._streams.values():
-            self._fail_stream(state, e)
+            self._fail_stream(state, copy.copy(e))
         for state in self._pending_streams.values():
-            self._fail_stream(state, e)
+            self._fail_stream(state, copy.copy(e))
 
 
 async def _drain_body(
@@ -1675,6 +1676,8 @@ async def _drain_body(
     except (asyncio.CancelledError, Exception):
         await conn.reset_stream(stream_id)
         raise
+        # Each request gets its own error: a request marks its error with what
+        # it was doing, such as that it only read.
 
 
 def _queue_item_parts(item: tuple[bytes, int] | bytes) -> tuple[bytes, int]:
