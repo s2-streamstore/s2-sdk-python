@@ -13,7 +13,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib.metadata import version
-from typing import Any, NamedTuple, Never, Protocol
+from typing import Any, NamedTuple, Never, Protocol, cast
 from urllib.parse import urlencode, urlsplit
 
 import h2.config
@@ -21,6 +21,7 @@ import h2.connection
 import h2.errors
 import h2.events
 import h2.settings
+from hpack import NeverIndexedHeaderTuple
 
 from s2_sdk._compression import compress, decompress
 from s2_sdk._exceptions import (
@@ -49,12 +50,29 @@ KEEPALIVE_INTERVAL = 20.0
 KEEPALIVE_TIMEOUT = 10.0
 REAPER_INTERVAL = 30.0
 _MAX_BYTES_BETWEEN_DRAINS = 65536  # 64 KiB (TODO: revisit)
-# Each read from the connection is its own task, so one read takes everything
-# the transport has buffered: up to 256 KiB from one socket read.
 _READ_SIZE = 256 * 1024
 _INITIAL_WINDOW_SIZE = 10 * 1024 * 1024  # 10 MiB — stream-level flow control window
 _CONNECTION_WINDOW_SIZE = 2**31 - 1
-_ACK_THRESHOLD = 10 * 1024  # 10 KiB — ack frequently to keep window open
+_ACK_THRESHOLD = 32 * 1024  # 32 KiB — batch h2 flow-control acknowledgements
+_MAX_CLOSED_STREAMS = 1024
+_NEVER_INDEXED_HEADERS = frozenset(
+    ("authorization", "proxy-authorization", "s2-encryption-key")
+)
+
+
+class _H2Connection(h2.connection.H2Connection):
+    # Upstream defaults to 65,536 (~6.8 MiB/conn for long-lived unary pools).
+    # 1,024 still absorbs late frames on recently-closed streams while keeping
+    # steady-state memory bounded to ~100 KiB per connection.
+    MAX_CLOSED_STREAMS = _MAX_CLOSED_STREAMS
+
+
+def _normalize_header(name: str, value: str) -> tuple[str, str]:
+    k = name.lower()
+    v = value.strip(" \t")
+    if k in _NEVER_INDEXED_HEADERS:
+        return cast(tuple[str, str], NeverIndexedHeaderTuple(k, v))
+    return (k, v)
 
 
 _COMPRESSION_ENCODING = {
@@ -104,6 +122,7 @@ class HttpClient:
         "_scheme",
         "_authority",
         "_headers",
+        "_static_headers",
         "_compression",
         "_basin",
     )
@@ -130,6 +149,16 @@ class HttpClient:
         )
         self._headers = headers
         self._compression = compression
+        static_headers: list[tuple[str, str]] = [
+            (":scheme", self._scheme),
+            (":authority", self._authority),
+            ("user-agent", _USER_AGENT),
+            ("accept-encoding", _COMPRESSION_ENCODING[self._compression]),
+        ]
+        if headers:
+            for k, v in headers.items():
+                static_headers.append(_normalize_header(k, v))
+        self._static_headers = tuple(static_headers)
 
     async def unary_request(
         self,
@@ -170,41 +199,42 @@ class HttpClient:
             if body is not None:
                 h2_headers.append(("content-length", str(len(body))))
 
-            end_stream = body is None
-            stream_id = await conn.send_headers(
-                state, h2_headers, end_stream=end_stream
-            )
-
-            # One deadline covers sending the request body and the whole
+            # One deadline covers sending the request and reading the whole
             # response, not each part of it.
             deadline = loop.time() + self._request_timeout + extra_timeout
-            if body is not None:
-                assert stream_id is not None
-                await asyncio.wait_for(
-                    conn.send_data(stream_id, body, end_stream=True),
-                    timeout=deadline - loop.time(),
-                )
-
-            resp_headers = await asyncio.wait_for(
-                state.response_headers,
-                timeout=deadline - loop.time(),
-            )
-            status_code = _status_from_headers(resp_headers)
-
-            # Read full body
             chunks: list[bytes] = []
-            while True:
-                item = await asyncio.wait_for(
-                    state.data_queue.get(),
-                    timeout=max(0.0, deadline - loop.time()),
-                )
-                if item is None:
-                    break
-                chunk, flow_bytes = _queue_item_parts(item)
-                chunks.append(chunk)
-                if flow_bytes > 0:
-                    state.unacked_flow_bytes -= flow_bytes
-                    await conn.ack_data(stream_id, flow_bytes)
+            pending_ack = 0
+            async with asyncio.timeout_at(deadline):
+                if body is None:
+                    stream_id = await conn.send_headers(
+                        state, h2_headers, end_stream=True
+                    )
+                else:
+                    stream_id, remaining = await conn.send_headers_with_body(
+                        state, h2_headers, body
+                    )
+                    if remaining:
+                        await conn.send_data(stream_id, remaining, end_stream=True)
+
+                resp_headers = await state.response_headers
+                status_code = _status_from_headers(resp_headers)
+
+                # Read full body
+                queue = state.data_queue
+                while True:
+                    item = (
+                        queue.get_nowait() if not queue.empty() else await queue.get()
+                    )
+                    if item is None:
+                        break
+                    chunk, flow_bytes = _queue_item_parts(item)
+                    chunks.append(chunk)
+                    if flow_bytes > 0:
+                        pending_ack += flow_bytes
+                        if pending_ack >= _ACK_THRESHOLD:
+                            state.unacked_flow_bytes -= pending_ack
+                            await conn.ack_data(stream_id, pending_ack)
+                            pending_ack = 0
 
             if state.error is not None and not state.end_stream_received:
                 raise state.error
@@ -242,10 +272,11 @@ class HttpClient:
             raise TimeoutError("Request timed out") from None
         finally:
             if stream_id is not None:
-                try:
-                    await conn.ack_all_data(stream_id, state)
-                except Exception:
-                    pass
+                if state.unacked_flow_bytes > 0:
+                    try:
+                        await conn.ack_all_data(stream_id, state)
+                    except Exception:
+                        pass
                 if not state.ended.is_set():
                     await conn.reset_stream(stream_id)
             conn.release_stream(stream_id, state)
@@ -302,10 +333,8 @@ class HttpClient:
                 send_task.add_done_callback(_on_send_done)
 
             deadline = asyncio.get_running_loop().time() + self._request_timeout
-            resp_headers = await asyncio.wait_for(
-                state.response_headers,
-                timeout=self._request_timeout,
-            )
+            async with asyncio.timeout(self._request_timeout):
+                resp_headers = await state.response_headers
             status_code = _status_from_headers(resp_headers)
 
             async def _ack_stream_data(nbytes: int) -> None:
@@ -347,10 +376,11 @@ class HttpClient:
                 response._ack = None
             # Ack remaining flow bytes to keep connection window healthy
             if stream_id is not None:
-                try:
-                    await conn.ack_all_data(stream_id, state)
-                except Exception:
-                    pass
+                if state.unacked_flow_bytes > 0:
+                    try:
+                        await conn.ack_all_data(stream_id, state)
+                    except Exception:
+                        pass
                 if not state.ended.is_set():
                     await conn.reset_stream(stream_id)
             conn.release_stream(stream_id, state)
@@ -365,21 +395,15 @@ class HttpClient:
         extra_headers: dict[str, str] | None = None,
         attempt: int = 1,
     ) -> list[tuple[str, str]]:
-        headers = [
+        headers: list[tuple[str, str]] = [
             (":method", method),
             (":path", url_path),
-            (":scheme", self._scheme),
-            (":authority", self._authority),
-            ("user-agent", _USER_AGENT),
-            ("s2-attempt", str(attempt)),
+            *self._static_headers,
+            ("s2-attempt", "1" if attempt == 1 else str(attempt)),
         ]
-        headers.append(("accept-encoding", _COMPRESSION_ENCODING[self._compression]))
-        if self._headers:
-            for k, v in self._headers.items():
-                headers.append((k.lower(), v))
         if extra_headers:
             for k, v in extra_headers.items():
-                headers.append((k.lower(), v))
+                headers.append(_normalize_header(k, v))
         return headers
 
 
@@ -753,8 +777,9 @@ class StreamingResponse:
             yield bytes(self._buf)
             self._buf.clear()
         pending_ack = 0
+        queue = self._data_queue
         while True:
-            item = await self._data_queue.get()
+            item = queue.get_nowait() if not queue.empty() else await queue.get()
             if item is None:
                 if self._ack is not None and pending_ack > 0:
                     self._stream_state.unacked_flow_bytes -= pending_ack
@@ -821,7 +846,7 @@ class _PooledConnection:
         await self._conn.close()
 
 
-@dataclass
+@dataclass(slots=True)
 class _StreamState:
     response_headers: asyncio.Future[list[tuple[str, str]]] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
@@ -845,10 +870,10 @@ class Connection:
         "_reader",
         "_writer",
         "_h2",
-        "_write_lock",
         "_streams",
         "_pending_streams",
         "_recv_task",
+        "_keepalive_task",
         "_closed",
         "_retired",
         "_goaway_received",
@@ -856,6 +881,7 @@ class Connection:
         "_send_dead",
         "_settings_received",
         "_bytes_since_drain",
+        "_last_recv",
         "_ping_deadline",
     )
 
@@ -873,10 +899,10 @@ class Connection:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._h2: h2.connection.H2Connection | None = None
-        self._write_lock = asyncio.Lock()
         self._streams: dict[int, _StreamState] = {}
         self._pending_streams: dict[int, _StreamState] = {}
         self._recv_task: asyncio.Task[None] | None = None
+        self._keepalive_task: asyncio.Task[None] | None = None
         self._closed = False
         self._retired = False
         self._goaway_received = False
@@ -884,6 +910,7 @@ class Connection:
         self._send_dead = False
         self._settings_received = asyncio.Event()
         self._bytes_since_drain = 0
+        self._last_recv = 0.0
         # Set while a keep-alive PING awaits its acknowledgment.
         self._ping_deadline: float | None = None
 
@@ -913,8 +940,17 @@ class Connection:
                         f"ALPN negotiation failed: expected 'h2', got {alpn!r}"
                     )
 
-        config = h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
-        self._h2 = h2.connection.H2Connection(config=config)
+        # Outbound headers are built and normalized by HttpClient (including
+        # NeverIndexedHeaderTuple for sensitive headers), so skip h2's
+        # per-request outbound validation/normalization generator chain while
+        # keeping inbound header validation enabled.
+        config = h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+        self._h2 = _H2Connection(config=config)
         # h2 treats a GOAWAY as the end of the connection and rejects every
         # later frame, but the server still answers the requests at or below
         # the GOAWAY's last stream ID.
@@ -948,7 +984,10 @@ class Connection:
             await self._flush(force=True)
         except ConnectionLostError as e:
             raise ConnectError(str(e)) from e
-        self._recv_task = asyncio.get_running_loop().create_task(self._recv_loop())
+        loop = asyncio.get_running_loop()
+        self._last_recv = loop.time()
+        self._recv_task = loop.create_task(self._recv_loop())
+        self._keepalive_task = loop.create_task(self._keepalive_loop())
 
     def reserve_stream(self) -> _StreamState:
         state = _StreamState()
@@ -965,6 +1004,24 @@ class Connection:
         for state in self._pending_streams.values():
             self._fail_stream(state, error)
 
+    def _open_stream(self, state: _StreamState) -> int:
+        assert self._h2 is not None
+        if isinstance(state.error, S2Error) and state.error.has_no_side_effects:
+            raise state.error
+        if state.error is not None:
+            raise ConnectionLostError(
+                f"Stream failed before the request was sent: {state.error}",
+                unprocessed=True,
+            ) from state.error
+        if self._send_dead:
+            raise ConnectionLostError("Connection is closed", unprocessed=True)
+        pending_state = self._pending_streams.pop(id(state), None)
+        if pending_state is None:
+            raise ConnectionLostError("Stream reservation missing", unprocessed=True)
+        stream_id = self._h2.get_next_available_stream_id()
+        self._streams[stream_id] = state
+        return stream_id
+
     async def send_headers(
         self,
         state: _StreamState,
@@ -972,30 +1029,53 @@ class Connection:
         end_stream: bool = False,
     ) -> int:
         assert self._h2 is not None
-        async with self._write_lock:
-            if isinstance(state.error, S2Error) and state.error.has_no_side_effects:
-                raise state.error
-            if state.error is not None:
-                raise ConnectionLostError(
-                    f"Stream failed before the request was sent: {state.error}",
-                    unprocessed=True,
-                ) from state.error
-            if self._send_dead:
-                raise ConnectionLostError("Connection is closed", unprocessed=True)
-            pending_state = self._pending_streams.pop(id(state), None)
-            if pending_state is None:
-                raise ConnectionLostError(
-                    "Stream reservation missing", unprocessed=True
-                )
-            stream_id = self._h2.get_next_available_stream_id()
-            self._streams[stream_id] = state
-            try:
-                self._h2.send_headers(stream_id, headers, end_stream=end_stream)
+        stream_id = self._open_stream(state)
+        try:
+            self._h2.send_headers(stream_id, headers, end_stream=end_stream)
+            await self._flush(force=True)
+        except (asyncio.CancelledError, Exception):
+            self._streams.pop(stream_id, None)
+            raise
+        return stream_id
+
+    async def send_headers_with_body(
+        self,
+        state: _StreamState,
+        headers: list[tuple[str, str]],
+        body: bytes,
+    ) -> tuple[int, bytes]:
+        """Send HEADERS and as much of ``body`` as fits in the initial flow-control
+        window in a single transport write. Returns ``(stream_id, remaining)``."""
+        assert self._h2 is not None
+        stream_id = self._open_stream(state)
+        try:
+            if not body:
+                self._h2.send_headers(stream_id, headers, end_stream=True)
                 await self._flush(force=True)
-            except (asyncio.CancelledError, Exception):
-                self._streams.pop(stream_id, None)
-                raise
-            return stream_id
+                return stream_id, b""
+
+            self._h2.send_headers(stream_id, headers, end_stream=False)
+            offset = 0
+            body_len = len(body)
+            max_frame = self._h2.max_outbound_frame_size
+            while offset < body_len:
+                window = self._h2.local_flow_control_window(stream_id)
+                if window <= 0:
+                    break
+                chunk_size = min(body_len - offset, window, max_frame)
+                is_last = offset + chunk_size >= body_len
+                chunk = (
+                    body
+                    if offset == 0 and is_last
+                    else body[offset : offset + chunk_size]
+                )
+                self._h2.send_data(stream_id, chunk, end_stream=is_last)
+                offset += chunk_size
+            await self._flush(force=True)
+        except (asyncio.CancelledError, Exception):
+            self._streams.pop(stream_id, None)
+            raise
+        return stream_id, b"" if offset >= body_len else body[offset:]
 
     async def send_data(
         self,
@@ -1006,72 +1086,69 @@ class Connection:
     ) -> None:
         assert self._h2 is not None
         offset = 0
-        while offset < len(data):
+        data_len = len(data)
+        while offset < data_len:
             state = self._streams.get(stream_id)
             if state and state.error:
                 raise state.error
 
-            # Window check + send in a single lock acquisition to avoid TOCTOU.
-            async with self._write_lock:
-                window = self._h2.local_flow_control_window(stream_id)
-                if window > 0:
-                    max_frame = self._h2.max_outbound_frame_size
-                    chunk_size = min(len(data) - offset, window, max_frame)
-                    chunk = data[offset : offset + chunk_size]
-                    is_last_chunk = offset + chunk_size >= len(data)
-
+            window = self._h2.local_flow_control_window(stream_id)
+            if window > 0:
+                max_frame = self._h2.max_outbound_frame_size
+                budget = min(data_len - offset, window, _MAX_BYTES_BETWEEN_DRAINS)
+                sent = 0
+                while sent < budget:
+                    chunk_size = min(budget - sent, max_frame)
+                    is_last_chunk = offset + chunk_size >= data_len
+                    chunk = (
+                        data
+                        if offset == 0 and is_last_chunk
+                        else data[offset : offset + chunk_size]
+                    )
                     self._h2.send_data(
                         stream_id,
                         chunk,
                         end_stream=end_stream and is_last_chunk,
                     )
-                    if on_write:
-                        on_write()
-                    await self._flush()
                     offset += chunk_size
-                    continue
+                    sent += chunk_size
+                if on_write:
+                    on_write()
+                await self._flush()
+                continue
 
-            # Window exhausted — wait for update (lock released).
-            # Caller-level timeouts (unary or streaming) will cancel this
-            # if it takes too long.
-            state = self._streams.get(stream_id)
-            if state:
-                state.window_updated.clear()
-                # Re-check under lock to avoid missing an update.
-                async with self._write_lock:
-                    window = self._h2.local_flow_control_window(stream_id)
-                # A failure before the clear() above set the event too.
-                if window <= 0 and state.error is None:
-                    await state.window_updated.wait()
+            # Window exhausted — wait for a WINDOW_UPDATE or stream failure.
+            # No await occurred between the window check and clear(), so no
+            # update can be missed on this event loop.
+            if state is None:
+                raise ConnectionLostError("Stream is closed")
+            state.window_updated.clear()
+            await state.window_updated.wait()
 
         # Handle empty data with end_stream
         if not data and end_stream:
-            async with self._write_lock:
-                self._h2.send_data(stream_id, b"", end_stream=True)
-                if on_write:
-                    on_write()
-                await self._flush(force=True)
+            self._h2.send_data(stream_id, b"", end_stream=True)
+            if on_write:
+                on_write()
+            await self._flush(force=True)
 
     async def end_stream(self, stream_id: int) -> None:
         assert self._h2 is not None
-        async with self._write_lock:
-            self._h2.send_data(stream_id, b"", end_stream=True)
-            await self._flush(force=True)
+        self._h2.send_data(stream_id, b"", end_stream=True)
+        await self._flush(force=True)
 
     async def ack_data(self, stream_id: int, nbytes: int) -> None:
         assert self._h2 is not None
-        async with self._write_lock:
-            self._h2.acknowledge_received_data(nbytes, stream_id)
-            await self._flush()
+        self._h2.acknowledge_received_data(nbytes, stream_id)
+        await self._flush()
 
     async def ack_all_data(self, stream_id: int, state: _StreamState) -> None:
         assert self._h2 is not None
-        async with self._write_lock:
-            nbytes = state.unacked_flow_bytes
+        nbytes = state.unacked_flow_bytes
+        if nbytes > 0:
             state.unacked_flow_bytes = 0
-            if nbytes > 0:
-                self._h2.acknowledge_received_data(nbytes, stream_id)
-                await self._flush()
+            self._h2.acknowledge_received_data(nbytes, stream_id)
+            await self._flush()
 
     async def reset_stream(self, stream_id: int) -> None:
         assert self._h2 is not None
@@ -1086,9 +1163,8 @@ class Connection:
 
         try:
             async with asyncio.timeout(_CLEANUP_WRITE_TIMEOUT):
-                async with self._write_lock:
-                    queue_frame()
-                    await self._flush(force=True)
+                queue_frame()
+                await self._flush(force=True)
         except builtins.TimeoutError:
             self._abort_socket()
         except Exception:
@@ -1148,12 +1224,13 @@ class Connection:
         if self._h2 is not None and self._writer is not None:
             await self._send_last(self._h2.close_connection)
 
-        if self._recv_task is not None:
-            self._recv_task.cancel()
-            try:
-                await self._recv_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        for task in (self._keepalive_task, self._recv_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
 
         if self._writer is not None:
             try:
@@ -1167,21 +1244,36 @@ class Connection:
             except Exception:
                 pass
 
+    def _write_pending(self) -> bool:
+        """Write queued h2 frames to the transport without awaiting drain."""
+        assert self._h2 is not None
+        assert self._writer is not None
+        data = self._h2.data_to_send()
+        if not data:
+            return False
+        if self._send_dead:
+            raise ConnectionLostError("Connection is closed")
+        try:
+            self._writer.write(data)
+        except OSError as e:
+            self._send_dead = True
+            raise ConnectionLostError(str(e)) from e
+        self._bytes_since_drain += len(data)
+        return True
+
     async def _flush(self, *, force: bool = False) -> None:
         assert self._h2 is not None
         assert self._writer is not None
         if self._send_dead:
             raise ConnectionLostError("Connection is closed")
 
+        wrote = self._write_pending()
+        if not force and (
+            not wrote or self._bytes_since_drain < _MAX_BYTES_BETWEEN_DRAINS
+        ):
+            return
+
         try:
-            data = self._h2.data_to_send()
-            if data:
-                self._writer.write(data)
-                self._bytes_since_drain += len(data)
-
-            if not force and self._bytes_since_drain < _MAX_BYTES_BETWEEN_DRAINS:
-                return
-
             await self._writer.drain()
             self._bytes_since_drain = 0
         except OSError as e:
@@ -1192,65 +1284,83 @@ class Connection:
         assert self._reader is not None
         assert self._h2 is not None
         loop = asyncio.get_running_loop()
-        read: asyncio.Task[bytes] | None = None
         try:
             while not self._closed:
-                if read is None:
-                    read = loop.create_task(self._reader.read(_READ_SIZE))
-                if self._ping_deadline is None:
-                    timeout = KEEPALIVE_INTERVAL
-                else:
-                    timeout = max(0.0, self._ping_deadline - loop.time())
-                done, _ = await asyncio.wait((read,), timeout=timeout)
-                if not done:
-                    if self._ping_deadline is not None or not await self._ping():
-                        self._send_dead = True
-                        self._fail_all_streams(
-                            ConnectionLostError("Keep-alive PING was not acknowledged")
-                        )
-                        return
-                    continue
-                data, read = read.result(), None
+                data = await self._reader.read(_READ_SIZE)
                 if not data:
                     self._fail_all_streams(
                         ConnectionLostError("Connection closed by remote")
                     )
                     return
-
-                # All h2 state mutations must be under _write_lock to avoid
-                # concurrent access with send_data/send_headers.
-                async with self._write_lock:
-                    events = self._h2.receive_data(data)
-                    for event in events:
-                        self._handle_event(event)
-                    # Flush h2 data generated by event handling (e.g. window update ACKs)
-                    await self._flush()
+                self._last_recv = loop.time()
+                events = self._h2.receive_data(data)
+                for event in events:
+                    self._handle_event(event)
+                # Flush protocol-level frames (e.g. SETTINGS/PING ACKs) without
+                # awaiting drain(), so a full send buffer cannot stall reads.
+                self._write_pending()
         except Exception as e:
             if not self._closed:
                 self._fail_all_streams(ConnectionLostError(f"recv_loop error: {e}"))
         finally:
             self._recv_dead = True
-            if read is not None:
-                read.cancel()
+            if (
+                self._keepalive_task is not None
+                and not self._keepalive_task.done()
+                and asyncio.current_task() is not self._keepalive_task
+            ):
+                self._keepalive_task.cancel()
+
+    def _fail_keepalive(self) -> None:
+        self._send_dead = True
+        self._recv_dead = True
+        self._fail_all_streams(
+            ConnectionLostError("Keep-alive PING was not acknowledged")
+        )
+        if self._recv_task is not None and not self._recv_task.done():
+            self._recv_task.cancel()
+
+    async def _keepalive_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            while not self._closed and not self._recv_dead:
+                now = loop.time()
+                if self._ping_deadline is not None:
+                    delay = self._ping_deadline - now
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                        continue
+                    self._fail_keepalive()
+                    return
+
+                remaining = KEEPALIVE_INTERVAL - (now - self._last_recv)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                    continue
+
+                if not self._streams and not self._pending_streams:
+                    await asyncio.sleep(KEEPALIVE_INTERVAL)
+                    continue
+
+                if not await self._ping():
+                    self._fail_keepalive()
+                    return
+        except asyncio.CancelledError:
+            return
 
     async def _ping(self) -> bool:
         """Send a keep-alive PING if any request is active. False if it cannot be sent."""
         assert self._h2 is not None
         if not self._streams and not self._pending_streams:
             return True
-        try:
-            # A sender stalled on a dead peer may hold the lock indefinitely.
-            await asyncio.wait_for(self._write_lock.acquire(), KEEPALIVE_TIMEOUT)
-        except builtins.TimeoutError:
-            return False
+        # Set the deadline before awaiting flush so a PING ACK arriving while
+        # flush() is draining can clear it instead of being overwritten.
+        self._ping_deadline = asyncio.get_running_loop().time() + KEEPALIVE_TIMEOUT
         try:
             self._h2.ping(os.urandom(8))
             await asyncio.wait_for(self._flush(force=True), KEEPALIVE_TIMEOUT)
         except (builtins.TimeoutError, ConnectionLostError):
             return False
-        finally:
-            self._write_lock.release()
-        self._ping_deadline = asyncio.get_running_loop().time() + KEEPALIVE_TIMEOUT
         return True
 
     def _handle_event(self, event: h2.events.Event) -> None:
@@ -1262,8 +1372,9 @@ class Connection:
             if state and not state.response_headers.done():
                 # h2 returns str tuples when header_encoding is set,
                 # but type stubs declare bytes.
-                headers = [(str(n), str(v)) for n, v in event.headers]
-                state.response_headers.set_result(headers)
+                state.response_headers.set_result(
+                    cast(list[tuple[str, str]], event.headers)
+                )
 
         elif isinstance(event, h2.events.DataReceived):
             state = self._streams.get(event.stream_id)

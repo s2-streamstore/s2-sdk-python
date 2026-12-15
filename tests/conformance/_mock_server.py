@@ -69,7 +69,16 @@ class MockRequest:
             self.conn.flush()
 
     def send(self, data: bytes, *, end: bool = False) -> None:
-        self.conn.h2.send_data(self.stream_id, data, end_stream=end)
+        max_frame = self.conn.h2.max_outbound_frame_size
+        if len(data) <= max_frame:
+            self.conn.h2.send_data(self.stream_id, data, end_stream=end)
+        else:
+            for offset in range(0, len(data), max_frame):
+                chunk = data[offset : offset + max_frame]
+                is_last = offset + max_frame >= len(data)
+                self.conn.h2.send_data(
+                    self.stream_id, chunk, end_stream=end and is_last
+                )
         self.conn.flush()
         if end:
             self._ended(server=True)

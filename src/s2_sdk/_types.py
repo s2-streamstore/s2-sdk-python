@@ -3,7 +3,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
@@ -443,7 +443,12 @@ class AppendAck:
     on the stream. Can be greater than ``end`` in case of concurrent appends."""
 
     def _copy(self) -> AppendAck:
-        return AppendAck(replace(self.start), replace(self.end), replace(self.tail))
+        s, e, t = self.start, self.end, self.tail
+        return AppendAck(
+            StreamPosition(s.seq_num, s.timestamp),
+            StreamPosition(e.seq_num, e.timestamp),
+            StreamPosition(t.seq_num, t.timestamp),
+        )
 
 
 _AppendStatus = Literal["open", "closing", "closed", "failed"]
