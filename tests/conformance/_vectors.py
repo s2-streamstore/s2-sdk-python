@@ -10,6 +10,7 @@ SPECS_DIR = Path(__file__).resolve().parents[2] / "s2-specs"
 SPEC_PATH = SPECS_DIR / "sdk" / "spec.md"
 VECTORS_DIR = SPECS_DIR / "sdk" / "vectors"
 KNOWN_GAPS_PATH = Path(__file__).with_name("known_gaps.txt")
+LOADED_VECTOR_FILES: set[str] = set()
 
 
 def _label(case: dict[str, Any]) -> str:
@@ -28,6 +29,7 @@ def case_id(file: str, case: dict[str, Any], variant: str | None = None) -> str:
 
 
 def load_cases(file: str) -> list[dict[str, Any]]:
+    LOADED_VECTOR_FILES.add(file)
     return json.loads((VECTORS_DIR / f"{file}.json").read_text(encoding="utf-8"))[
         "cases"
     ]

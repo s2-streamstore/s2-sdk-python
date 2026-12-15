@@ -48,7 +48,18 @@ from tests.conformance._mock_server import (
     MockServer,
     error_body,
 )
-from tests.conformance._vectors import expected, number, vector_params
+from tests.conformance._vectors import (
+    LOADED_VECTOR_FILES,
+    VECTORS_DIR,
+    expected,
+    number,
+    vector_params,
+)
+
+
+def test_all_vector_files_are_run() -> None:
+    on_disk = {p.stem for p in VECTORS_DIR.glob("*.json")}
+    assert on_disk == LOADED_VECTOR_FILES
 
 _ENV_VARS = ("S2_ACCESS_TOKEN", "S2_ACCOUNT_ENDPOINT", "S2_BASIN_ENDPOINT")
 
