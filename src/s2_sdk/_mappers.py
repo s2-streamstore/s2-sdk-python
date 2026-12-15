@@ -481,10 +481,14 @@ def tail_from_json(data: dict[str, Any]) -> StreamPosition:
 
 
 def append_record_to_proto(record: AppendRecord) -> pb.AppendRecord:
-    headers = [pb.Header(name=name, value=value) for (name, value) in record.headers]
-    return pb.AppendRecord(
-        timestamp=record.timestamp, headers=headers, body=record.body
-    )
+    if record.headers:
+        headers = [
+            pb.Header(name=name, value=value) for (name, value) in record.headers
+        ]
+        return pb.AppendRecord(
+            timestamp=record.timestamp, headers=headers, body=record.body
+        )
+    return pb.AppendRecord(timestamp=record.timestamp, body=record.body)
 
 
 def append_input_to_proto(inp: AppendInput) -> pb.AppendInput:
@@ -556,10 +560,11 @@ def read_batch_from_proto(batch: pb.ReadBatch) -> ReadBatch:
 
 
 def sequenced_record_from_proto(sr: pb.SequencedRecord) -> SequencedRecord:
+    headers = [(h.name, h.value) for h in sr.headers] if sr.headers else []
     return SequencedRecord(
         seq_num=sr.seq_num,
         body=sr.body,
-        headers=[(h.name, h.value) for h in sr.headers],
+        headers=headers,
         timestamp=sr.timestamp,
     )
 

@@ -755,3 +755,303 @@ async def test_send_data_signals_write_before_flush():
         await conn.send_data(1, b"record", on_write=on_write)
 
     on_write.assert_called_once()
+
+
+def test_h2_connection_caps_closed_streams():
+    from s2_sdk._client import _MAX_CLOSED_STREAMS, _H2Connection
+
+    conn = _H2Connection()
+    assert conn.MAX_CLOSED_STREAMS == _MAX_CLOSED_STREAMS
+    assert getattr(conn._closed_streams, "_size_limit") == _MAX_CLOSED_STREAMS
+
+
+def test_build_headers_never_indexes_sensitive_headers():
+    from hpack import NeverIndexedHeaderTuple
+
+    pool = MagicMock()
+    client = HttpClient(
+        pool=pool,
+        base_url="https://example.com",
+        request_timeout=30.0,
+        headers={"Authorization": " Bearer secret "},
+    )
+
+    headers = client._build_headers(
+        "POST",
+        "/v1/test",
+        extra_headers={"S2-Encryption-Key": " key123 "},
+    )
+
+    # All pseudo-headers must precede regular headers (RFC 9113 §8.3).
+    seen_regular = False
+    for name, _ in headers:
+        if name.startswith(":"):
+            assert not seen_regular
+        else:
+            seen_regular = True
+
+    by_name = {k: h for h in headers for k in (h[0],)}
+    assert isinstance(by_name["authorization"], NeverIndexedHeaderTuple)
+    assert by_name["authorization"] == ("authorization", "Bearer secret")
+    assert isinstance(by_name["s2-encryption-key"], NeverIndexedHeaderTuple)
+    assert by_name["s2-encryption-key"] == ("s2-encryption-key", "key123")
+
+
+@pytest.mark.asyncio
+async def test_send_headers_with_body_coalesces_into_single_flush():
+    conn = _connection()
+    conn._h2 = MagicMock()
+    conn._h2.get_next_available_stream_id.return_value = 1
+    conn._h2.local_flow_control_window.return_value = 65535
+    conn._h2.max_outbound_frame_size = 16384
+    state = conn.reserve_stream()
+
+    with patch.object(Connection, "_flush", new=AsyncMock()) as flush:
+        stream_id, remaining = await conn.send_headers_with_body(
+            state, [(":method", "POST")], b"payload"
+        )
+
+    assert stream_id == 1
+    assert remaining == b""
+    conn._h2.send_headers.assert_called_once_with(
+        1, [(":method", "POST")], end_stream=False
+    )
+    conn._h2.send_data.assert_called_once_with(1, b"payload", end_stream=True)
+    flush.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_send_headers_with_body_returns_remainder_when_window_small():
+    conn = _connection()
+    conn._h2 = MagicMock()
+    conn._h2.get_next_available_stream_id.return_value = 1
+    conn._h2.local_flow_control_window.side_effect = [4, 0]
+    conn._h2.max_outbound_frame_size = 16384
+    state = conn.reserve_stream()
+
+    with patch.object(Connection, "_flush", new=AsyncMock()) as flush:
+        stream_id, remaining = await conn.send_headers_with_body(
+            state, [(":method", "POST")], b"abcdefgh"
+        )
+
+    assert stream_id == 1
+    assert remaining == b"efgh"
+    conn._h2.send_data.assert_called_once_with(1, b"abcd", end_stream=False)
+    flush.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_recv_loop_processes_events_while_sender_blocked_in_drain():
+    """Removing _write_lock means a sender paused in writer.drain() cannot block
+    _recv_loop from reading incoming responses or WINDOW_UPDATE frames."""
+    import h2.config
+    import h2.connection
+
+    from s2_sdk._client import _H2Connection
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    drain_started = asyncio.Event()
+    release_drain = asyncio.Event()
+
+    writer = MagicMock()
+    writer.transport.get_write_buffer_size.return_value = 0
+    writer.write = MagicMock(side_effect=lambda data: server_h2.receive_data(data))
+
+    async def slow_drain() -> None:
+        drain_started.set()
+        await release_drain.wait()
+
+    writer.drain = slow_drain
+    writer.close = MagicMock()
+    writer.wait_closed = AsyncMock()
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    try:
+        state = conn.reserve_stream()
+        send_task = asyncio.create_task(
+            conn.send_headers(
+                state,
+                [
+                    (":method", "GET"),
+                    (":path", "/"),
+                    (":scheme", "http"),
+                    (":authority", "localhost"),
+                ],
+                end_stream=True,
+            )
+        )
+        await asyncio.wait_for(drain_started.wait(), timeout=2.0)
+
+        # While send_task is still suspended inside writer.drain(), the server
+        # responds. _recv_loop must deliver the response without waiting on drain.
+        server_h2.send_headers(1, [(":status", "200")], end_stream=True)
+        reader.feed_data(server_h2.data_to_send())
+
+        resp_headers = await asyncio.wait_for(state.response_headers, timeout=2.0)
+        assert resp_headers == [(":status", "200")]
+
+        release_drain.set()
+        assert await asyncio.wait_for(send_task, timeout=2.0) == 1
+    finally:
+        conn._closed = True
+        reader.feed_eof()
+        await asyncio.wait_for(recv_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_recv_loop_aborts_when_automatic_replies_exceed_write_buffer_cap(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A peer flooding PING frames without reading ACKs must hit the automatic
+    reply cap and have its connection aborted rather than exhausting memory."""
+    import h2.config
+    import h2.connection
+
+    import s2_sdk._client as client_module
+    from s2_sdk._client import _H2Connection
+
+    monkeypatch.setattr(client_module, "_MAX_AUTO_REPLY_BUFFER_BYTES", 64)
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    buffered = 0
+    writer = MagicMock()
+    writer.transport.get_write_buffer_size.side_effect = lambda: buffered
+
+    def _record_write(data: bytes) -> None:
+        nonlocal buffered
+        buffered += len(data)
+
+    writer.write.side_effect = _record_write
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+
+    state = _StreamState()
+    conn._streams[1] = state
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    # Each PING ACK is 17 bytes; 3 fit (51 B <= 64 B), the 4th (68 B > 64 B) aborts.
+    for i in range(4):
+        server_h2.ping(f"ping{i:04d}".encode())
+        reader.feed_data(server_h2.data_to_send())
+        await asyncio.sleep(0)
+
+    await asyncio.wait_for(recv_task, timeout=2.0)
+
+    assert conn._send_dead is True
+    assert conn._recv_dead is True
+    assert buffered == 51
+    writer.transport.abort.assert_called_once()
+    assert isinstance(state.error, ConnectionLostError)
+    assert "Write buffer limit exceeded" in str(state.error)
+
+
+@pytest.mark.asyncio
+async def test_recv_loop_allows_server_pings_during_slow_uploads(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Large queued application uploads must not count against the automatic
+    reply cap, and drained replies must be reclaimed even when the upload
+    buffer stays non-empty."""
+    import h2.config
+    import h2.connection
+
+    import s2_sdk._client as client_module
+    from s2_sdk._client import _H2Connection
+
+    monkeypatch.setattr(client_module, "_MAX_AUTO_REPLY_BUFFER_BYTES", 64)
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    # Simulate 2 MiB of queued application upload data sitting in the transport.
+    upload_backlog = 2 * 1024 * 1024
+    writer = MagicMock()
+    writer.transport.get_write_buffer_size.side_effect = lambda: upload_backlog
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+    conn._bytes_written = upload_backlog
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    try:
+        # Send 6 server PINGs (102 bytes > 64-byte cap) while the 2 MiB upload
+        # buffer stays full, advancing _bytes_written between PINGs to simulate
+        # steady draining of older queued bytes.
+        for i in range(6):
+            server_h2.ping(f"ping{i:04d}".encode())
+            reader.feed_data(server_h2.data_to_send())
+            await asyncio.sleep(0)
+            # Simulate 2 MiB more application bytes written while buffer stayed
+            # constant at 2 MiB (meaning the earlier PING ACK drained out).
+            conn._bytes_written += upload_backlog
+
+        assert conn._send_dead is False
+        assert conn._recv_dead is False
+        writer.transport.abort.assert_not_called()
+        assert writer.write.call_count == 6
+    finally:
+        conn._closed = True
+        reader.feed_eof()
+        await asyncio.wait_for(recv_task, timeout=2.0)

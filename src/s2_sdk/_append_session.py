@@ -161,6 +161,7 @@ class AppendSession:
         "_oldest_since",
         "_owner",
         "_pending",
+        "_read_deadline",
         "_read_wake",
         "_reconnect_limiter",
         "_retries",
@@ -214,6 +215,7 @@ class AppendSession:
         self._reconnect_limiter = AdvisedReconnectLimiter()
         self._send_wake = asyncio.Event()
         self._read_wake: asyncio.Future[None] | None = None
+        self._read_deadline: float | None = None
         # A producer batch was queued since submitters last let the event loop run.
         self._turn_due = False
         self._oldest_since = 0.0
@@ -346,9 +348,16 @@ class AppendSession:
             state.last_ack,
         )
 
-    def _wake_reader(self) -> None:
-        """Make the running attempt work out its deadline again."""
+    def _wake_reader(self, new_deadline: float | None = None) -> None:
+        """Make the running attempt work out its deadline again, unless it
+        will already wake on or before ``new_deadline``."""
         if self._read_wake is not None and not self._read_wake.done():
+            if (
+                new_deadline is not None
+                and self._read_deadline is not None
+                and new_deadline >= self._read_deadline
+            ):
+                return
             self._read_wake.set_result(None)
 
     def _reserve_now(self, nbytes: int) -> bool:
@@ -431,7 +440,7 @@ class AppendSession:
             self._record_acceptance(nbytes)
         if len(self._pending) == 1:
             self._oldest_since = asyncio.get_running_loop().time()
-            self._wake_reader()
+            self._wake_reader(self._oldest_since + self._client._request_timeout)
         if self._driver is None:
             self._driver = asyncio.get_running_loop().create_task(self._run())
         else:
@@ -609,7 +618,9 @@ class AppendSession:
                     if not self._pending:
                         # The idle deadline can be sooner than the timer set
                         # for the ack deadline.
-                        self._wake_reader()
+                        self._wake_reader(
+                            max(self._idle_since, started) + _IDLE_TIMEOUT
+                        )
                 raise ConnectionLostError("Append session response ended")
 
             def deadline() -> float:
@@ -625,15 +636,18 @@ class AppendSession:
                     if attempt.advised and self._sent == 0:
                         logger.debug("reconnecting append session on server advice")
                         return
+                    target = deadline()
                     wake = self._read_wake = loop.create_future()
+                    self._read_deadline = target
                     try:
                         await asyncio.wait(
                             (reader, wake),
-                            timeout=max(0.0, deadline() - loop.time()),
+                            timeout=max(0.0, target - loop.time()),
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                     finally:
                         self._read_wake = None
+                        self._read_deadline = None
                     if reader.done():
                         reader.result()
                     elif not wake.done() and loop.time() >= deadline():
@@ -669,13 +683,14 @@ class AppendSession:
         self._sent -= 1
         count = 1 if self._owner is None else batch.num_records
         final_ack = state.status == "closing" and not self._pending
-        self._state = state._replace(
-            status="closed" if final_ack else state.status,
-            unacked_bytes=state.unacked_bytes - batch.metered_bytes,
-            unacked=state.unacked - count,
-            acked=state.acked + count,
+        self._state = _State(
+            "closed" if final_ack else state.status,
+            state.failure,
+            state.unacked_bytes - batch.metered_bytes,
+            state.unacked - count,
+            state.acked + count,
             # The caller owns the ticket's ack and can modify its positions.
-            last_ack=ack._copy(),
+            ack._copy(),
         )
         self._retries = 0
         attempt.progress = True

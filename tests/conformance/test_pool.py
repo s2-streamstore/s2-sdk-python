@@ -416,13 +416,11 @@ async def test_stream_failure_wakes_a_sender_waiting_for_window(
 
         await asyncio.sleep(0.05)  # Let the settings exchange finish.
 
-        # The stream fails after the sender checked it, while it waits to write.
-        await conn._write_lock.acquire()
+        # The stream fails while the sender waits for the flow-control window.
         send = asyncio.ensure_future(conn.send_data(stream_id, b"x"))
         await asyncio.sleep(0)
         error = ConnectionLostError("failed")
         conn._fail_stream(state, error)
-        conn._write_lock.release()
         with pytest.raises(ConnectionLostError, match="failed"):
             await asyncio.wait_for(send, 2)
         await conn.close()
@@ -440,9 +438,12 @@ async def test_abandoned_response_does_not_acknowledge_data_twice() -> None:
 
         server_task = asyncio.create_task(serve())
         async with http.streaming_request("GET", "/v1/streams/s/records") as response:
-            # Stop at the first chunk, before the iterator acknowledges it.
+            # Stop once enough bytes were yielded that closing the iterator
+            # would cross _ACK_THRESHOLD, before it acknowledges the last chunk.
             chunks = response.aiter_bytes()
-            await asyncio.wait_for(anext(chunks), 2)
+            received = 0
+            while received < client_module._ACK_THRESHOLD:
+                received += len(await asyncio.wait_for(anext(chunks), 2))
         await server_task
 
         (pooled,) = (pc for pcs in client._pool._hosts.values() for pc in pcs)
