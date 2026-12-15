@@ -677,8 +677,11 @@ class TestStreamOperations:
         assert ack1.seq_num == 1
         assert ack2.seq_num == 2
 
-        assert ack0.batch is ack1.batch
-        assert ack1.batch is ack2.batch
+        assert ack0.batch == ack1.batch
+        assert ack1.batch == ack2.batch
+        assert ack0.batch is not ack1.batch
+        assert ack1.batch is not ack2.batch
+        assert (ack0.batch.start.seq_num, ack0.batch.end.seq_num) == (0, 3)
 
     async def test_producer_close_delivers_all_indexed_acks_from_different_acks(
         self, stream: S2Stream
@@ -698,8 +701,11 @@ class TestStreamOperations:
         assert ack1.seq_num == 1
         assert ack2.seq_num == 2
 
-        assert ack0.batch is not ack1.batch
-        assert ack1.batch is not ack2.batch
+        assert ack0.batch != ack1.batch
+        assert ack1.batch != ack2.batch
+        assert (ack0.batch.start.seq_num, ack0.batch.end.seq_num) == (0, 1)
+        assert (ack1.batch.start.seq_num, ack1.batch.end.seq_num) == (1, 2)
+        assert (ack2.batch.start.seq_num, ack2.batch.end.seq_num) == (2, 3)
 
     async def test_producer_flush_submits_partial_batch_and_resolves_prior_record_tickets(
         self, stream: S2Stream
@@ -724,14 +730,18 @@ class TestStreamOperations:
             assert ack0.seq_num == 0
             assert ack1.seq_num == 1
             assert ack2.seq_num == 2
-            assert ack0.batch is ack1.batch
-            assert ack1.batch is not ack2.batch
+            assert ack0.batch == ack1.batch
+            assert ack0.batch is not ack1.batch
+            assert (ack0.batch.start.seq_num, ack0.batch.end.seq_num) == (0, 2)
+            assert ack1.batch != ack2.batch
+            assert (ack2.batch.start.seq_num, ack2.batch.end.seq_num) == (2, 3)
 
             t3 = await p.submit(AppendRecord(body=b"sit"))
 
         ack3 = await t3
         assert ack3.seq_num == 3
-        assert ack2.batch is not ack3.batch
+        assert ack2.batch != ack3.batch
+        assert (ack3.batch.start.seq_num, ack3.batch.end.seq_num) == (3, 4)
 
     async def test_producer_nonexistent_stream_errors(self, shared_basin: S2Basin):
         nonexistent = shared_basin.stream("nonexistent-stream-xyz")
