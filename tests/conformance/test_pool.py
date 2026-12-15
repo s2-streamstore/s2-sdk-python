@@ -674,3 +674,22 @@ async def test_close_cancelled_midway_still_closes_connections() -> None:
         with pytest.raises(asyncio.CancelledError):
             await closing
         assert transport.is_closing()
+
+
+async def test_idle_connection_ended_by_the_peer_is_closed() -> None:
+    async with MockServer() as server:
+        client = _client(server)
+        tail = asyncio.create_task(client.basin("my-basin-1").stream("s").check_tail())
+        request = await server.next_request()
+        request.respond(200, _TAIL)
+        await asyncio.wait_for(tail, 2)
+        (pooled,) = (pc for pcs in client._pool._hosts.values() for pc in pcs)
+        transport = pooled._conn._writer.transport  # type: ignore[union-attr]
+
+        assert request.conn.transport is not None
+        request.conn.transport.write_eof()
+        async with asyncio.timeout(2):
+            while any(client._pool._hosts.values()):
+                await asyncio.sleep(0.01)
+        assert transport.is_closing()
+        await client.close()

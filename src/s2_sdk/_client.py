@@ -1522,6 +1522,13 @@ class Connection:
                 self._fail_all_streams(err)
         finally:
             self._recv_dead = True
+            if (
+                not self._closed
+                and self._writer is not None
+                and not self._writer.transport.is_closing()
+            ):
+                # Nothing else closes a connection the pool no longer holds.
+                self._abort_socket()
             if self._on_dead is not None:
                 self._on_dead()
             if (
