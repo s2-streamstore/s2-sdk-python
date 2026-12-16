@@ -511,13 +511,14 @@ async def test_aread_acks_each_consumed_chunk():
 
 @pytest.mark.asyncio
 async def test_aiter_acks_only_consumed_chunk_on_early_exit():
-    from s2_sdk._client import StreamingResponse
+    from s2_sdk._client import _ACK_THRESHOLD, StreamingResponse
 
     state = _StreamState()
     q = state.data_queue
-    q.put_nowait((b"first", 40000))
+    first_flow = _ACK_THRESHOLD + 1024
+    q.put_nowait((b"first", first_flow))
     q.put_nowait((b"second", 7))
-    state.unacked_flow_bytes = 40007
+    state.unacked_flow_bytes = first_flow + 7
 
     ack = AsyncMock()
     resp = StreamingResponse(
@@ -534,7 +535,7 @@ async def test_aiter_acks_only_consumed_chunk_on_early_exit():
     await iterator.aclose()
 
     assert state.unacked_flow_bytes == 7
-    assert [call.args for call in ack.await_args_list] == [(40000,)]
+    assert [call.args for call in ack.await_args_list] == [(first_flow,)]
 
 
 @pytest.mark.asyncio
@@ -1055,3 +1056,147 @@ async def test_recv_loop_allows_server_pings_during_slow_uploads(
         conn._closed = True
         reader.feed_eof()
         await asyncio.wait_for(recv_task, timeout=2.0)
+
+
+def test_h2_connection_data_frame_fast_path(monkeypatch: pytest.MonkeyPatch):
+    """Open-stream DATA frames bypass h2's eager repr() hex-encoding while
+    closed-stream DATA frames and custom loggers still use base handling."""
+    import h2.config
+    import h2.connection
+    import hyperframe.frame
+
+    from s2_sdk._client import _H2Connection
+
+    def _make_pair(logger: h2.config.DummyLogger | None = None):
+        server = h2.connection.H2Connection(
+            h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        server.initiate_connection()
+        cfg = h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+            logger=logger,
+        )
+        client = _H2Connection(cfg)
+        client.initiate_connection()
+        server.receive_data(client.data_to_send())
+        client.receive_data(server.data_to_send())
+        server.receive_data(client.data_to_send())
+        return client, server
+
+    # 1. Open-stream DATA frame skips hyperframe._raw_data_repr entirely.
+    client, server = _make_pair()
+    client.send_headers(
+        1,
+        [
+            (":method", "GET"),
+            (":path", "/"),
+            (":scheme", "http"),
+            (":authority", "localhost"),
+        ],
+        end_stream=True,
+    )
+    server.receive_data(client.data_to_send())
+    server.send_headers(1, [(":status", "200")])
+    client.receive_data(server.data_to_send())
+
+    called = False
+
+    def _boom(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("_raw_data_repr must not run on open-stream DATA frames")
+
+    monkeypatch.setattr(hyperframe.frame, "_raw_data_repr", _boom)
+    server.send_data(1, b"hello world", end_stream=True)
+    events = client.receive_data(server.data_to_send())
+    assert not called
+    data_events = [e for e in events if isinstance(e, h2.events.DataReceived)]
+    ended_events = [e for e in events if isinstance(e, h2.events.StreamEnded)]
+    assert len(data_events) == 1 and data_events[0].data == b"hello world"
+    assert len(ended_events) == 1
+
+    # 2. Custom logger still routes through super()._receive_frame so trace() fires.
+    monkeypatch.undo()
+    traces: list[str] = []
+
+    class _RecordingLogger(h2.config.DummyLogger):
+        def trace(self, fmtstr: str, *args: object) -> None:
+            traces.append(fmtstr % args if args else fmtstr)
+
+    client2, server2 = _make_pair(logger=_RecordingLogger())
+    client2.send_headers(
+        1,
+        [
+            (":method", "GET"),
+            (":path", "/"),
+            (":scheme", "http"),
+            (":authority", "localhost"),
+        ],
+        end_stream=True,
+    )
+    server2.receive_data(client2.data_to_send())
+    server2.send_headers(1, [(":status", "200")])
+    server2.send_data(1, b"logged", end_stream=True)
+    client2.receive_data(server2.data_to_send())
+    assert any("DataFrame" in msg for msg in traces)
+
+    # 3. Late DATA frame on a locally-reset stream falls back cleanly without
+    # double-counting inbound connection flow control.
+    client3, server3 = _make_pair()
+    client3.send_headers(
+        1,
+        [
+            (":method", "GET"),
+            (":path", "/"),
+            (":scheme", "http"),
+            (":authority", "localhost"),
+        ],
+        end_stream=True,
+    )
+    server3.receive_data(client3.data_to_send())
+    server3.send_headers(1, [(":status", "200")])
+    client3.receive_data(server3.data_to_send())
+
+    # Server sends DATA before observing client's RST_STREAM.
+    server3.send_data(1, b"late-payload")
+    wire_data = server3.data_to_send()
+    client3.reset_stream(1)
+    client3.data_to_send()
+
+    before = client3._inbound_flow_control_window_manager.current_window_size
+    client3.receive_data(wire_data)
+    after = client3._inbound_flow_control_window_manager.current_window_size
+    assert before - after == len(b"late-payload")
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_next_chunk_returns_chunk_before_flushing_ack():
+    """A failed credit flush must not drop a chunk that was already received."""
+    from s2_sdk._client import _ACK_THRESHOLD, StreamingResponse
+
+    state = _StreamState()
+    q = state.data_queue
+    first_flow = _ACK_THRESHOLD + 1024
+    q.put_nowait((b"ack-payload", first_flow))
+    q.put_nowait((b"next-payload", 16))
+    state.unacked_flow_bytes = first_flow + 16
+
+    ack = AsyncMock(side_effect=ConnectionLostError("broken pipe"))
+    resp = StreamingResponse(
+        status_code=200,
+        data_queue=q,
+        ended=state.ended,
+        stream_state=state,
+        ack=ack,
+    )
+
+    chunk = await resp._next_chunk()
+    assert chunk == b"ack-payload"
+    ack.assert_not_awaited()
+
+    with pytest.raises(ConnectionLostError, match="broken pipe"):
+        await resp._next_chunk()
+    ack.assert_awaited_once_with(first_flow)

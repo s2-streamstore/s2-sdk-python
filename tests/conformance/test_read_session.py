@@ -103,13 +103,14 @@ async def test_cancelled_wait_stops_reading_a_message_that_arrives_in_pieces() -
         with pytest.raises(asyncio.CancelledError):
             await pull
 
-        # One read was in flight when the wait was cancelled. Nothing else is
-        # read until iteration asks again.
+        # Nothing else is read while no iteration wait is active.
         for i in range(4, 8):
             request.send(frame[i : i + 1])
             await asyncio.sleep(0.02)
         assert session._attempt is not None
-        assert len(session._attempt.decoder._buf) == 5
+        assert session._attempt.decoder.buffered_bytes == 4
+        assert session._attempt.response is not None
+        assert session._attempt.response.has_buffered()
 
         request.send(frame[8:])
         record = await asyncio.wait_for(session.__anext__(), 5)
@@ -652,4 +653,47 @@ async def test_failed_session_reraises_without_growing_traceback() -> None:
             assert again.value is first.value
             depths.append(_tb_depth(again.value.__traceback__))
         assert len(set(depths)) == 1
+        await client.close()
+
+
+@pytest.mark.rule("T7d")
+async def test_read_session_times_out_when_flow_control_ack_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import s2_sdk._client as client_module
+
+    monkeypatch.setattr(read_session_module, "_HEARTBEAT_TIMEOUT", 0.15)
+    monkeypatch.setattr(client_module, "_ACK_THRESHOLD", 64)
+
+    async def stalled_ack(
+        self: client_module.Connection, stream_id: int, nbytes: int
+    ) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(client_module.Connection, "ack_data", stalled_ack)
+
+    async with MockServer() as server:
+        client = _client(server, retry=Retry(max_attempts=1))
+        session = (
+            client.basin("my-basin-1").stream("s").read_batch_session(start=SeqNum(0))
+        )
+        batch = pb.ReadBatch()
+        batch.records.add(seq_num=0, timestamp=100, body=b"x" * 128)
+        frame = frame_message(
+            Message(
+                batch.SerializeToString(), terminal=False, compression=Compression.NONE
+            )
+        )
+
+        pull1 = asyncio.create_task(session.__anext__())
+        request = await server.next_request()
+        request.respond(200)
+        request.send(frame)
+        delivered = await asyncio.wait_for(pull1, 2)
+        assert len(delivered.records) == 1
+
+        # Next pull must hit the stalled flow-control ack and time out within
+        # the heartbeat deadline rather than hanging forever.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(session.__anext__(), 2)
         await client.close()

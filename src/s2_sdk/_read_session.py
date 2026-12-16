@@ -14,7 +14,7 @@ from typing import Any, Generic, Self, TypeVar
 from google.protobuf.message import DecodeError
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
-from s2_sdk._client import HttpClient, StreamingResponse
+from s2_sdk._client import _EMPTY, HttpClient, StreamingResponse
 from s2_sdk._exceptions import (
     AbortedError,
     ConnectionLostError,
@@ -63,11 +63,17 @@ _U64_MAX = (1 << 64) - 1
 _ABANDONED_TASKS: set[asyncio.Task[None]] = set()
 
 
-def _cancel_abandoned(task: asyncio.Task[None]) -> None:
-    if not task.done():
+def _cancel_abandoned(attempt: _Attempt) -> None:
+    response = attempt.response
+    if response is not None:
+        response._set_signal(None)
+    attempt.closed.set()
+    task = attempt.task
+    if task is not None and not task.done():
         _ABANDONED_TASKS.add(task)
         task.add_done_callback(_ABANDONED_TASKS.discard)
-        task.cancel()
+        if response is None:
+            task.cancel()
 
 
 def _abandon_attempt(box: list[_Attempt | None]) -> None:
@@ -81,7 +87,7 @@ def _abandon_attempt(box: list[_Attempt | None]) -> None:
         loop = task.get_loop()
         if not loop.is_closed():
             try:
-                loop.call_soon_threadsafe(_cancel_abandoned, task)
+                loop.call_soon_threadsafe(_cancel_abandoned, attempt)
             except RuntimeError:
                 pass
 
@@ -110,33 +116,13 @@ async def _run_read_attempt(
                     )
                 await response.raise_error()
             response.check_session_headers()
+            response._set_signal(signal)
             attempt.response = response
             signal.set()
-            loop = asyncio.get_running_loop()
-            chunks = response.aiter_bytes()
             try:
-                while True:
-                    # Read no further than iteration has asked for.
-                    await attempt.demand.wait()
-                    try:
-                        chunk = await chunks.__anext__()
-                    except StopAsyncIteration:
-                        break
-                    attempt.decoder.feed(chunk)
-                    # Waking iteration for a chunk that does not complete
-                    # a message only makes it ask again — unless buffered
-                    # bytes have been drained past an expired heartbeat
-                    # deadline (T7d).
-                    if attempt.decoder.has_message or (
-                        not response.has_buffered()
-                        and attempt.deadline is not None
-                        and loop.time() >= attempt.deadline
-                    ):
-                        attempt.demand.clear()
-                        signal.set()
+                await attempt.closed.wait()
             finally:
-                await chunks.aclose()
-        attempt.eof = True
+                response._set_signal(None)
     except Exception as e:
         attempt.error = normalize_exception(e)
     finally:
@@ -154,12 +140,12 @@ class _State(Enum):
 
 
 class _Attempt:
-    """One request. Its task establishes the request, then moves one chunk of
-    the response into the decoder each time iteration asks for more."""
+    """One request. Its task owns the streaming request lifetime while
+    iteration pulls chunks directly from the response queue."""
 
     __slots__ = (
+        "closed",
         "decoder",
-        "demand",
         "deadline",
         "ended",
         "eof",
@@ -172,8 +158,8 @@ class _Attempt:
     )
 
     def __init__(self, sent_wait: int | None, compression: Compression) -> None:
+        self.closed = asyncio.Event()
         self.decoder = MessageDecoder(compression)
-        self.demand = asyncio.Event()
         # When the heartbeat timer expires, while one is running.
         self.deadline: float | None = None
         self.ended = False
@@ -213,6 +199,7 @@ class _ReadSessionBase(Generic[_T]):
         "_idle_since",
         "_last_tail",
         "_next_seq_num",
+        "_pending_batch",
         "_reconnect_limiter",
         "_remaining_bytes",
         "_remaining_count",
@@ -278,6 +265,7 @@ class _ReadSessionBase(Generic[_T]):
 
         # Fetched records not delivered yet, and the tail their batch carried.
         self._buffer: deque[SequencedRecord] = deque()
+        self._pending_batch: ReadBatch | None = None
         self._batch_tail: StreamPosition | None = None
         self._remaining_count = count
         self._remaining_bytes = bytes
@@ -316,7 +304,8 @@ class _ReadSessionBase(Generic[_T]):
         The stream's tail may have advanced since.
         Use :meth:`S2Stream.check_tail` if you need the current tail.
         """
-        return None if self._last_tail is None else replace(self._last_tail)
+        tail = self._last_tail
+        return None if tail is None else StreamPosition(tail.seq_num, tail.timestamp)
 
     @property
     def is_caught_up(self) -> bool:
@@ -347,7 +336,7 @@ class _ReadSessionBase(Generic[_T]):
     async def _next_event(self) -> _T | StreamPosition | None:
         """The next item, the tail of a heartbeat, or ``None`` at a clean end."""
         while True:
-            if self._buffer:
+            if self._has_buffered():
                 return self._deliver()
             if self._state is not _State.OPEN:
                 ending = self._ending_of_iteration()
@@ -368,11 +357,21 @@ class _ReadSessionBase(Generic[_T]):
         while True:
             if until_caught_up and self._caught_up:
                 raise StopAsyncIteration
-            if self._buffer:
+            if self._has_buffered():
                 return self._deliver()
             if self._state is not _State.OPEN:
                 raise self._ending_of_iteration()
             await self._advance()
+
+    def _has_buffered(self) -> bool:
+        return bool(self._buffer)
+
+    def _clear_buffer(self) -> None:
+        self._buffer.clear()
+
+    def _store_batch(self, batch: ReadBatch) -> None:
+        self._buffer.extend(batch.records)
+        self._batch_tail = batch.tail
 
     def _deliver(self) -> _T:
         """Hand over buffered records, updating the session's position."""
@@ -383,7 +382,7 @@ class _ReadSessionBase(Generic[_T]):
         self._resolved = True
         tail = self._batch_tail
         self._caught_up = tail is not None and tail.seq_num == self._next_seq_num
-        if not self._buffer and self._exhausted:
+        if not self._has_buffered() and self._exhausted:
             self._settle(_State.FINISHED)
 
     @property
@@ -409,7 +408,7 @@ class _ReadSessionBase(Generic[_T]):
             attempts = None if isinstance(failure, AbortedError) else self._retries + 1
             failure._in(self._name, self._error_scope, attempts)
         self._failure = failure
-        self._buffer.clear()
+        self._clear_buffer()
         self._end_attempt()
         self._signal.set()
 
@@ -420,9 +419,14 @@ class _ReadSessionBase(Generic[_T]):
         self._attempt = None
         self._attempt_box[0] = None
         attempt.ended = True
+        response = attempt.response
+        if response is not None:
+            response._set_signal(None)
+        attempt.closed.set()
         task = attempt.task
         if task is not None and not task.done():
-            task.cancel()
+            if response is None:
+                task.cancel()
             self._ending.add(task)
             task.add_done_callback(self._ending.discard)
 
@@ -435,9 +439,8 @@ class _ReadSessionBase(Generic[_T]):
         while self._state is _State.OPEN:
             self._signal.clear()
             if self._retry_at is not None:
-                delay = self._retry_at - loop.time()
-                if delay > 0:
-                    await self._wait_for_signal(delay)
+                if self._retry_at > loop.time():
+                    await self._wait_for_signal_until(self._retry_at)
                     continue
                 self._retry_at = None
 
@@ -445,50 +448,127 @@ class _ReadSessionBase(Generic[_T]):
             if attempt is None:
                 attempt = self._open_attempt()
 
-            try:
-                message = attempt.decoder.next()
-                if message is not None:
-                    attempt.deadline = None
-                    return self._handle_message(message, attempt)
-            except S2Error as e:
-                self._attempt_failed(attempt, e)
-                continue
-            if attempt.error is not None:
-                self._attempt_failed(attempt, attempt.error)
-                continue
-            if attempt.eof:
-                self._response_ended(attempt)
+            decoder = attempt.decoder
+            response = attempt.response
+            while True:
+                try:
+                    message = decoder.next()
+                    if message is not None:
+                        attempt.deadline = None
+                        return self._handle_message(message, attempt, loop)
+                except S2Error as e:
+                    self._attempt_failed(attempt, e)
+                    break
+
+                if attempt.error is not None:
+                    self._attempt_failed(attempt, attempt.error)
+                    break
+                if attempt.eof:
+                    self._response_ended(attempt)
+                    break
+                if response is None:
+                    break
+
+                if response._needs_ack():
+                    if not await self._flush_response_ack(attempt, response, loop):
+                        if self._state is not _State.OPEN:
+                            return None
+                        break
+
+                chunk = response._pop_chunk_nowait()
+                if chunk is _EMPTY:
+                    break
+                if chunk is None:
+                    err = response._stream_error()
+                    if err is not None:
+                        if not isinstance(err, Exception):
+                            raise err
+                        attempt.error = normalize_exception(err)
+                    else:
+                        attempt.eof = True
+                    if response._pending_ack > 0:
+                        if not await self._flush_response_ack(
+                            attempt, response, loop, force=True
+                        ):
+                            if self._state is not _State.OPEN:
+                                return None
+                    continue
+                assert isinstance(chunk, bytes)
+                decoder.feed(chunk)
+
+            if attempt.ended or self._state is not _State.OPEN:
                 continue
 
-            timeout = None
-            response = attempt.response
+            deadline: float | None = None
             if response is not None:
+                now = loop.time()
                 if attempt.deadline is None:
-                    attempt.deadline = loop.time() + _HEARTBEAT_TIMEOUT
-                timeout = attempt.deadline - loop.time()
-                if timeout <= 0:
+                    attempt.deadline = now + _HEARTBEAT_TIMEOUT
+                if now >= attempt.deadline:
                     if not response.has_buffered():
                         self._attempt_failed(
                             attempt, TimeoutError("Read session heartbeat timeout")
                         )
                         continue
                     # What already arrived is consumed before the timer counts.
-                    timeout = None
-            attempt.demand.set()
-            try:
-                await self._wait_for_signal(timeout)
-            except asyncio.CancelledError:
-                # At most the read already in flight finishes (R6b).
-                attempt.demand.clear()
-                raise
+                    continue
+                deadline = attempt.deadline
+
+            if self._signal.is_set() or (
+                response is not None and response.has_buffered()
+            ):
+                continue
+
+            await self._wait_for_signal_until(deadline)
         return None
 
-    async def _wait_for_signal(self, timeout: float | None) -> bool:
-        """Whether something happened before ``timeout`` elapsed."""
+    async def _flush_response_ack(
+        self,
+        attempt: _Attempt,
+        response: StreamingResponse,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Flush flow-control credit within the heartbeat deadline.
+
+        Returns ``False`` if the attempt failed or the session is no longer open.
+        """
+        now = loop.time()
+        if attempt.deadline is None:
+            attempt.deadline = now + _HEARTBEAT_TIMEOUT
+        deadline = attempt.deadline
+        if response.has_buffered() and deadline <= now:
+            # Buffered data arrived before the timer was checked: still bound
+            # any stalled socket drain rather than failing immediately.
+            deadline = now + _HEARTBEAT_TIMEOUT
+        try:
+            async with asyncio.timeout_at(deadline):
+                await response._flush_ack(force=force)
+        except builtins.TimeoutError:
+            err = TimeoutError("Read session heartbeat timeout")
+            if force:
+                if attempt.error is None:
+                    attempt.error = err
+            else:
+                self._attempt_failed(attempt, err)
+            return False
+        except Exception as e:
+            normalized = normalize_exception(e)
+            if force:
+                if attempt.error is None:
+                    attempt.error = normalized
+            else:
+                self._attempt_failed(attempt, normalized)
+            return False
+        return self._state is _State.OPEN
+
+    async def _wait_for_signal_until(self, deadline: float | None) -> bool:
+        """Whether something happened before ``deadline`` elapsed."""
         # Not asyncio.wait_for(): on Python 3.11 it swallows a cancellation that
         # lands as the signal fires, handing the next record to a canceled wait.
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout_at(deadline):
                 await self._signal.wait()
         except builtins.TimeoutError:
             return False
@@ -537,7 +617,7 @@ class _ReadSessionBase(Generic[_T]):
         return attempt
 
     def _handle_message(
-        self, message: Message, attempt: _Attempt
+        self, message: Message, attempt: _Attempt, loop: asyncio.AbstractEventLoop
     ) -> StreamPosition | None:
         """Apply a batch or heartbeat. Returns the tail of a heartbeat."""
         proto = pb.ReadBatch()
@@ -550,7 +630,7 @@ class _ReadSessionBase(Generic[_T]):
 
         attempt.progress = True
         self._retries = 0
-        now = asyncio.get_running_loop().time()
+        now = loop.time()
         tail = batch.tail
         if tail is not None:
             self._last_tail = tail
@@ -558,8 +638,7 @@ class _ReadSessionBase(Generic[_T]):
         if batch.records:
             attempt.fetched = True
             self._idle_since = now
-            self._buffer.extend(batch.records)
-            self._batch_tail = tail
+            self._store_batch(batch)
             self._floor_timestamp = batch.records[-1].timestamp
             if self._remaining_count is not None:
                 self._remaining_count = max(
@@ -605,9 +684,17 @@ class _ReadSessionBase(Generic[_T]):
                 )
             if floor is not None and first.timestamp < floor:
                 raise ProtocolError("Invalid read batch: timestamp goes back")
-            for prev, record in zip(records, records[1:]):
-                if record.seq_num <= prev.seq_num or record.timestamp < prev.timestamp:
-                    raise ProtocolError("Invalid read batch: records are out of order")
+            if len(records) > 1:
+                prev_seq = first.seq_num
+                prev_ts = first.timestamp
+                for i in range(1, len(records)):
+                    record = records[i]
+                    if record.seq_num <= prev_seq or record.timestamp < prev_ts:
+                        raise ProtocolError(
+                            "Invalid read batch: records are out of order"
+                        )
+                    prev_seq = record.seq_num
+                    prev_ts = record.timestamp
             last = records[-1]
             if last.seq_num >= _U64_MAX:
                 raise ProtocolError("Invalid read batch: seq num is out of range")
@@ -751,7 +838,7 @@ class ReadSession(_ReadSessionBase[SequencedRecord], AsyncIterator[SequencedReco
         if event is None:
             return None
         if isinstance(event, StreamPosition):
-            return HeartbeatEvent(replace(event))
+            return HeartbeatEvent(StreamPosition(event.seq_num, event.timestamp))
         return RecordEvent(event)
 
     async def __anext__(self) -> SequencedRecord:
@@ -810,13 +897,30 @@ class ReadBatchSession(_ReadSessionBase[ReadBatch], AsyncIterator[ReadBatch]):
         if event is None:
             return None
         if isinstance(event, StreamPosition):
-            return HeartbeatEvent(replace(event))
+            return HeartbeatEvent(StreamPosition(event.seq_num, event.timestamp))
         return BatchEvent(event)
 
+    async def __anext__(self) -> ReadBatch:
+        if self._pending_batch is not None:
+            return self._deliver()
+        return await self._pull(until_caught_up=False)
+
+    def _has_buffered(self) -> bool:
+        return self._pending_batch is not None
+
+    def _clear_buffer(self) -> None:
+        self._pending_batch = None
+
+    def _store_batch(self, batch: ReadBatch) -> None:
+        self._pending_batch = batch
+        self._batch_tail = batch.tail
+
     def _deliver(self) -> ReadBatch:
-        tail = None if self._batch_tail is None else replace(self._batch_tail)
-        batch = ReadBatch(records=list(self._buffer), tail=tail)
-        self._buffer.clear()
+        batch = self._pending_batch
+        assert batch is not None
+        self._pending_batch = None
+        if batch.tail is not None:
+            batch.tail = StreamPosition(batch.tail.seq_num, batch.tail.timestamp)
         self._delivered(batch.records[-1])
         return batch
 
