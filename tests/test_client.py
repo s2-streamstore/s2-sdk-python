@@ -923,6 +923,149 @@ async def test_recv_loop_processes_events_while_sender_blocked_in_drain():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "request_end_stream", "response_end_stream"),
+    [
+        ("send_headers", True, True),
+        ("send_headers", False, False),
+        ("send_headers_with_body", True, False),
+    ],
+)
+async def test_cancel_during_header_flush_acks_received_flow_control_bytes(
+    method: str,
+    request_end_stream: bool,
+    response_end_stream: bool,
+):
+    """Cancelling send_headers/send_headers_with_body while suspended in
+    writer.drain() must return connection-level flow-control credit for any
+    DATA frames already buffered by _recv_loop, not permanently shrink the
+    connection window."""
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    from s2_sdk._client import _H2Connection
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    initial_conn_window = server_h2.outbound_flow_control_window
+    payload_size = 40_000  # > half of 65,535 so h2 emits WINDOW_UPDATE on ack
+    assert payload_size * 2 > initial_conn_window
+
+    server_events: list[h2.events.Event] = []
+    drain_started = asyncio.Event()
+
+    writer = MagicMock()
+    writer.transport.get_write_buffer_size.return_value = 0
+    writer.write = MagicMock(
+        side_effect=lambda data: server_events.extend(server_h2.receive_data(data))
+    )
+
+    async def slow_drain() -> None:
+        drain_started.set()
+        await asyncio.Future()
+
+    writer.drain = slow_drain
+    writer.close = MagicMock()
+    writer.wait_closed = AsyncMock()
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+
+    headers = [
+        (":method", "POST" if method == "send_headers_with_body" else "GET"),
+        (":path", "/"),
+        (":scheme", "http"),
+        (":authority", "localhost"),
+    ]
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    try:
+        # Two sequential cancelled requests each receiving 40 KB (80 KB > 65,535)
+        # would exhaust the connection window if unacked bytes were leaked.
+        for expected_stream_id in (1, 3):
+            drain_started.clear()
+            server_events.clear()
+            state = conn.reserve_stream()
+            if method == "send_headers":
+                send_task: asyncio.Task[object] = asyncio.create_task(
+                    conn.send_headers(state, headers, end_stream=request_end_stream)
+                )
+            else:
+                send_task = asyncio.create_task(
+                    conn.send_headers_with_body(state, headers, b"req-body")
+                )
+            await asyncio.wait_for(drain_started.wait(), timeout=2.0)
+
+            server_h2.send_headers(expected_stream_id, [(":status", "200")])
+            remaining = payload_size
+            while remaining > 0:
+                chunk_len = min(remaining, server_h2.max_outbound_frame_size)
+                remaining -= chunk_len
+                server_h2.send_data(
+                    expected_stream_id,
+                    b"x" * chunk_len,
+                    end_stream=response_end_stream and remaining == 0,
+                )
+            reader.feed_data(server_h2.data_to_send())
+
+            # Wait for _recv_loop to buffer all server DATA before cancelling.
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while state.unacked_flow_bytes < payload_size:
+                assert asyncio.get_running_loop().time() < deadline
+                await asyncio.sleep(0)
+
+            assert (
+                server_h2.outbound_flow_control_window
+                == initial_conn_window - payload_size
+            )
+
+            send_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await send_task
+
+            assert conn.open_stream_count == 0
+            assert state.unacked_flow_bytes == 0
+            assert server_h2.outbound_flow_control_window == initial_conn_window
+            wm = client_h2._inbound_flow_control_window_manager
+            assert wm.current_window_size + wm._bytes_processed == wm.max_window_size
+            if not response_end_stream:
+                assert any(
+                    isinstance(ev, h2.events.StreamReset)
+                    and ev.stream_id == expected_stream_id
+                    for ev in server_events
+                )
+                assert not any(
+                    isinstance(ev, h2.events.WindowUpdated)
+                    and ev.stream_id == expected_stream_id
+                    for ev in server_events
+                )
+    finally:
+        conn._closed = True
+        reader.feed_eof()
+        await asyncio.wait_for(recv_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
 async def test_recv_loop_aborts_when_automatic_replies_exceed_write_buffer_cap(
     monkeypatch: pytest.MonkeyPatch,
 ):
