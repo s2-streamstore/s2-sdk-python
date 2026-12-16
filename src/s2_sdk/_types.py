@@ -110,6 +110,10 @@ def _parse_endpoint(kind: str, value: object, *, basin: bool = False) -> _Endpoi
         raise invalid("scheme must be http or https")
     if rest.endswith("/"):
         rest = rest[:-1]
+    if any(ch in rest for ch in ("/", "?", "#")):
+        raise invalid("must not include a path, query, or fragment")
+    if "@" in rest:
+        raise invalid("must not include credentials")
     placeholder = basin and rest.startswith(_BASIN_PLACEHOLDER)
     if placeholder:
         rest = rest[len(_BASIN_PLACEHOLDER) :]

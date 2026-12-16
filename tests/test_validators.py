@@ -220,3 +220,19 @@ def test_endpoints_reject_ipv6_without_closing_bracket(endpoint: str):
         Endpoints(account=endpoint, basin=endpoint)
     with pytest.raises(ValidationError):
         Endpoints.single(endpoint)
+
+
+def test_endpoints_rejects_path_query_fragment_and_credentials_with_clear_error():
+    from s2_sdk import Endpoints
+
+    for raw in (
+        "http://localhost:8080/v1",
+        "http://localhost:8080//",
+        "http://localhost:8080?x=1",
+        "http://localhost:8080#frag",
+    ):
+        with pytest.raises(ValidationError, match="path, query, or fragment"):
+            Endpoints.single(raw)
+
+    with pytest.raises(ValidationError, match="credentials"):
+        Endpoints.single("http://user:pass@localhost:8080")

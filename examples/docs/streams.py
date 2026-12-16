@@ -124,11 +124,12 @@ async def auto_create_config_example(basin):
     await stream.append(AppendInput(records=[AppendRecord(body=b"hello")]))
     await stream.read(start=SeqNum(0))
 
-    # Sessions send the config each time they connect.
+    # Sessions send the config each time they connect (read sessions on first pull).
     async with stream.append_session() as session:
         await session.submit(AppendInput(records=[AppendRecord(body=b"hello")]))
-    async with stream.read_session(start=SeqNum(0)):
-        pass
+    async with stream.read_session(start=SeqNum(0), count=1) as session:
+        async for record in session:
+            print(record.body)
     # ANCHOR_END: auto-create-config
 
 

@@ -39,6 +39,22 @@ again after the obvious fix, and then behaves differently.
   ```
 
   See [Worker shutdown](#worker-shutdown).
+- **`reconfigure_basin()` and `reconfigure_stream()` treat `None` as reset,
+  not "leave unchanged".** In v0.14.0, passing `None` on `BasinConfig` or
+  `StreamConfig` left a field alone. On `BasinReconfiguration`,
+  `StreamReconfiguration`, and `TimestampingReconfiguration`, fields default to
+  `UNSET` (leave unchanged) while `None` resets the field to the server's
+  default. A wrapper such as
+  `def update(retention: int | None = None): return StreamReconfiguration(retention_policy=retention)`
+  still type-checks after swapping the class name and silently resets config.
+  Default optional wrapper parameters to `UNSET` (or omit unset fields). See
+  [Management: ensure, reconfigure and delete](#management-ensure-reconfigure-and-delete).
+- **`Batching(linger=timedelta(0))` now flushes immediately.** In v0.14.0,
+  `linger=0` held records until `max_records` or `max_bytes` was reached; now
+  it schedules an immediate flush, which can degrade batching to single-record
+  batches if callers await between submits. Use a non-zero `linger` (such as
+  the default `timedelta(milliseconds=5)`) to coalesce records across turns.
+  See [Append sessions and producers](#append-sessions-and-producers).
 - **Do not just delete `ignore_command_records=True`.** Without it, fence and
   trim records reach your handler, and a read of `count=5` can return fewer
   than five of your own records. Skip them with `record.is_command_record()`.
@@ -250,6 +266,23 @@ Save the next sequence number after successfully processing or intentionally
 skipping each record. For the tail position formerly returned by
 `caught_up()`, read `session.last_observed_tail`. This is the tail reported
 by the server and can be ahead of the records your application has processed.
+
+If you previously awaited `session.caught_up()` from a readiness task while
+iterating `session` in a background loop, run two loops over the same open
+session instead — `until_caught_up()` stops at the tail without closing the
+session, and iterating `session` continues tailing live records:
+
+```python
+async def replay_then_tail(stream: S2Stream, ready: asyncio.Event) -> None:
+    async with stream.read_session(start=SeqNum(0)) as session:
+        async for record in session.until_caught_up():
+            if not record.is_command_record():
+                apply(record)
+        ready.set()
+        async for record in session:
+            if not record.is_command_record():
+                apply(record)
+```
 
 #### Detecting a quiet stream
 
@@ -470,7 +503,9 @@ await s2.delete_basin("my-basin")
 ### Metrics
 
 Metric datapoint timestamps are timezone-aware `datetime` values instead of
-integers, and `start` / `end` accept a `datetime` as well as an `int`.
+integers, and `start` / `end` accept a timezone-aware `datetime` (for example
+`datetime.now(timezone.utc)`) as well as an `int` — a naive `datetime` raises
+`ValidationError`.
 `AccountMetricSet.TOKEN_ACTIVITY`, the `token_ids` parameter on
 `account_metrics()`, and `RecordMetric` are also available.
 
