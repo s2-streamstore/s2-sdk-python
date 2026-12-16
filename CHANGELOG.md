@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.1](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.15.0...v0.15.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **http:** ack buffered flow-control bytes when cancelling during header flush ([#175](https://github.com/s2-streamstore/s2-sdk-python/issues/175)) ([cd5db48](https://github.com/s2-streamstore/s2-sdk-python/commit/cd5db483f1e1f891f42e3281dfa4dc93cf663f7f))
+
 ## [0.15.0](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.14.0...v0.15.0) (2026-12-16)
 
 
