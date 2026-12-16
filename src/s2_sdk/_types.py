@@ -116,6 +116,8 @@ def _parse_endpoint(kind: str, value: object, *, basin: bool = False) -> _Endpoi
     port: int | None = None
     if rest.startswith("["):
         host, sep, port_text = rest.partition("]")
+        if not sep:
+            raise invalid("malformed IPv6 address")
         host += sep
         if port_text:
             if not port_text.startswith(":"):

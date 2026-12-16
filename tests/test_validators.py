@@ -210,3 +210,13 @@ async def test_wrong_typed_client_and_handle_options_raise_validation_error(
             with pytest.raises(ValidationError) as exc:
                 fn()
             assert exc.value.has_no_side_effects is True
+
+
+@pytest.mark.parametrize("endpoint", ["[::1", "[::1:8080", "https://[::a", "["])
+def test_endpoints_reject_ipv6_without_closing_bracket(endpoint: str):
+    from s2_sdk import Endpoints
+
+    with pytest.raises(ValidationError):
+        Endpoints(account=endpoint, basin=endpoint)
+    with pytest.raises(ValidationError):
+        Endpoints.single(endpoint)
