@@ -3,7 +3,7 @@ import logging
 import os
 import random
 
-from s2_sdk import S2, AppendRecord, Endpoints
+from s2_sdk import S2, AppendRecord
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("s2_sdk").setLevel(
@@ -11,20 +11,12 @@ logging.getLogger("s2_sdk").setLevel(
 )
 logger = logging.getLogger(__name__)
 
-ACCESS_TOKEN = os.environ["S2_ACCESS_TOKEN"]
 BASIN = os.environ["S2_BASIN"]
 STREAM = os.environ["S2_STREAM"]
-ACCOUNT_ENDPOINT = os.getenv("S2_ACCOUNT_ENDPOINT")
-BASIN_ENDPOINT = os.getenv("S2_BASIN_ENDPOINT")
 
 
 async def main():
-    endpoints = (
-        Endpoints(account=ACCOUNT_ENDPOINT, basin=BASIN_ENDPOINT)
-        if ACCOUNT_ENDPOINT and BASIN_ENDPOINT
-        else None
-    )
-    async with S2(ACCESS_TOKEN, endpoints=endpoints) as s2:
+    async with S2.from_env() as s2:
         stream = s2[BASIN][STREAM]
         async with stream.producer() as producer:
             # Pipeline submits without waiting for acks for high throughput.

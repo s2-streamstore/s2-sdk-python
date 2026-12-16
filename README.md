@@ -23,10 +23,8 @@
 
 ## SDK specification
 
-This SDK targets revision 1 (draft) of the [S2 SDK specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
-Conformance is in progress: `uv run poe conformance-report` lists each rule with
-whether its tests pass, and `tests/conformance/known_gaps.txt` lists the shared
-vector cases not satisfied yet.
+This SDK conforms to revision 1 (draft) of the [S2 SDK specification](https://github.com/s2-streamstore/s2-specs/blob/main/sdk/spec.md).
+Run `uv run poe conformance-report` to inspect specification rule coverage.
 
 ## Requirements
 

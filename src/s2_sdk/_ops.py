@@ -208,6 +208,9 @@ class S2:
     async def __aexit__(self, exc_type, exc_value, traceback) -> None:
         await self.close()
 
+    def __repr__(self) -> str:
+        return f"S2(endpoints={self._endpoints!r})"
+
     def __getitem__(self, name: str) -> "S2Basin":
         return self.basin(name)
 
@@ -1103,7 +1106,7 @@ class S2Basin:
         )
 
     def __repr__(self) -> str:
-        return f"S2Basin(name={self.name})"
+        return f"S2Basin(name={self.name!r})"
 
     @property
     def _error_scope(self) -> tuple[str | None, str | None]:
@@ -1473,7 +1476,7 @@ class S2Stream:
         )
 
     def __repr__(self) -> str:
-        return f"S2Stream(name={self.name})"
+        return f"S2Stream(name={self.name!r})"
 
     @property
     def _error_scope(self) -> tuple[str | None, str | None]:

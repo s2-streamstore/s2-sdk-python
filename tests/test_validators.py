@@ -236,3 +236,31 @@ def test_endpoints_rejects_path_query_fragment_and_credentials_with_clear_error(
 
     with pytest.raises(ValidationError, match="credentials"):
         Endpoints.single("http://user:pass@localhost:8080")
+
+
+async def test_endpoints_and_client_handle_repr_and_equality():
+    from s2_sdk import S2, Endpoints
+
+    default = Endpoints.default()
+    assert default == Endpoints(account="a.s2.dev", basin="{basin}.b.s2.dev")
+    assert default != Endpoints.single("http://localhost:8080")
+    assert default != "https://a.s2.dev"
+    assert repr(default) == (
+        "Endpoints(account='https://a.s2.dev', basin='https://{basin}.b.s2.dev')"
+    )
+    single = Endpoints.single("http://localhost:8080")
+    assert single == Endpoints(
+        account="http://localhost:8080", basin="http://localhost:8080"
+    )
+    assert repr(single) == (
+        "Endpoints(account='http://localhost:8080', basin='http://localhost:8080')"
+    )
+
+    secret = "super-secret-token-value"
+    async with S2(secret, endpoints=single) as s2:
+        assert secret not in repr(s2)
+        assert repr(s2) == f"S2(endpoints={single!r})"
+        basin = s2.basin("my-basin-1")
+        assert repr(basin) == "S2Basin(name='my-basin-1')"
+        stream = basin.stream("my-stream")
+        assert repr(stream) == "S2Stream(name='my-stream')"

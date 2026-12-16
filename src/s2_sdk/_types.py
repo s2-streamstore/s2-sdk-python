@@ -309,6 +309,17 @@ class Endpoints:
     def _is_direct_basin(self) -> bool:
         return self._direct
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Endpoints):
+            return NotImplemented
+        return self._account == other._account and self._basin == other._basin
+
+    def __repr__(self) -> str:
+        return (
+            f"Endpoints(account={self._account.url()!r}, "
+            f"basin={self._basin.url('{basin}')!r})"
+        )
+
 
 @dataclass(slots=True)
 class Timeout:

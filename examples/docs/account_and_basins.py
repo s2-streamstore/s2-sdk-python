@@ -35,12 +35,12 @@ async def main():
         await client.create_basin("my-events")
 
         # Get configuration
-        config = await client.get_basin_config("my-events")
+        basin_config = await client.get_basin_config("my-events")
 
         # Delete
         await client.delete_basin("my-events")
         # ANCHOR_END: basin-operations
-        print(f"Basins: {len(basins.items)} found, config: {config}")
+        print(f"Basins: {len(basins.items)} found, config: {basin_config}")
 
         basin = client.basin(basin_name)
 
@@ -55,12 +55,12 @@ async def main():
         )
 
         # Get configuration
-        config = await basin.get_stream_config("user-actions")
+        stream_config = await basin.get_stream_config("user-actions")
 
         # Delete
         await basin.delete_stream("user-actions")
         # ANCHOR_END: stream-operations
-        print(f"Streams: {len(streams.items)} found, config: {config}")
+        print(f"Streams: {len(streams.items)} found, config: {stream_config}")
 
         # ANCHOR: access-token-basic
         # List tokens (returns metadata, not the secret)
