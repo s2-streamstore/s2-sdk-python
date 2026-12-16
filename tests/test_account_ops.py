@@ -7,6 +7,7 @@ from s2_sdk import (
     S2,
     AccessTokenScope,
     BasinConfig,
+    BasinReconfiguration,
     EnsureStatus,
     NetworkPolicy,
     Operation,
@@ -15,8 +16,9 @@ from s2_sdk import (
     PrefixMatch,
     PublicNetCidrs,
     S2Basin,
-    S2ServerError,
+    ServerError,
     StreamConfig,
+    StreamReconfiguration,
     Timestamping,
     TimestampingMode,
 )
@@ -57,6 +59,7 @@ class TestAccountOperations:
             assert retrieved_config.default_stream_config is not None
             assert retrieved_config.default_stream_config.storage_class == "standard"
             assert retrieved_config.default_stream_config.retention_policy == 86400 * 7
+            assert retrieved_config.default_stream_config.timestamping is not None
             assert (
                 retrieved_config.default_stream_config.timestamping.mode
                 == TimestampingMode.CLIENT_REQUIRE
@@ -125,8 +128,8 @@ class TestAccountOperations:
                 assert restored_default.is_private == default_location.is_private
 
     async def test_reconfigure_basin(self, s2: S2, basin: S2Basin):
-        config = BasinConfig(
-            default_stream_config=StreamConfig(
+        config = BasinReconfiguration(
+            default_stream_config=StreamReconfiguration(
                 storage_class="standard",
                 retention_policy=3600,
             ),
@@ -170,7 +173,7 @@ class TestAccountOperations:
                 config=BasinConfig(create_stream_on_append=False),
             )
 
-            assert info.status is EnsureStatus.CONFIG_UPDATED
+            assert info.status is EnsureStatus.UPDATED
             assert info.basin.name == basin_name
 
             updated_config = await s2.get_basin_config(basin_name)
@@ -189,7 +192,7 @@ class TestAccountOperations:
 
             info = await s2.ensure_basin(basin_name, config=config)
 
-            assert info.status is EnsureStatus.CONFIG_UNCHANGED
+            assert info.status is EnsureStatus.NOOP
             assert info.basin.name == basin_name
 
             updated_config = await s2.get_basin_config(basin_name)
@@ -347,9 +350,9 @@ class TestAccountOperations:
 
                 # This client is outside the policy's documentation-only range.
                 async with S2(token, endpoints=s2._endpoints) as restricted:
-                    with pytest.raises(S2ServerError) as exc_info:
+                    with pytest.raises(ServerError) as exc_info:
                         await restricted.list_basins()
-                assert exc_info.value.status_code == 403
+                assert exc_info.value.status == 403
             finally:
                 await s2.revoke_access_token(token_id)
         finally:
@@ -361,9 +364,8 @@ class TestAccountOperations:
         assert config.create_stream_on_append is False
         assert config.create_stream_on_read is False
 
-    async def test_delete_nonexistent_basin_errors(self, s2: S2):
-        with pytest.raises(S2ServerError):
-            await s2.delete_basin("nonexistent-basin-xyz")
+    async def test_delete_nonexistent_basin_succeeds(self, s2: S2):
+        await s2.delete_basin("nonexistent-basin-xyz")
 
     async def test_list_basins_with_prefix_and_start_after(
         self, s2: S2, basin_names: list[str]
@@ -421,7 +423,7 @@ class TestAccountOperations:
     ):
         scope = AccessTokenScope()
 
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await s2.issue_access_token(id=token_id, scope=scope)
 
     @pytest.mark.access_tokens
@@ -432,7 +434,7 @@ class TestAccountOperations:
             op_groups=OperationGroupPermissions(stream=Permission.READ_WRITE),
         )
 
-        with pytest.raises(S2ServerError):
+        with pytest.raises(ServerError):
             await s2.issue_access_token(
                 id=token_id, scope=scope, auto_prefix_streams=True
             )

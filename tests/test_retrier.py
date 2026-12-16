@@ -2,8 +2,15 @@ import sys
 
 import pytest
 
-from s2_sdk import AppendIndefiniteFailureError, S2ClientError, S2ServerError
-from s2_sdk._exceptions import ConnectError, UnprocessedRequestError
+from s2_sdk import (
+    ConnectError,
+    ConnectionLostError,
+    IndefiniteAppendError,
+    ProtocolError,
+    ServerError,
+    TimeoutError,
+    ValidationError,
+)
 from s2_sdk._retrier import (
     Retrier,
     compute_backoff,
@@ -15,21 +22,25 @@ from s2_sdk._retrier import (
 from s2_sdk._types import AppendRetryPolicy
 
 
-def _server_error(status_code: int, code: str) -> S2ServerError:
-    return S2ServerError(code=code, message=code, status_code=status_code)
+def _server_error(status_code: int, code: str) -> ServerError:
+    return ServerError(status_code, code, code)
 
 
 @pytest.mark.parametrize(
     ("e", "retryable", "no_side_effects"),
     [
         (ConnectError("Connection to host:443 timed out"), True, True),
-        (UnprocessedRequestError("GOAWAY received"), True, True),
+        (ConnectionLostError("GOAWAY received", unprocessed=True), True, True),
         (_server_error(409, "transaction_conflict"), True, True),
         (_server_error(404, "stream_not_found"), False, True),
+        (ConnectionLostError("reset"), True, False),
+        (TimeoutError("timed out"), True, False),
+        (ProtocolError("bad frame"), False, False),
+        (ValidationError("bad input"), False, True),
         (_server_error(412, "unknown"), False, True),
         (_server_error(503, "unavailable"), True, False),
         (_server_error(499, "client_hangup"), False, False),
-        (_server_error(500, "rate_limited"), False, False),
+        (_server_error(500, "rate_limited"), True, False),
         (_server_error(503, "code_from_newer_server"), True, False),
         (_server_error(400, "code_from_newer_server"), False, False),
     ],
@@ -54,19 +65,21 @@ class TestWithPriorUncertainty:
     def test_definite_error_wrapped(self):
         e = _server_error(429, "rate_limited")
         wrapped = with_prior_uncertainty(e, True)
-        assert isinstance(wrapped, AppendIndefiniteFailureError)
+        assert isinstance(wrapped, IndefiniteAppendError)
         assert wrapped.final_attempt_error is e
         assert wrapped.__cause__ is e
         assert not has_no_side_effects(wrapped)
         assert with_prior_uncertainty(wrapped, True) is wrapped
 
-    def test_transport_error_normalized(self):
+    def test_sdk_error_wrapped(self):
         e = ConnectError("timed out")
         wrapped = with_prior_uncertainty(e, True)
-        assert isinstance(wrapped, AppendIndefiniteFailureError)
-        assert isinstance(wrapped.final_attempt_error, S2ClientError)
-        assert wrapped.final_attempt_error.__cause__ is e
-        assert wrapped.__cause__ is wrapped.final_attempt_error
+        assert isinstance(wrapped, IndefiniteAppendError)
+        assert not isinstance(wrapped, ConnectError)
+        assert wrapped.final_attempt_error is e
+        assert wrapped.__cause__ is e
+        assert wrapped.is_retryable
+        assert wrapped.root_cause() is e
 
 
 class TestRetrierAppendUncertainty:
@@ -82,7 +95,7 @@ class TestRetrierAppendUncertainty:
     async def _run(self, responses: list[Exception | str]):
         it = iter(responses)
 
-        async def f():
+        async def f(attempt: int):
             r = next(it)
             if isinstance(r, Exception):
                 raise r
@@ -92,19 +105,19 @@ class TestRetrierAppendUncertainty:
 
     async def test_indefinite_then_definite_is_wrapped(self):
         final = _server_error(429, "rate_limited")
-        with pytest.raises(AppendIndefiniteFailureError) as exc_info:
+        with pytest.raises(IndefiniteAppendError) as exc_info:
             await self._run([_server_error(503, "unavailable"), final, final])
         assert exc_info.value.final_attempt_error is final
 
     async def test_definite_then_definite_is_not_wrapped(self):
         final = _server_error(429, "rate_limited")
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await self._run([_server_error(429, "rate_limited"), final, final])
         assert exc_info.value is final
 
     async def test_indefinite_then_indefinite_is_not_wrapped(self):
         final = _server_error(503, "unavailable")
-        with pytest.raises(S2ServerError) as exc_info:
+        with pytest.raises(ServerError) as exc_info:
             await self._run([_server_error(503, "unavailable"), final, final])
         assert exc_info.value is final
 

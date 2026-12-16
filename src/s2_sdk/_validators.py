@@ -1,79 +1,185 @@
 import base64
 import re
+from collections.abc import Sequence
+from inspect import iscoroutinefunction
 
-from s2_sdk._exceptions import S2ClientError
-from s2_sdk._types import ONE_MIB
+from s2_sdk._batching import validate_fencing_token, validate_record_shape
+from s2_sdk._exceptions import ValidationError
+from s2_sdk._types import (
+    _U64_MAX,
+    ONE_MIB,
+    AppendInput,
+    AppendRetryPolicy,
+    Compression,
+    Endpoints,
+    ReadRetryPolicy,
+    Retry,
+    Timeout,
+    _check_duration,
+    _check_int,
+    metered_bytes,
+)
 
-_BASIN_NAME_REGEX = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+_BASIN_NAME_REGEX = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 
 def validate_basin(name: str) -> None:
     if (
         isinstance(name, str)
         and (8 <= len(name) <= 48)
-        and _BASIN_NAME_REGEX.match(name)
+        and _BASIN_NAME_REGEX.fullmatch(name)
     ):
         return
-    raise S2ClientError(f"Invalid basin name: {name}")
+    raise ValidationError(f"Invalid basin name: {name}")
 
 
 def validate_location(name: str) -> None:
     if isinstance(name, str) and 1 <= len(name) <= 64:
         return
-    raise S2ClientError(f"Invalid location name: {name}")
+    raise ValidationError(f"Invalid location name: {name}")
 
 
 def validate_stream(name: str) -> None:
     if isinstance(name, str) and 1 <= len(name.encode()) <= 512 and "\0" not in name:
         return
-    raise S2ClientError(f"Invalid stream name: {name!r}")
+    raise ValidationError(f"Invalid stream name: {name!r}")
+
+
+_ACCESS_TOKEN_REGEX = re.compile(
+    r"[\x21-\x7e\x80-\xff](?:[\t\x20-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?"
+)
+
+
+def validate_access_token(token: str) -> None:
+    """The token must be usable as an HTTP header value."""
+    if isinstance(token, str) and _ACCESS_TOKEN_REGEX.fullmatch(token):
+        return
+    # The token itself is a secret, so it is not echoed.
+    raise ValidationError(
+        "Access token must be non-empty and contain only characters valid in an "
+        "HTTP header value"
+    )
 
 
 def validate_access_token_id(id: str) -> None:
     if isinstance(id, str) and 1 <= len(id.encode()) <= 96 and "\0" not in id:
         return
-    raise S2ClientError(f"Invalid access token ID: {id!r}")
+    raise ValidationError(f"Invalid access token ID: {id!r}")
 
 
-def validate_max_unacked(max_bytes: int, max_batches: int | None = None) -> None:
-    if max_bytes < ONE_MIB:
-        raise S2ClientError(
-            f"max_unacked_bytes must be at least {ONE_MIB} (1 MiB), got {max_bytes}"
-        )
-    if max_batches is not None and max_batches < 1:
-        raise S2ClientError(
-            f"max_unacked_batches must be at least 1, got {max_batches}"
-        )
-
-
-def validate_batching(max_records: int, max_bytes: int) -> None:
-    if not (1 <= max_records <= 1000):
-        raise S2ClientError(
-            f"max_records must be between 1 and 1000, got {max_records}"
-        )
-    if not (8 <= max_bytes <= ONE_MIB):
-        raise S2ClientError(
-            f"max_bytes must be between 8 and {ONE_MIB}, got {max_bytes}"
+def validate_max_unacked(
+    max_bytes: int, lo: int = ONE_MIB, lo_reason: str = ""
+) -> None:
+    _check_int("max_unacked_bytes", max_bytes)
+    if max_bytes < max(lo, ONE_MIB):
+        reason = f" ({lo_reason})" if lo_reason and lo > ONE_MIB else ""
+        raise ValidationError(
+            f"max_unacked_bytes must be at least {max(lo, ONE_MIB)}{reason}, "
+            f"got {max_bytes}"
         )
 
 
-def validate_retry(max_attempts: int) -> None:
-    if max_attempts < 1:
-        raise S2ClientError(
-            f"Retry.max_attempts must be at least 1, got {max_attempts}"
+def validate_endpoints(endpoints: Endpoints) -> None:
+    if not isinstance(endpoints, Endpoints):
+        raise ValidationError(
+            f"endpoints must be an Endpoints, got {type(endpoints).__name__}"
         )
 
 
-def validate_append_input(num_records: int, num_bytes: int) -> None:
-    if 1 <= num_records <= 1000 and num_bytes <= ONE_MIB:
-        return
-    raise S2ClientError(
-        f"Invalid append input: num_records={num_records}, metered_bytes={num_bytes}"
-    )
+def validate_timeout(timeout: Timeout) -> None:
+    if not isinstance(timeout, Timeout):
+        raise ValidationError(
+            f"timeout must be a Timeout, got {type(timeout).__name__}"
+        )
+    _check_duration("Timeout.request", timeout.request, positive=True)
+    _check_duration("Timeout.connection", timeout.connection, positive=True)
 
 
-def validate_encryption_key(key: str) -> None:
-    try:
-        base64.b64decode(key, validate=True)
-    except Exception:
-        raise S2ClientError("encryption_key must be a base64 encoded str")
+def validate_compression(compression: object) -> None:
+    if not isinstance(compression, Compression):
+        raise ValidationError(
+            f"compression must be a Compression enum value, got {compression!r}"
+        )
+
+
+def validate_read_retry_policy(retry_policy: object) -> None:
+    if not isinstance(retry_policy, ReadRetryPolicy):
+        raise ValidationError(
+            f"retry_policy must be a ReadRetryPolicy enum value, got {retry_policy!r}"
+        )
+
+
+def validate_retry(retry: Retry) -> None:
+    if not isinstance(retry, Retry):
+        raise ValidationError(f"retry must be a Retry, got {type(retry).__name__}")
+    _check_int("Retry.max_attempts", retry.max_attempts, lo=1)
+    _check_duration("Retry.min_base_delay", retry.min_base_delay)
+    _check_duration("Retry.max_base_delay", retry.max_base_delay)
+    if retry.min_base_delay > retry.max_base_delay:
+        raise ValidationError(
+            "Retry.min_base_delay must not exceed Retry.max_base_delay"
+        )
+    if not isinstance(retry.append_retry_policy, AppendRetryPolicy):
+        raise ValidationError(
+            "Retry.append_retry_policy must be an AppendRetryPolicy enum value, "
+            f"got {retry.append_retry_policy!r}"
+        )
+    on_retry = retry.on_retry
+    if on_retry is not None:
+        if not callable(on_retry):
+            raise ValidationError("Retry.on_retry must be callable")
+        if iscoroutinefunction(on_retry) or iscoroutinefunction(
+            getattr(on_retry, "__call__", None)
+        ):
+            raise ValidationError(
+                "Retry.on_retry must be a plain function, not a coroutine function"
+            )
+
+
+def validate_append_input_and_meter(inp: AppendInput) -> int:
+    if not isinstance(inp, AppendInput):
+        raise ValidationError(f"inp must be an AppendInput, got {type(inp).__name__}")
+    records = inp.records
+    if not isinstance(records, Sequence) or isinstance(
+        records, (str, bytes, bytearray)
+    ):
+        raise ValidationError(
+            f"AppendInput.records must be a sequence of AppendRecord, got {type(records).__name__}"
+        )
+    for record in records:
+        validate_record_shape(record)
+    num_bytes = metered_bytes(records)
+    validate_append_input(inp, num_bytes)
+    return num_bytes
+
+
+def validate_append_input(inp: AppendInput, num_bytes: int) -> None:
+    num_records = len(inp.records)
+    if not (1 <= num_records <= 1000 and num_bytes <= ONE_MIB):
+        raise ValidationError(
+            f"Invalid append input: num_records={num_records}, metered_bytes={num_bytes}"
+        )
+    validate_fencing_token(inp.fencing_token)
+    for record in inp.records:
+        if record.timestamp is not None:
+            _check_int("record timestamp", record.timestamp)
+    if inp.match_seq_num is not None:
+        # The last record of the batch must still have a representable seq num.
+        _check_int("match_seq_num", inp.match_seq_num, hi=_U64_MAX - num_records)
+
+
+def encryption_key_header(key: bytes | str) -> str:
+    """The ``s2-encryption-key`` value for a raw key or its standard base64 text."""
+    if isinstance(key, str):
+        text = key.strip()
+        try:
+            key = base64.b64decode(text, validate=True)
+        except Exception:
+            raise ValidationError(
+                "encryption_key given as str must be standard base64"
+            ) from None
+    elif not isinstance(key, (bytes, bytearray)):
+        raise ValidationError("encryption_key must be bytes or standard base64 str")
+    if len(key) == 0:
+        raise ValidationError("encryption_key must not be empty")
+    return base64.b64encode(key).decode()

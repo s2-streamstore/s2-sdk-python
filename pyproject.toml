@@ -14,7 +14,8 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "grpcio-tools>=1.69.0",
+    # grpcio-tools 1.81 generates code that requires a newer protobuf runtime.
+    "grpcio-tools>=1.69.0,<1.81",
     "mypy>=1.14.1",
     "poethepoet>=0.36.0",
     "ruff>=0.9.1",
@@ -72,4 +73,7 @@ e2e-tests = "uv run pytest tests/ -v -s -m 'account or basin or stream'"
 e2e-account-tests = "uv run pytest tests/ -v -s -m account"
 e2e-basin-tests = "uv run pytest tests/ -v -s -m basin"
 e2e-stream-tests = "uv run pytest tests/ -v -s -m stream"
+conformance-tests = "uv run pytest tests/conformance -q"
+conformance-report = "uv run pytest tests/conformance -q --conformance-report"
+conformance-update-gaps = "uv run pytest tests/conformance -q --conformance-update-gaps"
 correctness-tests = "uv run pytest tests/ -v -s -m correctness"

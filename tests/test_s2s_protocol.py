@@ -1,5 +1,8 @@
+import os
+
 import pytest
 
+from s2_sdk import ProtocolError
 from s2_sdk._s2s._protocol import (
     Message,
     deframe_message,
@@ -75,7 +78,7 @@ class TestMessageFraming:
         assert msg.terminal is False
 
     def test_message_too_short(self):
-        with pytest.raises(ValueError, match="Message too short"):
+        with pytest.raises(ProtocolError):
             deframe_message(b"\x00\x00")
 
 
@@ -91,6 +94,12 @@ class TestMaybeCompress:
         compressed, comp_code = maybe_compress(body, Compression.ZSTD)
         assert comp_code == Compression.ZSTD
         assert len(compressed) < len(body)
+
+    @pytest.mark.rule("C6")
+    @pytest.mark.parametrize("compression", [Compression.ZSTD, Compression.GZIP])
+    def test_incompressible_payload_is_sent_uncompressed(self, compression):
+        body = os.urandom(4096)
+        assert maybe_compress(body, compression) == (body, Compression.NONE)
 
     def test_no_compression_requested(self):
         body = b"x" * 2048

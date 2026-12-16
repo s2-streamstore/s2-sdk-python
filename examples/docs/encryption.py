@@ -13,10 +13,10 @@ import time
 from s2_sdk import (
     S2,
     AppendInput,
+    AppendRecord,
     BasinConfig,
+    BasinReconfiguration,
     Encryption,
-    ReadLimit,
-    Record,
     SeqNum,
 )
 
@@ -37,7 +37,7 @@ async def main():
 
         await client.reconfigure_basin(
             basin_name,
-            config=BasinConfig(stream_cipher=Encryption.AES_256_GCM),
+            config=BasinReconfiguration(stream_cipher=Encryption.AES_256_GCM),
         )
         # ANCHOR_END: basin-cipher
 
@@ -55,14 +55,14 @@ async def main():
         await stream.append(
             AppendInput(
                 records=[
-                    Record(body=b"top secret"),
+                    AppendRecord(body=b"top secret"),
                 ]
             )
         )
 
         batch = await stream.read(
             start=SeqNum(0),
-            limit=ReadLimit(count=10),
+            count=10,
         )
         # ANCHOR_END: append-read
         print("Encryption examples ok", len(batch.records))

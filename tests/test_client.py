@@ -17,14 +17,12 @@ from s2_sdk._client import (
     _StreamState,
 )
 from s2_sdk._exceptions import (
+    ClientClosedError,
     ConnectError,
-    ConnectionClosedError,
-    ConnectionRetiredError,
-    ProtocolError,
-    ReadTimeoutError,
-    S2ClientError,
-    S2ServerError,
-    UnprocessedRequestError,
+    ConnectionLostError,
+    ServerError,
+    TimeoutError,
+    ValidationError,
 )
 from s2_sdk._types import Compression
 
@@ -133,7 +131,7 @@ async def test_close_pool(pool: ConnectionPool):
 @pytest.mark.asyncio
 async def test_closed_pool_raises(pool: ConnectionPool):
     await pool.close()
-    with pytest.raises(S2ClientError, match="Pool is closed"):
+    with pytest.raises(ClientClosedError):
         await pool.checkout("https://example.com")
 
 
@@ -236,7 +234,7 @@ async def test_unary_request_timeout_acks_and_resets_stream():
         pool=pool, base_url="https://example.com", request_timeout=0.001
     )
 
-    with pytest.raises(ReadTimeoutError, match="Request timed out"):
+    with pytest.raises(TimeoutError, match="Request timed out"):
         await client.unary_request("GET", "/v1/test")
 
     conn.ack_all_data.assert_awaited_once_with(1, state)
@@ -283,7 +281,8 @@ async def test_reserve_stream_counts_pending_capacity():
 
 
 @pytest.mark.asyncio
-async def test_reaper_keeps_one_idle_connection_per_host():
+async def test_reaper_closes_every_connection_idle_past_the_timeout():
+    # spec: r1 C13c
     pool = ConnectionPool(connect_timeout=5.0)
     try:
         conns = [_PooledConnection(_mock_connection()) for _ in range(3)]
@@ -298,7 +297,9 @@ async def test_reaper_keeps_one_idle_connection_per_host():
         with patch("s2_sdk._client.asyncio.sleep", new=_sleep):
             await pool._reap_idle()
 
-        assert len(pool._hosts["https://example.com"]) == 1
+        assert "https://example.com" not in pool._hosts
+        for pc in conns:
+            pc._conn.close.assert_awaited_once()  # type: ignore[attr-defined]
     finally:
         pool._closed = True
         await pool.close()
@@ -321,37 +322,6 @@ async def test_reaper_prunes_unavailable_connections():
 
         assert pool._hosts["https://example.com"] == [live]
         dead._conn.close.assert_awaited_once()  # type: ignore[attr-defined]
-    finally:
-        pool._closed = True
-        await pool.close()
-
-
-@pytest.mark.asyncio
-async def test_reaper_does_not_close_connection_reacquired_mid_reap():
-    pool = ConnectionPool(connect_timeout=5.0)
-    try:
-        conn1 = _mock_connection()
-        conn2 = _mock_connection()
-        pc1 = _PooledConnection(conn1)
-        pc2 = _PooledConnection(conn2)
-        past = time.monotonic() - (IDLE_TIMEOUT + 1)
-        pc1._idle_since = past
-        pc2._idle_since = past
-        pool._hosts["https://example.com"] = [pc1, pc2]
-
-        async def _close_first() -> None:
-            conn2.open_stream_count = 1
-
-        conn1.close.side_effect = _close_first
-
-        async def _sleep(_: float) -> None:
-            pool._closed = True
-
-        with patch("s2_sdk._client.asyncio.sleep", new=_sleep):
-            await pool._reap_idle()
-
-        assert pc2 in pool._hosts["https://example.com"]
-        conn2.close.assert_not_awaited()
     finally:
         pool._closed = True
         await pool.close()
@@ -388,7 +358,6 @@ async def test_reaper_prunes_empty_host_lists():
     try:
         dead = _PooledConnection(_mock_connection(available=False))
         pool._hosts["https://example.com"] = [dead]
-        pool._host_locks["https://example.com"] = asyncio.Lock()
 
         async def _sleep(_: float) -> None:
             pool._closed = True
@@ -397,20 +366,19 @@ async def test_reaper_prunes_empty_host_lists():
             await pool._reap_idle()
 
         assert "https://example.com" not in pool._hosts
-        assert "https://example.com" not in pool._host_locks
     finally:
         pool._closed = True
         await pool.close()
 
 
-def test_build_headers_omits_accept_encoding_when_compression_disabled():
+def test_build_headers_accepts_identity_when_compression_disabled():
     pool = MagicMock()
 
     client = HttpClient(pool=pool, base_url="https://example.com", request_timeout=30.0)
 
     headers = client._build_headers("GET", "/v1/test")
 
-    assert "accept-encoding" not in {key for key, _ in headers}
+    assert [v for k, v in headers if k == "accept-encoding"] == ["identity"]
 
 
 @pytest.mark.parametrize(
@@ -595,7 +563,7 @@ async def test_close_fails_inflight_streams():
 
     await conn.close()
 
-    assert isinstance(state.error, ConnectionClosedError)
+    assert isinstance(state.error, ConnectionLostError)
     assert state.response_headers.done()
     assert state.window_updated.is_set()
     assert state.data_queue.get_nowait() is None
@@ -606,8 +574,8 @@ async def test_fail_stream_is_idempotent_for_queue_sentinel():
     conn = _connection()
     state = _StreamState()
 
-    conn._fail_stream(state, ConnectionClosedError("first"))
-    conn._fail_stream(state, ConnectionClosedError("second"))
+    conn._fail_stream(state, ConnectionLostError("first"))
+    conn._fail_stream(state, ConnectionLostError("second"))
 
     assert state.data_queue.qsize() == 1
     assert state.data_queue.get_nowait() is None
@@ -619,11 +587,11 @@ def test_raise_response_error_falls_back_to_text_for_non_json_special_status(
 ):
     response = Response(status_code, b"not-json")
 
-    with pytest.raises(S2ServerError) as exc_info:
+    with pytest.raises(ServerError) as exc_info:
         _raise_response_error(response)
 
-    assert exc_info.value.status_code == status_code
-    assert exc_info.value.code == "unknown"
+    assert exc_info.value.status == status_code
+    assert exc_info.value.code is None
     assert str(exc_info.value) == "not-json"
 
 
@@ -642,14 +610,14 @@ async def test_remote_settings_changed_wakes_waiters():
 def test_origin_rejects_path():
     from s2_sdk._client import _origin
 
-    with pytest.raises(S2ClientError, match="origin without path or query"):
+    with pytest.raises(ValidationError, match="origin without path or query"):
         _origin("https://example.com/api")
 
 
 def test_origin_invalid_port_is_client_error():
     from s2_sdk._client import _origin
 
-    with pytest.raises(S2ClientError, match="Invalid endpoint URL"):
+    with pytest.raises(ValidationError, match="Invalid endpoint URL"):
         _origin("https://example.com:99999")
 
 
@@ -664,7 +632,7 @@ async def test_connect_preface_flush_failure_is_connect_error():
         patch.object(
             Connection,
             "_flush",
-            new=AsyncMock(side_effect=ConnectionClosedError("Broken pipe")),
+            new=AsyncMock(side_effect=ConnectionLostError("Broken pipe")),
         ),
         pytest.raises(ConnectError),
     ):
@@ -676,12 +644,13 @@ async def test_send_headers_after_reserved_stream_failed_is_unprocessed():
     conn = _connection()
     conn._h2 = MagicMock()
     state = conn.reserve_stream()
-    cause = ConnectionClosedError("Connection closed by remote")
+    cause = ConnectionLostError("Connection closed by remote")
     conn._fail_stream(state, cause)
 
-    with pytest.raises(UnprocessedRequestError) as exc_info:
+    with pytest.raises(ConnectionLostError) as exc_info:
         await conn.send_headers(state, [(":method", "POST")])
 
+    assert exc_info.value.has_no_side_effects
     assert exc_info.value.__cause__ is cause
     conn._h2.send_headers.assert_not_called()
 
@@ -693,9 +662,10 @@ async def test_send_headers_after_send_side_died_is_unprocessed():
     conn._send_dead = True
     state = conn.reserve_stream()
 
-    with pytest.raises(UnprocessedRequestError):
+    with pytest.raises(ConnectionLostError) as exc_info:
         await conn.send_headers(state, [(":method", "POST")])
 
+    assert exc_info.value.has_no_side_effects
     conn._h2.send_headers.assert_not_called()
 
 
@@ -706,8 +676,10 @@ async def test_send_headers_after_retire_keeps_retired_error():
     state = conn.reserve_stream()
     conn.retire()
 
-    with pytest.raises(ConnectionRetiredError):
+    with pytest.raises(ConnectionLostError) as exc_info:
         await conn.send_headers(state, [(":method", "POST")])
+
+    assert exc_info.value._retired
 
 
 @pytest.mark.asyncio
@@ -725,20 +697,21 @@ async def test_goaway_fails_unprocessed_streams_as_unprocessed():
     conn._handle_event(event)
 
     assert processed.error is None
-    assert isinstance(unprocessed.error, UnprocessedRequestError)
-    assert isinstance(pending.error, UnprocessedRequestError)
+    for state in (unprocessed, pending):
+        assert isinstance(state.error, ConnectionLostError)
+        assert state.error.has_no_side_effects
 
 
 @pytest.mark.parametrize(
-    ("error_code", "error_type"),
+    ("error_code", "no_side_effects"),
     [
-        (h2.errors.ErrorCodes.REFUSED_STREAM, UnprocessedRequestError),
-        (h2.errors.ErrorCodes.CANCEL, ProtocolError),
+        (h2.errors.ErrorCodes.REFUSED_STREAM, True),
+        (h2.errors.ErrorCodes.CANCEL, False),
     ],
 )
 @pytest.mark.asyncio
 async def test_stream_reset_refused_stream_is_unprocessed(
-    error_code: h2.errors.ErrorCodes, error_type: type[Exception]
+    error_code: h2.errors.ErrorCodes, no_side_effects: bool
 ):
     conn = _connection()
     state = _StreamState()
@@ -750,7 +723,8 @@ async def test_stream_reset_refused_stream_is_unprocessed(
     event.remote_reset = True
     conn._handle_event(event)
 
-    assert type(state.error) is error_type
+    assert isinstance(state.error, ConnectionLostError)
+    assert state.error.has_no_side_effects is no_side_effects
 
 
 @pytest.mark.asyncio
@@ -774,10 +748,310 @@ async def test_send_data_signals_write_before_flush():
         patch.object(
             Connection,
             "_flush",
-            new=AsyncMock(side_effect=ConnectionClosedError("Broken pipe")),
+            new=AsyncMock(side_effect=ConnectionLostError("Broken pipe")),
         ),
-        pytest.raises(ConnectionClosedError),
+        pytest.raises(ConnectionLostError),
     ):
         await conn.send_data(1, b"record", on_write=on_write)
 
     on_write.assert_called_once()
+
+
+def test_h2_connection_caps_closed_streams():
+    from s2_sdk._client import _MAX_CLOSED_STREAMS, _H2Connection
+
+    conn = _H2Connection()
+    assert conn.MAX_CLOSED_STREAMS == _MAX_CLOSED_STREAMS
+    assert getattr(conn._closed_streams, "_size_limit") == _MAX_CLOSED_STREAMS
+
+
+def test_build_headers_never_indexes_sensitive_headers():
+    from hpack import NeverIndexedHeaderTuple
+
+    pool = MagicMock()
+    client = HttpClient(
+        pool=pool,
+        base_url="https://example.com",
+        request_timeout=30.0,
+        headers={"Authorization": " Bearer secret "},
+    )
+
+    headers = client._build_headers(
+        "POST",
+        "/v1/test",
+        extra_headers={"S2-Encryption-Key": " key123 "},
+    )
+
+    # All pseudo-headers must precede regular headers (RFC 9113 §8.3).
+    seen_regular = False
+    for name, _ in headers:
+        if name.startswith(":"):
+            assert not seen_regular
+        else:
+            seen_regular = True
+
+    by_name = {k: h for h in headers for k in (h[0],)}
+    assert isinstance(by_name["authorization"], NeverIndexedHeaderTuple)
+    assert by_name["authorization"] == ("authorization", "Bearer secret")
+    assert isinstance(by_name["s2-encryption-key"], NeverIndexedHeaderTuple)
+    assert by_name["s2-encryption-key"] == ("s2-encryption-key", "key123")
+
+
+@pytest.mark.asyncio
+async def test_send_headers_with_body_coalesces_into_single_flush():
+    conn = _connection()
+    conn._h2 = MagicMock()
+    conn._h2.get_next_available_stream_id.return_value = 1
+    conn._h2.local_flow_control_window.return_value = 65535
+    conn._h2.max_outbound_frame_size = 16384
+    state = conn.reserve_stream()
+
+    with patch.object(Connection, "_flush", new=AsyncMock()) as flush:
+        stream_id, remaining = await conn.send_headers_with_body(
+            state, [(":method", "POST")], b"payload"
+        )
+
+    assert stream_id == 1
+    assert remaining == b""
+    conn._h2.send_headers.assert_called_once_with(
+        1, [(":method", "POST")], end_stream=False
+    )
+    conn._h2.send_data.assert_called_once_with(1, b"payload", end_stream=True)
+    flush.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_send_headers_with_body_returns_remainder_when_window_small():
+    conn = _connection()
+    conn._h2 = MagicMock()
+    conn._h2.get_next_available_stream_id.return_value = 1
+    conn._h2.local_flow_control_window.side_effect = [4, 0]
+    conn._h2.max_outbound_frame_size = 16384
+    state = conn.reserve_stream()
+
+    with patch.object(Connection, "_flush", new=AsyncMock()) as flush:
+        stream_id, remaining = await conn.send_headers_with_body(
+            state, [(":method", "POST")], b"abcdefgh"
+        )
+
+    assert stream_id == 1
+    assert remaining == b"efgh"
+    conn._h2.send_data.assert_called_once_with(1, b"abcd", end_stream=False)
+    flush.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_recv_loop_processes_events_while_sender_blocked_in_drain():
+    """Removing _write_lock means a sender paused in writer.drain() cannot block
+    _recv_loop from reading incoming responses or WINDOW_UPDATE frames."""
+    import h2.config
+    import h2.connection
+
+    from s2_sdk._client import _H2Connection
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    drain_started = asyncio.Event()
+    release_drain = asyncio.Event()
+
+    writer = MagicMock()
+    writer.transport.get_write_buffer_size.return_value = 0
+    writer.write = MagicMock(side_effect=lambda data: server_h2.receive_data(data))
+
+    async def slow_drain() -> None:
+        drain_started.set()
+        await release_drain.wait()
+
+    writer.drain = slow_drain
+    writer.close = MagicMock()
+    writer.wait_closed = AsyncMock()
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    try:
+        state = conn.reserve_stream()
+        send_task = asyncio.create_task(
+            conn.send_headers(
+                state,
+                [
+                    (":method", "GET"),
+                    (":path", "/"),
+                    (":scheme", "http"),
+                    (":authority", "localhost"),
+                ],
+                end_stream=True,
+            )
+        )
+        await asyncio.wait_for(drain_started.wait(), timeout=2.0)
+
+        # While send_task is still suspended inside writer.drain(), the server
+        # responds. _recv_loop must deliver the response without waiting on drain.
+        server_h2.send_headers(1, [(":status", "200")], end_stream=True)
+        reader.feed_data(server_h2.data_to_send())
+
+        resp_headers = await asyncio.wait_for(state.response_headers, timeout=2.0)
+        assert resp_headers == [(":status", "200")]
+
+        release_drain.set()
+        assert await asyncio.wait_for(send_task, timeout=2.0) == 1
+    finally:
+        conn._closed = True
+        reader.feed_eof()
+        await asyncio.wait_for(recv_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_recv_loop_aborts_when_automatic_replies_exceed_write_buffer_cap(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A peer flooding PING frames without reading ACKs must hit the automatic
+    reply cap and have its connection aborted rather than exhausting memory."""
+    import h2.config
+    import h2.connection
+
+    import s2_sdk._client as client_module
+    from s2_sdk._client import _H2Connection
+
+    monkeypatch.setattr(client_module, "_MAX_AUTO_REPLY_BUFFER_BYTES", 64)
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    buffered = 0
+    writer = MagicMock()
+    writer.transport.get_write_buffer_size.side_effect = lambda: buffered
+
+    def _record_write(data: bytes) -> None:
+        nonlocal buffered
+        buffered += len(data)
+
+    writer.write.side_effect = _record_write
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+
+    state = _StreamState()
+    conn._streams[1] = state
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    # Each PING ACK is 17 bytes; 3 fit (51 B <= 64 B), the 4th (68 B > 64 B) aborts.
+    for i in range(4):
+        server_h2.ping(f"ping{i:04d}".encode())
+        reader.feed_data(server_h2.data_to_send())
+        await asyncio.sleep(0)
+
+    await asyncio.wait_for(recv_task, timeout=2.0)
+
+    assert conn._send_dead is True
+    assert conn._recv_dead is True
+    assert buffered == 51
+    writer.transport.abort.assert_called_once()
+    assert isinstance(state.error, ConnectionLostError)
+    assert "Write buffer limit exceeded" in str(state.error)
+
+
+@pytest.mark.asyncio
+async def test_recv_loop_allows_server_pings_during_slow_uploads(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Large queued application uploads must not count against the automatic
+    reply cap, and drained replies must be reclaimed even when the upload
+    buffer stays non-empty."""
+    import h2.config
+    import h2.connection
+
+    import s2_sdk._client as client_module
+    from s2_sdk._client import _H2Connection
+
+    monkeypatch.setattr(client_module, "_MAX_AUTO_REPLY_BUFFER_BYTES", 64)
+
+    server_h2 = h2.connection.H2Connection(
+        h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+    )
+    server_h2.initiate_connection()
+
+    client_h2 = _H2Connection(
+        h2.config.H2Configuration(
+            client_side=True,
+            header_encoding="utf-8",
+            validate_outbound_headers=False,
+            normalize_outbound_headers=False,
+        )
+    )
+    client_h2.initiate_connection()
+    server_h2.receive_data(client_h2.data_to_send())
+    client_h2.receive_data(server_h2.data_to_send())
+    server_h2.receive_data(client_h2.data_to_send())
+
+    # Simulate 2 MiB of queued application upload data sitting in the transport.
+    upload_backlog = 2 * 1024 * 1024
+    writer = MagicMock()
+    writer.transport.get_write_buffer_size.side_effect = lambda: upload_backlog
+
+    reader = asyncio.StreamReader()
+    conn = _connection()
+    conn._h2 = client_h2
+    conn._writer = writer
+    conn._reader = reader
+    conn._bytes_written = upload_backlog
+
+    recv_task = asyncio.create_task(conn._recv_loop())
+    try:
+        # Send 6 server PINGs (102 bytes > 64-byte cap) while the 2 MiB upload
+        # buffer stays full, advancing _bytes_written between PINGs to simulate
+        # steady draining of older queued bytes.
+        for i in range(6):
+            server_h2.ping(f"ping{i:04d}".encode())
+            reader.feed_data(server_h2.data_to_send())
+            await asyncio.sleep(0)
+            # Simulate 2 MiB more application bytes written while buffer stayed
+            # constant at 2 MiB (meaning the earlier PING ACK drained out).
+            conn._bytes_written += upload_backlog
+
+        assert conn._send_dead is False
+        assert conn._recv_dead is False
+        writer.transport.abort.assert_not_called()
+        assert writer.write.call_count == 6
+    finally:
+        conn._closed = True
+        reader.feed_eof()
+        await asyncio.wait_for(recv_task, timeout=2.0)

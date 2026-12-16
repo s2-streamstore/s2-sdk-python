@@ -17,10 +17,7 @@ async def main():
     # ANCHOR: custom-endpoints
     client = S2(
         "local-token",
-        endpoints=Endpoints(
-            account="http://localhost:8080",
-            basin="http://localhost:8080",
-        ),
+        endpoints=Endpoints.single("http://localhost:8080"),
     )
     # ANCHOR_END: custom-endpoints
     await client.close()

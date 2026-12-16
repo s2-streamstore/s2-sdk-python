@@ -25,6 +25,8 @@ jobs:
           uv sync --all-groups --locked
       - name: Code quality check
         run: uv run poe cq-check
+      - name: Import the SDK with its minimum supported protobuf runtime
+        run: uv run --isolated --no-project --with . --with 'protobuf==6.31.1' python -c 'import s2_sdk'
       - name: Unit tests
         run: uv run pytest tests/ -v -m 'not (account or basin or stream or metrics or correctness)'
       - name: Check docs build
@@ -135,7 +137,7 @@ jobs:
       - name: Run integration tests
         env:
           S2_ACCESS_TOKEN: ${{ secrets.S2_ACCESS_TOKEN }}
-        run: uv run pytest tests/ -v -s -m 'account or basin or stream or metrics'
+        run: uv run pytest tests/ --ignore=tests/conformance -v -s -m 'account or basin or stream or metrics'
 
   build-s2-lite:
     name: Build s2-lite
@@ -157,7 +159,7 @@ jobs:
             "ref": "${{ github.ref }}",
             "lang": "python",
             "uv-version": "0.11.6",
-            "test_cmd": "uv run pytest tests/ -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+            "test_cmd": "uv run pytest tests/ --ignore=tests/conformance -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           },
           {
             "name": "python-3.14",
@@ -165,7 +167,7 @@ jobs:
             "ref": "${{ github.ref }}",
             "lang": "python",
             "uv-version": "0.11.6",
-            "test_cmd": "uv run --python 3.14 --isolated --no-dev --group test --locked pytest tests/ -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+            "test_cmd": "uv run --python 3.14 --isolated --no-dev --group test --locked pytest tests/ --ignore=tests/conformance -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           },
           {
             "name": "python-uvloop",
@@ -173,7 +175,7 @@ jobs:
             "ref": "${{ github.ref }}",
             "lang": "python",
             "uv-version": "0.11.6",
-            "test_cmd": "uv run --isolated --no-dev --group test --locked --with uvloop pytest tests/ --event-loop=uvloop -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+            "test_cmd": "uv run --isolated --no-dev --group test --locked --with uvloop pytest tests/ --ignore=tests/conformance --event-loop=uvloop -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           },
           {
             "name": "python-lowest-deps",
@@ -181,6 +183,6 @@ jobs:
             "ref": "${{ github.ref }}",
             "lang": "python",
             "uv-version": "0.11.6",
-            "test_cmd": "uv run --isolated --no-project --resolution lowest-direct --with . --with 'pytest>=9.0' --with 'pytest-asyncio>=1.4' --with 'pytest-timeout>=2.3' pytest tests/ -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
+            "test_cmd": "uv run --isolated --no-project --resolution lowest-direct --with . --with 'pytest>=9.0' --with 'pytest-asyncio>=1.4' --with 'pytest-timeout>=2.3' pytest tests/ --ignore=tests/conformance -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           }
         ]
