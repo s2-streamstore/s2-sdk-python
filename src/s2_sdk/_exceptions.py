@@ -242,6 +242,7 @@ _ERROR_CODES: dict[str, _ErrorCodeInfo] = {
     "stream_not_found": _ErrorCodeInfo(404, False, True),
     "transaction_conflict": _ErrorCodeInfo(409, True, True),
     "unavailable": _ErrorCodeInfo(503, True, False),
+    "unprocessed": _ErrorCodeInfo(503, True, True),
     "upstream_timeout": _ErrorCodeInfo(504, True, False),
 }
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
