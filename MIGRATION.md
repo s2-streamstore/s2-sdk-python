@@ -388,21 +388,20 @@ async with stream.append_session() as session:
 
 #### After
 ```python
-from contextlib import aclosing
-
 from s2_sdk import Batcher
 
 async with stream.append_session() as session:
-    async with aclosing(Batcher(records, match_seq_num=0)) as batches:
+    async with Batcher(records, match_seq_num=0) as batches:
         async for batch in batches:
             await session.submit(batch)
 ```
 
-Use `aclosing` whenever the loop might exit early. A bare `break` leaves the
-batcher open. When linger expires, one receive can remain pending while you
-handle the batch and can take the next record. On a shared queue, that record
-can be discarded at close. Items put into the queue after `aclose()` returns
-remain available to its other consumers.
+Use `async with` (or `await batches.aclose()` / `contextlib.aclosing`) whenever
+the loop might exit early. A bare `break` leaves the batcher open. When linger
+expires, one receive can remain pending while you handle the batch and can take
+the next record. On a shared queue, that record can be discarded at close. Items
+put into the queue after `aclose()` returns remain available to its other
+consumers.
 
 ### Append sessions and producers
 

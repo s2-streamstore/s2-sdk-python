@@ -174,3 +174,25 @@ async def test_batch_records_and_batcher_snapshot_overflow_record():
         body4[:] = b"Y" * 10
         b2 = await anext(batches)
         assert [r.body for r in b2.records] == [b"d" * 10]
+
+
+@pytest.mark.rule("A5b")
+async def test_batcher_async_context_manager_closes_on_exit():
+    queue: asyncio.Queue[AppendRecord] = asyncio.Queue()
+    queue.put_nowait(AppendRecord(b"first"))
+
+    async def source():
+        while True:
+            yield await queue.get()
+
+    async with Batcher(source(), batching=Batching(linger=timedelta(0))) as batches:
+        async for batch in batches:
+            assert [r.body for r in batch.records] == [b"first"]
+            break
+
+    # Closing cancelled the pending receive, so later items stay in the queue.
+    queue.put_nowait(AppendRecord(b"later"))
+    await asyncio.sleep(0)
+    assert queue.get_nowait().body == b"later"
+    with pytest.raises(StopAsyncIteration):
+        await anext(batches)

@@ -263,9 +263,7 @@ class Batcher(AsyncIterator[AppendInput]):
 
     .. code-block:: python
 
-        from contextlib import aclosing
-
-        async with aclosing(Batcher(records, match_seq_num=0)) as batches:
+        async with Batcher(records, match_seq_num=0) as batches:
             async for batch in batches:
                 await session.submit(batch)
 
@@ -280,9 +278,8 @@ class Batcher(AsyncIterator[AppendInput]):
         If ``records`` raises or yields an invalid record, iteration raises
         and the partial batch is dropped. When linger expires, one pending
         receive can take a record while the caller handles the yielded batch.
-        Use :func:`contextlib.aclosing` or await :meth:`aclose` when leaving
-        the loop early. Closing discards any record already taken for the
-        next batch.
+        Use ``async with`` (or await :meth:`aclose`) when leaving the loop
+        early. Closing discards any record already taken for the next batch.
     """
 
     __slots__ = (
@@ -326,6 +323,12 @@ class Batcher(AsyncIterator[AppendInput]):
 
     def __aiter__(self) -> Self:
         return self
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        await self.aclose()
 
     async def _read(self) -> AppendRecord:
         return await anext(self._records, _END)
