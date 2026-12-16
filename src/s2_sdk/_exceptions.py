@@ -337,6 +337,18 @@ class IndefiniteAppendError(S2Error):
     """The final append attempt failed without side effects, but an earlier attempt
     may have appended the batch.
 
+    For example, if an earlier attempt sent the batch and lost the connection
+    before receiving an acknowledgement, and a retry then failed with a
+    ``has_no_side_effects=True`` error such as :class:`ConnectError` or
+    :class:`SeqNumMismatchError`, surfacing that final error directly would
+    mislead callers into treating the append as definitely unwritten. Wrapping
+    it keeps :attr:`has_no_side_effects` ``False`` while preserving the final
+    attempt's error on :attr:`final_attempt_error`.
+
+    When the final attempt itself fails with an already-uncertain error (such
+    as :class:`ConnectionLostError` or :class:`TimeoutError`), that error is
+    raised directly without wrapping.
+
     Attributes:
         final_attempt_error: The error raised by the final attempt.
     """

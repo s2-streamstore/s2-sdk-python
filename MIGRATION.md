@@ -417,11 +417,20 @@ consumers.
 - `submit()` on a session or producer that is closing or closed fails with
   `SessionClosedError`. Its `failure` attribute holds the error that closed the
   session, if any.
-- When a session fails, check each pending ticket. The oldest batch can get
-  a definite rejection directly. A batch that may have been appended gets
-  the underlying error if its outcome is already uncertain, or
-  `IndefiniteAppendError` wrapping a definite error. Unsent work behind a
-  rejected batch and records still waiting for linger get `SessionClosedError`.
+- When a session fails, check each pending ticket:
+  - **Oldest batch rejected before writing:** gets that error directly (e.g.
+    `SeqNumMismatchError`, with `has_no_side_effects == True`).
+  - **Batch that may already have been appended:** if a batch was sent on an
+    earlier attempt whose outcome is unknown (for example, the connection
+    dropped before an ack arrived) and a retry then fails with an error whose
+    `has_no_side_effects` is `True` (such as `ConnectError` or
+    `SeqNumMismatchError`), the SDK wraps that final error in
+    `IndefiniteAppendError` so `has_no_side_effects` stays `False` (the final
+    error is still on `err.final_attempt_error` / `err.root_cause()`). If the
+    final error is already uncertain (such as `ConnectionLostError` or
+    `TimeoutError`), the ticket gets it directly without wrapping.
+  - **Unsent work:** batches queued behind a rejected batch and records still
+    waiting for linger get `SessionClosedError` (`has_no_side_effects == True`).
 - Both types gain `abort()`, and `AppendSession` gains `flush()`. See
   [Worker shutdown](#worker-shutdown).
 - Call `state()` for a frozen `AppendSessionState` or `ProducerState`.
