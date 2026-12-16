@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.15.0](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.14.0...v0.15.0) (2026-12-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* Conforms to the S2 SDK specification, including API renames and runtime behavior changes that a type checker will not catch (task cancellation, `reconfigure_*` `None` vs `UNSET`, `linger=0`, and command records). Read the [Migration Guide](https://github.com/s2-streamstore/s2-sdk-python/blob/main/MIGRATION.md) before upgrading from v0.14.0.
+
+### Features
+
+* conform to the S2 SDK specification ([4210486](https://github.com/s2-streamstore/s2-sdk-python/commit/42104861ee7706122ea006cb69d98def46e5a546))
+* expose private DNS name for AWS PrivateLink on locations ([#160](https://github.com/s2-streamstore/s2-sdk-python/issues/160)) ([046cc83](https://github.com/s2-streamstore/s2-sdk-python/commit/046cc83b26be76100bed5d53c671a0c82bd17b0d))
+
+
+### Bug Fixes
+
+* keep an input dequeued by a cancelled append session attempt ([#162](https://github.com/s2-streamstore/s2-sdk-python/issues/162)) ([553eb17](https://github.com/s2-streamstore/s2-sdk-python/commit/553eb174f97de4438100358e114be992991ee442))
+
+
+### Performance Improvements
+
+* **sessions,http:** flatten read/ack pipelines and trim per-batch overhead ([#173](https://github.com/s2-streamstore/s2-sdk-python/issues/173)) ([8fa4f60](https://github.com/s2-streamstore/s2-sdk-python/commit/8fa4f60277a97eb0b92dacf121b0a63bfe5f5316))
+
 ## [0.14.0](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.13.1...v0.14.0) (2026-11-18)
 
 
