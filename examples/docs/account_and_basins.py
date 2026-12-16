@@ -19,6 +19,7 @@ from s2_sdk import (
     OperationGroupPermissions,
     Permission,
     PrefixMatch,
+    StreamConfig,
 )
 
 access_token = os.environ["S2_ACCESS_TOKEN"]
@@ -61,6 +62,12 @@ async def main():
         await basin.delete_stream("user-actions")
         # ANCHOR_END: stream-operations
         print(f"Streams: {len(streams.items)} found, config: {stream_config}")
+
+        # ANCHOR: storage-classes
+        locations = await client.list_locations()
+        config = StreamConfig(storage_class="express")
+        # ANCHOR_END: storage-classes
+        print(f"Locations: {locations}, config: {config}")
 
         # ANCHOR: access-token-basic
         # List tokens (returns metadata, not the secret)
