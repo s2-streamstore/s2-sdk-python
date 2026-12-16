@@ -1341,9 +1341,7 @@ class Connection:
                 state.local_ended = True
             await self._flush(force=True)
         except (asyncio.CancelledError, Exception):
-            self._streams.pop(stream_id, None)
-            if opened:
-                self._reset_stream_nowait(stream_id)
+            self._abort_opening_stream(stream_id, state, opened)
             raise
         return stream_id
 
@@ -1388,9 +1386,7 @@ class Connection:
                 offset += chunk_size
             await self._flush(force=True)
         except (asyncio.CancelledError, Exception):
-            self._streams.pop(stream_id, None)
-            if opened:
-                self._reset_stream_nowait(stream_id)
+            self._abort_opening_stream(stream_id, state, opened)
             raise
         return stream_id, b"" if offset >= body_len else body[offset:]
 
@@ -1475,16 +1471,34 @@ class Connection:
         self._h2.acknowledge_received_data(nbytes, stream_id)
         await self._flush()
 
+    def _ack_all_data_nowait(self, stream_id: int, state: _StreamState) -> None:
+        nbytes = state.unacked_flow_bytes
+        if nbytes <= 0:
+            return
+        state.unacked_flow_bytes = 0
+        if self._h2 is None or self.is_dead:
+            return
+        self._h2.acknowledge_received_data(nbytes, stream_id)
+        if self._writer is not None:
+            self._write_pending(max_auto_reply_buffer=_MAX_AUTO_REPLY_BUFFER_BYTES)
+
     async def ack_all_data(self, stream_id: int, state: _StreamState) -> None:
         assert self._h2 is not None
-        nbytes = state.unacked_flow_bytes
-        if nbytes > 0:
-            state.unacked_flow_bytes = 0
-            if self.is_dead:
-                return
-            self._h2.acknowledge_received_data(nbytes, stream_id)
-            if self._writer is not None:
-                self._write_pending(max_auto_reply_buffer=_MAX_AUTO_REPLY_BUFFER_BYTES)
+        self._ack_all_data_nowait(stream_id, state)
+
+    def _abort_opening_stream(
+        self, stream_id: int, state: _StreamState, opened: bool
+    ) -> None:
+        self._streams.pop(stream_id, None)
+        if opened:
+            self._reset_stream_nowait(stream_id)
+        # Return connection flow-control credit for any DATA buffered by
+        # _recv_loop while send_headers/send_headers_with_body was awaiting
+        # drain() (after reset so no stream-level WINDOW_UPDATE is emitted).
+        try:
+            self._ack_all_data_nowait(stream_id, state)
+        except Exception:
+            pass
 
     def _reset_stream_nowait(self, stream_id: int) -> None:
         """Reset ``stream_id`` in h2 and write RST_STREAM without awaiting drain."""
