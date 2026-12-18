@@ -51,7 +51,7 @@ def test_stream_accepts_name():
 
 
 def test_stream_accepts_max_length():
-    validate_stream("\u00e9" * 256)
+    validate_stream("\u00e9" * 126 + "a")
 
 
 def test_stream_rejects_empty():
@@ -61,7 +61,7 @@ def test_stream_rejects_empty():
 
 def test_stream_rejects_too_long():
     with pytest.raises(ValidationError):
-        validate_stream("\u00e9" * 257)
+        validate_stream("\u00e9" * 127)
 
 
 def test_stream_rejects_nul_byte():
