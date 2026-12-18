@@ -1171,7 +1171,7 @@ class S2Basin:
 
         Note:
             ``name`` must be unique within the basin. It can be an arbitrary string
-            up to 512 bytes, but must not contain NUL bytes. ``/`` is recommended
+            up to 253 bytes, but must not contain NUL bytes. ``/`` is recommended
             as a delimiter for hierarchical naming.
         """
         validate_stream(name)
@@ -1213,7 +1213,7 @@ class S2Basin:
 
         Note:
             ``name`` must be unique within the basin. It can be an arbitrary string
-            up to 512 bytes, but must not contain NUL bytes. ``/`` is recommended
+            up to 253 bytes, but must not contain NUL bytes. ``/`` is recommended
             as a delimiter for hierarchical naming.
         """
         validate_stream(name)
@@ -1363,6 +1363,7 @@ class S2Basin:
         Note:
             Stream deletion is asynchronous and may take several minutes to complete.
         """
+        validate_stream(name)
         await _ensure_deleted(
             self._retrier(self._client.unary_request, "DELETE", _stream_path(name)),
             "stream_not_found",
@@ -1379,6 +1380,7 @@ class S2Basin:
         Returns:
             Current configuration of the stream.
         """
+        validate_stream(name)
         return await self._retrier(
             self._client.unary_request,
             "GET",
@@ -1403,6 +1405,7 @@ class S2Basin:
         Returns:
             Updated stream configuration.
         """
+        validate_stream(name)
         json = stream_reconfiguration_to_json(config)
         return await self._retrier(
             self._client.unary_request,
