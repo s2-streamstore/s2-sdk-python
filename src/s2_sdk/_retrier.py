@@ -19,7 +19,6 @@ from s2_sdk._exceptions import (
     current_operation,
     normalize_exception,
 )
-from s2_sdk._frame_signal import FrameSignal
 from s2_sdk._types import AppendRetryPolicy, RetryEvent
 
 if TYPE_CHECKING:
@@ -137,11 +136,6 @@ class Retrier:
 
 
 @dataclass(slots=True)
-class Attempt:
-    value: int
-
-
-@dataclass(slots=True)
 class AdvisedReconnectLimiter:
     count: int = 0
     last_reconnect_at: float | None = None
@@ -252,15 +246,3 @@ def with_prior_uncertainty(e: Exception, prior_uncertainty: bool) -> Exception:
     if prior_uncertainty and isinstance(e, S2Error) and e.has_no_side_effects:
         return IndefiniteAppendError(e)
     return e
-
-
-def attempt_may_have_side_effects(
-    e: Exception, frame_signal: FrameSignal | None
-) -> bool:
-    """Whether this attempt may have taken effect, accounting for unsent request data.
-
-    Without a frame signal, assume the request may have been sent.
-    """
-    return not has_no_side_effects(e) and (
-        frame_signal is None or frame_signal.is_signalled()
-    )
