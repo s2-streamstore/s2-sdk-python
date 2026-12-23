@@ -2,7 +2,7 @@ name: CI
 
 # NOTE: keep UV_VERSION in sync with uv-version in s2-lite-integration-tests sdks JSON below.
 env:
-  UV_VERSION: "0.11.6"
+  UV_VERSION: "0.13.17"
 
 on:
   pull_request:
@@ -158,7 +158,7 @@ jobs:
             "repo": "${{ github.repository }}",
             "ref": "${{ github.ref }}",
             "lang": "python",
-            "uv-version": "0.11.6",
+            "uv-version": "0.13.17",
             "test_cmd": "uv run pytest tests/ --ignore=tests/conformance -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           },
           {
@@ -166,7 +166,7 @@ jobs:
             "repo": "${{ github.repository }}",
             "ref": "${{ github.ref }}",
             "lang": "python",
-            "uv-version": "0.11.6",
+            "uv-version": "0.13.17",
             "test_cmd": "uv run --python 3.14 --isolated --no-dev --group test --locked pytest tests/ --ignore=tests/conformance -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           },
           {
@@ -174,7 +174,7 @@ jobs:
             "repo": "${{ github.repository }}",
             "ref": "${{ github.ref }}",
             "lang": "python",
-            "uv-version": "0.11.6",
+            "uv-version": "0.13.17",
             "test_cmd": "uv run --isolated --no-dev --group test --locked --with uvloop pytest tests/ --ignore=tests/conformance --event-loop=uvloop -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           },
           {
@@ -182,7 +182,7 @@ jobs:
             "repo": "${{ github.repository }}",
             "ref": "${{ github.ref }}",
             "lang": "python",
-            "uv-version": "0.11.6",
+            "uv-version": "0.13.17",
             "test_cmd": "uv run --isolated --no-project --resolution lowest-direct --with . --with 'pytest>=9.0' --with 'pytest-asyncio>=1.4' --with 'pytest-timeout>=2.3' pytest tests/ --ignore=tests/conformance -v -s -m '(account or basin or stream) and not access_tokens and not locations'"
           }
         ]
