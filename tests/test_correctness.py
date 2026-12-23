@@ -97,10 +97,12 @@ async def test_read_session_reports_caught_up_after_delivering_tail(stream: S2St
         tail = session.last_observed_tail
         assert tail is not None
         assert session.next_seq_num == tail.seq_num
-        assert [record.seq_num for record in records] == [
-            tail.seq_num - 2,
-            tail.seq_num - 1,
-        ]
+        # An append attempt that timed out can still land once this read has started,
+        # so there may be more than the two records asked for.
+        assert len(records) >= 2
+        assert [record.seq_num for record in records] == list(
+            range(tail.seq_num - len(records), tail.seq_num)
+        )
 
 
 def _indexed_record(idx: int) -> AppendRecord:
