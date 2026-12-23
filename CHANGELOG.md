@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.16.0](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.15.1...v0.16.0) (2026-12-23)
+
+
+### Features
+
+* add unprocessed error code and update s2-specs ([#178](https://github.com/s2-streamstore/s2-sdk-python/issues/178)) ([6a63d2e](https://github.com/s2-streamstore/s2-sdk-python/commit/6a63d2e80523352e918af9665ea7195a23e8af30))
+
+
+### Bug Fixes
+
+* enforce 253-byte stream name limit in client validation ([#180](https://github.com/s2-streamstore/s2-sdk-python/issues/180)) ([a2126e7](https://github.com/s2-streamstore/s2-sdk-python/commit/a2126e777ae9ddb3540181a30129329f6542eba7))
+
+
+### Reverts
+
+* "fix: enforce 253-byte stream name limit in client validation" ([#180](https://github.com/s2-streamstore/s2-sdk-python/issues/180)) ([#185](https://github.com/s2-streamstore/s2-sdk-python/issues/185)) ([c5fd6b2](https://github.com/s2-streamstore/s2-sdk-python/commit/c5fd6b21c193ad52478319c1285afe3bcd48d928))
+
 ## [0.15.1](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.15.0...v0.15.1) (2026-12-16)
 
 
