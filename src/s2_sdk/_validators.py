@@ -40,7 +40,7 @@ def validate_location(name: str) -> None:
 
 
 def validate_stream(name: str) -> None:
-    if isinstance(name, str) and 1 <= len(name.encode()) <= 253 and "\0" not in name:
+    if isinstance(name, str) and 1 <= len(name.encode()) <= 512 and "\0" not in name:
         return
     raise ValidationError(f"Invalid stream name: {name!r}")
 
