@@ -23,11 +23,20 @@ from s2_sdk._types import (
 _BASIN_NAME_REGEX = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 
+def _plain_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return value if type(value) is str else str.__str__(value)
+
+
 def validate_basin(name: str) -> str:
-    if isinstance(name, str):
-        plain = name if type(name) is str else str.__str__(name)
-        if (8 <= len(plain) <= 48) and _BASIN_NAME_REGEX.fullmatch(plain):
-            return plain
+    plain = _plain_str(name)
+    if (
+        plain is not None
+        and (8 <= len(plain) <= 48)
+        and _BASIN_NAME_REGEX.fullmatch(plain)
+    ):
+        return plain
     raise ValidationError(f"Invalid basin name: {name}")
 
 
@@ -38,10 +47,9 @@ def validate_location(name: str) -> None:
 
 
 def validate_stream(name: str) -> str:
-    if isinstance(name, str):
-        plain = name if type(name) is str else str.__str__(name)
-        if 1 <= len(plain.encode()) <= 512 and "\0" not in plain:
-            return plain
+    plain = _plain_str(name)
+    if plain is not None and 1 <= len(plain.encode()) <= 512 and "\0" not in plain:
+        return plain
     raise ValidationError(f"Invalid stream name: {name!r}")
 
 
@@ -51,13 +59,10 @@ _ACCESS_TOKEN_REGEX = re.compile(
 
 
 def validate_access_token(token: str) -> str:
-    """Validate and snapshot an access token as a plain ``str`` usable in an HTTP header."""
-    if isinstance(token, str):
-        # Snapshot any str subclass before validating so validation and header
-        # formatting observe the exact same immutable string (C10).
-        plain = token if type(token) is str else str.__str__(token)
-        if _ACCESS_TOKEN_REGEX.fullmatch(plain):
-            return plain
+    """Validate and snapshot an access token for use in an HTTP header."""
+    plain = _plain_str(token)
+    if plain is not None and _ACCESS_TOKEN_REGEX.fullmatch(plain):
+        return plain
     # The token itself is a secret, so it is not echoed.
     raise ValidationError(
         "Access token must be non-empty and contain only characters valid in an "

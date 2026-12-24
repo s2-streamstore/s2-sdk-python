@@ -451,9 +451,8 @@ class S2:
 
         Args:
             name: Name of the basin.
-            access_token: Optional access token override for requests made
-                through this basin handle (and streams derived from it). If
-                ``None``, inherits this client's access token.
+            access_token: Access token override for this basin handle and any
+                streams derived from it. Defaults to this client's token.
 
         Returns:
             An :class:`S2Basin` bound to the given basin name.
@@ -1282,9 +1281,8 @@ class S2Basin:
                 an append or read on it. Unset fields inherit the basin's
                 default stream configuration. Ignored if the stream already
                 exists. Sent on every append, read and tail check.
-            access_token: Optional access token override for requests and
-                sessions made through this stream handle. If ``None``, inherits
-                this basin handle's access token.
+            access_token: Access token override for this stream handle.
+                Defaults to this basin handle's token.
 
         Returns:
             An :class:`S2Stream` bound to the given stream name.

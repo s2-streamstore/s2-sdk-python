@@ -1349,12 +1349,7 @@ def test_http_client_with_access_token_preserves_headers_and_pool():
     from hpack import NeverIndexedHeaderTuple
 
     class _MutatingHeader(str):
-        calls: int
-
-        def __new__(cls, value: str) -> "_MutatingHeader":
-            obj = super().__new__(cls, value)
-            obj.calls = 0
-            return obj
+        calls = 0
 
         def strip(self, chars: str | None = None) -> str:
             self.calls += 1
@@ -1373,16 +1368,21 @@ def test_http_client_with_access_token_preserves_headers_and_pool():
         compression=Compression.ZSTD,
         basin="my-basin-1",
     )
-    # Mutating the input dict after construction does not affect parent or child.
     initial_headers["s2-basin"] = "mutated"
 
     derived = parent._with_access_token("new-token")
     assert derived._pool is pool
-    assert derived._base_url == "http://localhost:8080"
-    assert derived._request_timeout == 12.5
-    assert derived._compression is Compression.ZSTD
-    assert derived._basin == "my-basin-1"
-
+    assert (
+        derived._base_url,
+        derived._request_timeout,
+        derived._compression,
+        derived._basin,
+    ) == (
+        "http://localhost:8080",
+        12.5,
+        Compression.ZSTD,
+        "my-basin-1",
+    )
     parent_by_name = {h[0]: h for h in parent._build_headers("GET", "/v1/streams")}
     derived_by_name = {h[0]: h for h in derived._build_headers("GET", "/v1/streams")}
     assert parent_by_name["authorization"] == ("authorization", "Bearer old-token")

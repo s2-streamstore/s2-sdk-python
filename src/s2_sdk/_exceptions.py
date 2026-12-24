@@ -48,9 +48,9 @@ def retrieve_task_exception_if_present(task: asyncio.Task[Any]) -> None:
 
 
 def format_error_for_log(error: BaseException) -> str:
-    """Format an error for debug logs without verbatim server/proxy bodies (L3)."""
+    """Format an error for debug logs without verbatim server/proxy text (L3)."""
     if isinstance(error, ServerError):
-        if error.code is not None:
+        if error._code_info() is not None:
             return f"{type(error).__name__}(status={error.status}, code={error.code!r})"
         return f"{type(error).__name__}(status={error.status})"
     if isinstance(error, IndefiniteAppendError):

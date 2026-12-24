@@ -3,8 +3,10 @@ import pytest
 from s2_sdk import AppendInput, AppendRecord, CommandRecord, ValidationError
 from s2_sdk._types import metered_bytes
 from s2_sdk._validators import (
+    validate_access_token,
     validate_access_token_id,
     validate_append_input,
+    validate_basin,
     validate_location,
     validate_stream,
 )
@@ -86,6 +88,23 @@ def test_access_token_id_rejects_too_long():
 def test_access_token_id_rejects_nul_byte():
     with pytest.raises(ValidationError):
         validate_access_token_id("a\0b")
+
+
+def test_str_validators_snapshot_subclasses():
+    class _WeirdStr(str):
+        def __str__(self) -> str:
+            return "mutated"
+
+        def strip(self, chars: str | None = None) -> str:
+            return "mutated"
+
+    for validator, value in (
+        (validate_basin, "my-basin-1"),
+        (validate_stream, "my-stream"),
+        (validate_access_token, "my-token"),
+    ):
+        result = validator(_WeirdStr(value))
+        assert type(result) is str and result == value
 
 
 @pytest.mark.parametrize("limit", [-1, "5", None, 1.5, True])

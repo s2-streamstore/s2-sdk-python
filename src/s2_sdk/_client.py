@@ -83,20 +83,8 @@ _SUPPRESS_HPACK_LOGS: ContextVar[bool] = ContextVar(
 )
 
 
-class _HpackLogFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        return not _SUPPRESS_HPACK_LOGS.get()
-
-
-_HPACK_LOG_FILTER = _HpackLogFilter()
-_HPACK_LOGGERS = ("hpack.hpack", "hpack.table")
-
-
-def _install_hpack_log_filter() -> None:
-    for name in _HPACK_LOGGERS:
-        hpack_logger = logging.getLogger(name)
-        if _HPACK_LOG_FILTER not in hpack_logger.filters:
-            hpack_logger.addFilter(_HPACK_LOG_FILTER)
+def _allow_hpack_log(_record: logging.LogRecord) -> bool:
+    return not _SUPPRESS_HPACK_LOGS.get()
 
 
 class _RedactingHpackEncoder(_HpackEncoder):
@@ -118,7 +106,8 @@ class _H2Connection(h2.connection.H2Connection):
 
     def __init__(self, config: h2.config.H2Configuration | None = None) -> None:
         super().__init__(config=config)
-        _install_hpack_log_filter()
+        for name in ("hpack.hpack", "hpack.table"):
+            logging.getLogger(name).addFilter(_allow_hpack_log)
         self.encoder = _RedactingHpackEncoder()
 
     def _receive_frame(self, frame: Any) -> list[h2.events.Event]:
@@ -270,23 +259,12 @@ class HttpClient:
 
     def _with_access_token(self, access_token: str) -> HttpClient:
         auth_header = _normalize_header("authorization", f"Bearer {access_token}")
-        static_headers = [h for h in self._static_headers if h[0] != "authorization"]
-        static_headers.append(auth_header)
-        headers = {
-            k: v for k, v in (self._headers or {}).items() if k != "authorization"
-        }
-        headers["authorization"] = auth_header[1]
-        client = HttpClient.__new__(HttpClient)
-        client._basin = self._basin
-        client._pool = self._pool
-        client._base_url = self._base_url
-        client._request_timeout = self._request_timeout
-        client._scheme = self._scheme
-        client._authority = self._authority
-        client._origin_key = self._origin_key
-        client._headers = headers
-        client._compression = self._compression
-        client._static_headers = tuple(static_headers)
+        client = copy.copy(self)
+        client._headers = {**(self._headers or {}), "authorization": auth_header[1]}
+        client._static_headers = (
+            *(h for h in self._static_headers if h[0] != "authorization"),
+            auth_header,
+        )
         return client
 
     async def unary_request(
