@@ -50,10 +50,14 @@ _ACCESS_TOKEN_REGEX = re.compile(
 )
 
 
-def validate_access_token(token: str) -> None:
-    """The token must be usable as an HTTP header value."""
-    if isinstance(token, str) and _ACCESS_TOKEN_REGEX.fullmatch(token):
-        return
+def validate_access_token(token: str) -> str:
+    """Validate and snapshot an access token as a plain ``str`` usable in an HTTP header."""
+    if isinstance(token, str):
+        # Snapshot any str subclass before validating so validation and header
+        # formatting observe the exact same immutable string (C10).
+        plain = token if type(token) is str else str.__str__(token)
+        if _ACCESS_TOKEN_REGEX.fullmatch(plain):
+            return plain
     # The token itself is a secret, so it is not echoed.
     raise ValidationError(
         "Access token must be non-empty and contain only characters valid in an "

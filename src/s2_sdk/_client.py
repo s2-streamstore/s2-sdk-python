@@ -212,7 +212,7 @@ class HttpClient:
             host if origin.port == default_port else f"{host}:{origin.port}"
         )
         self._origin_key = f"{self._scheme}://{self._authority}"
-        self._headers = headers
+        self._headers = dict(headers) if headers else None
         self._compression = compression
         static_headers: list[tuple[str, str]] = [
             (":scheme", self._scheme),
@@ -220,10 +220,26 @@ class HttpClient:
             ("user-agent", _USER_AGENT),
             ("accept-encoding", _COMPRESSION_ENCODING[self._compression]),
         ]
-        if headers:
-            for k, v in headers.items():
+        if self._headers:
+            for k, v in self._headers.items():
                 static_headers.append(_normalize_header(k, v))
         self._static_headers = tuple(static_headers)
+
+    def _with_access_token(self, access_token: str) -> HttpClient:
+        headers = {
+            k: v
+            for k, v in (self._headers or {}).items()
+            if k.lower() != "authorization"
+        }
+        headers["authorization"] = f"Bearer {access_token}"
+        return HttpClient(
+            pool=self._pool,
+            base_url=self._base_url,
+            request_timeout=self._request_timeout,
+            headers=headers,
+            compression=self._compression,
+            basin=self._basin,
+        )
 
     async def unary_request(
         self,

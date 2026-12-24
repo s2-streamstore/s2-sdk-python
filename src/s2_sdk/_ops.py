@@ -136,7 +136,7 @@ class S2:
             timeout = Timeout()
         if retry is None:
             retry = Retry()
-        validate_access_token(access_token)
+        access_token = validate_access_token(access_token)
         validate_endpoints(endpoints)
         validate_timeout(timeout)
         validate_retry(retry)
@@ -281,7 +281,7 @@ class S2:
         The derived client shares this client's connection pool and :meth:`close`
         lifecycle, and inherits all other settings.
         """
-        validate_access_token(access_token)
+        access_token = validate_access_token(access_token)
         return self._from_parts(
             pool=self._pool,
             endpoints=self._endpoints,
@@ -328,19 +328,22 @@ class S2:
             basin_clients=self._basin_clients,
         )
 
+    def _make_basin_client(self, name: str, auth_header: tuple[str, str]) -> HttpClient:
+        headers = {auth_header[0]: auth_header[1]}
+        if self._endpoints._is_direct_basin():
+            headers["s2-basin"] = name
+        return HttpClient(
+            pool=self._pool,
+            base_url=self._endpoints._basin_url(name),
+            request_timeout=self._request_timeout,
+            headers=headers,
+            compression=self._compression,
+            basin=name,
+        )
+
     def _get_basin_client(self, name: str) -> HttpClient:
         if name not in self._basin_clients:
-            headers = {self._auth_header[0]: self._auth_header[1]}
-            if self._endpoints._is_direct_basin():
-                headers["s2-basin"] = name
-            self._basin_clients[name] = HttpClient(
-                pool=self._pool,
-                base_url=self._endpoints._basin_url(name),
-                request_timeout=self._request_timeout,
-                headers=headers,
-                compression=self._compression,
-                basin=name,
-            )
+            self._basin_clients[name] = self._make_basin_client(name, self._auth_header)
         return self._basin_clients[name]
 
     @fallible(basin_arg=(1, "name"))
@@ -438,11 +441,19 @@ class S2:
         )
 
     @fallible(basin_arg=(1, "name"))
-    def basin(self, name: str) -> "S2Basin":
+    def basin(
+        self,
+        name: str,
+        *,
+        access_token: str | None = None,
+    ) -> "S2Basin":
         """Get an :class:`S2Basin` for performing basin-level operations.
 
         Args:
             name: Name of the basin.
+            access_token: Optional access token override for requests made
+                through this basin handle (and streams derived from it). If
+                ``None``, inherits this client's access token.
 
         Returns:
             An :class:`S2Basin` bound to the given basin name.
@@ -451,9 +462,14 @@ class S2:
             Also available via subscript: ``s2["my-basin"]``.
         """
         validate_basin(name)
+        if access_token is None:
+            client = self._get_basin_client(name)
+        else:
+            token = validate_access_token(access_token)
+            client = self._make_basin_client(name, ("authorization", f"Bearer {token}"))
         return S2Basin(
             name,
-            self._get_basin_client(name),
+            client,
             retry=self._retry,
             compression=self._compression,
         )
@@ -1121,6 +1137,21 @@ class S2Basin:
         return self._name
 
     @fallible
+    def with_access_token(self, access_token: str) -> "S2Basin":
+        """Derive a basin handle that authenticates with a different access token.
+
+        The derived handle shares the parent client's connection pool and close
+        lifecycle, and inherits all other settings.
+        """
+        token = validate_access_token(access_token)
+        return S2Basin(
+            self._name,
+            self._client._with_access_token(token),
+            retry=self._retry,
+            compression=self._compression,
+        )
+
+    @fallible
     def with_retry(
         self,
         *,
@@ -1235,6 +1266,7 @@ class S2Basin:
         *,
         encryption_key: bytes | str | None = None,
         stream_config: types.StreamConfig | None = None,
+        access_token: str | None = None,
     ) -> "S2Stream":
         """Get an :class:`S2Stream` for performing stream-level operations.
 
@@ -1250,6 +1282,9 @@ class S2Basin:
                 an append or read on it. Unset fields inherit the basin's
                 default stream configuration. Ignored if the stream already
                 exists. Sent on every append, read and tail check.
+            access_token: Optional access token override for requests and
+                sessions made through this stream handle. If ``None``, inherits
+                this basin handle's access token.
 
         Returns:
             An :class:`S2Stream` bound to the given stream name.
@@ -1258,19 +1293,24 @@ class S2Basin:
             Also available via subscript: ``s2["my-basin"]["my-stream"]``.
         """
         validate_stream(name)
+        enc_header = (
+            None if encryption_key is None else encryption_key_header(encryption_key)
+        )
+        cfg_header = (
+            None if stream_config is None else stream_config_header(stream_config)
+        )
+        client = (
+            self._client
+            if access_token is None
+            else self._client._with_access_token(validate_access_token(access_token))
+        )
         return S2Stream(
             name,
-            self._client,
+            client,
             retry=self._retry,
             compression=self._compression,
-            encryption_key=(
-                None
-                if encryption_key is None
-                else encryption_key_header(encryption_key)
-            ),
-            stream_config=(
-                None if stream_config is None else stream_config_header(stream_config)
-            ),
+            encryption_key=enc_header,
+            stream_config=cfg_header,
         )
 
     @read_only
@@ -1486,6 +1526,24 @@ class S2Stream:
     def name(self) -> str:
         """Stream name."""
         return self._name
+
+    @fallible
+    def with_access_token(self, access_token: str) -> "S2Stream":
+        """Derive a stream handle that authenticates with a different access token.
+
+        The derived handle shares the parent client's connection pool and close
+        lifecycle, and inherits all other settings, including any encryption key
+        and stream configuration.
+        """
+        token = validate_access_token(access_token)
+        return S2Stream(
+            self._name,
+            self._client._with_access_token(token),
+            retry=self._retry,
+            compression=self._compression,
+            encryption_key=self._encryption_key,
+            stream_config=self._stream_config,
+        )
 
     @fallible
     def with_retry(

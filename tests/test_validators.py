@@ -194,12 +194,16 @@ async def test_wrong_typed_client_and_handle_options_raise_validation_error(
 
         bad_derived = [
             lambda: s2.with_access_token(123),  # type: ignore[arg-type]
+            lambda: s2.basin("my-basin-1", access_token=123),  # type: ignore[arg-type]
             lambda: s2.with_retry(max_attempts="3"),  # type: ignore[arg-type]
             lambda: s2.with_retry(min_base_delay=1),  # type: ignore[arg-type]
             lambda: s2.with_retry(append_retry_policy="all"),  # type: ignore[arg-type]
+            lambda: basin.with_access_token(123),  # type: ignore[arg-type]
             lambda: basin.with_retry(max_attempts="3"),  # type: ignore[arg-type]
+            lambda: basin.stream("my-stream", access_token=123),  # type: ignore[arg-type]
             lambda: basin.stream("my-stream", stream_config=BasinConfig()),  # type: ignore[arg-type]
             lambda: basin.stream("my-stream", encryption_key=123),  # type: ignore[arg-type]
+            lambda: stream.with_access_token(123),  # type: ignore[arg-type]
             lambda: stream.with_retry(max_attempts="3"),  # type: ignore[arg-type]
             lambda: stream.with_stream_config(BasinConfig()),  # type: ignore[arg-type]
             lambda: stream.with_encryption_key(123),  # type: ignore[arg-type]

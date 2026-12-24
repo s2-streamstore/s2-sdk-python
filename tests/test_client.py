@@ -1343,3 +1343,36 @@ async def test_streaming_response_next_chunk_returns_chunk_before_flushing_ack()
     with pytest.raises(ConnectionLostError, match="broken pipe"):
         await resp._next_chunk()
     ack.assert_awaited_once_with(first_flow)
+
+
+def test_http_client_with_access_token_preserves_headers_and_pool():
+    from hpack import NeverIndexedHeaderTuple
+
+    pool = MagicMock()
+    initial_headers = {"Authorization": "Bearer old-token", "s2-basin": "my-basin-1"}
+    parent = HttpClient(
+        pool=pool,
+        base_url="http://localhost:8080",
+        request_timeout=12.5,
+        headers=initial_headers,
+        compression=Compression.ZSTD,
+        basin="my-basin-1",
+    )
+    # Mutating the input dict after construction does not affect parent or child.
+    initial_headers["s2-basin"] = "mutated"
+
+    derived = parent._with_access_token("new-token")
+    assert derived._pool is pool
+    assert derived._base_url == "http://localhost:8080"
+    assert derived._request_timeout == 12.5
+    assert derived._compression is Compression.ZSTD
+    assert derived._basin == "my-basin-1"
+
+    parent_by_name = {h[0]: h for h in parent._build_headers("GET", "/v1/streams")}
+    derived_by_name = {h[0]: h for h in derived._build_headers("GET", "/v1/streams")}
+    assert parent_by_name["authorization"] == ("authorization", "Bearer old-token")
+    assert derived_by_name["authorization"] == ("authorization", "Bearer new-token")
+    assert isinstance(derived_by_name["authorization"], NeverIndexedHeaderTuple)
+    assert parent_by_name["s2-basin"] == ("s2-basin", "my-basin-1")
+    assert derived_by_name["s2-basin"] == ("s2-basin", "my-basin-1")
+    assert derived_by_name["accept-encoding"] == ("accept-encoding", "zstd")
