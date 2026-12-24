@@ -17,6 +17,7 @@ from s2_sdk._exceptions import (
     ServerError,
     _current_read_only,
     current_operation,
+    format_error_for_log,
     normalize_exception,
 )
 from s2_sdk._types import AppendRetryPolicy, RetryEvent
@@ -101,7 +102,7 @@ class Retrier:
                         delay = max(delay, retry_after)
                     logger.debug(
                         "retrying request: error=%s backoff=%.3fs retries_remaining=%s",
-                        e,
+                        format_error_for_log(e),
                         delay,
                         "unbounded"
                         if max_retries is None
@@ -126,7 +127,7 @@ class Retrier:
                 else:
                     logger.debug(
                         "not retrying request: error=%s is_retryable=%s retries_exhausted=%s",
-                        e,
+                        format_error_for_log(e),
                         self.should_retry_on(e),
                         max_retries is not None and attempt >= max_retries,
                     )

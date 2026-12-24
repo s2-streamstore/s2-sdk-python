@@ -23,13 +23,11 @@ from s2_sdk._types import (
 _BASIN_NAME_REGEX = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 
-def validate_basin(name: str) -> None:
-    if (
-        isinstance(name, str)
-        and (8 <= len(name) <= 48)
-        and _BASIN_NAME_REGEX.fullmatch(name)
-    ):
-        return
+def validate_basin(name: str) -> str:
+    if isinstance(name, str):
+        plain = name if type(name) is str else str.__str__(name)
+        if (8 <= len(plain) <= 48) and _BASIN_NAME_REGEX.fullmatch(plain):
+            return plain
     raise ValidationError(f"Invalid basin name: {name}")
 
 
@@ -39,9 +37,11 @@ def validate_location(name: str) -> None:
     raise ValidationError(f"Invalid location name: {name}")
 
 
-def validate_stream(name: str) -> None:
-    if isinstance(name, str) and 1 <= len(name.encode()) <= 512 and "\0" not in name:
-        return
+def validate_stream(name: str) -> str:
+    if isinstance(name, str):
+        plain = name if type(name) is str else str.__str__(name)
+        if 1 <= len(plain.encode()) <= 512 and "\0" not in plain:
+            return plain
     raise ValidationError(f"Invalid stream name: {name!r}")
 
 

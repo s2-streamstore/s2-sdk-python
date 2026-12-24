@@ -461,7 +461,7 @@ class S2:
         Tip:
             Also available via subscript: ``s2["my-basin"]``.
         """
-        validate_basin(name)
+        name = validate_basin(name)
         if access_token is None:
             client = self._get_basin_client(name)
         else:
@@ -1292,7 +1292,7 @@ class S2Basin:
         Tip:
             Also available via subscript: ``s2["my-basin"]["my-stream"]``.
         """
-        validate_stream(name)
+        name = validate_stream(name)
         enc_header = (
             None if encryption_key is None else encryption_key_header(encryption_key)
         )

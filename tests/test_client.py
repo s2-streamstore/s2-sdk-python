@@ -1348,8 +1348,23 @@ async def test_streaming_response_next_chunk_returns_chunk_before_flushing_ack()
 def test_http_client_with_access_token_preserves_headers_and_pool():
     from hpack import NeverIndexedHeaderTuple
 
+    class _MutatingHeader(str):
+        calls: int
+
+        def __new__(cls, value: str) -> "_MutatingHeader":
+            obj = super().__new__(cls, value)
+            obj.calls = 0
+            return obj
+
+        def strip(self, chars: str | None = None) -> str:
+            self.calls += 1
+            return "redirected-basin" if self.calls > 1 else str.__str__(self)
+
     pool = MagicMock()
-    initial_headers = {"Authorization": "Bearer old-token", "s2-basin": "my-basin-1"}
+    initial_headers = {
+        "Authorization": "Bearer old-token",
+        "s2-basin": _MutatingHeader("my-basin-1"),
+    }
     parent = HttpClient(
         pool=pool,
         base_url="http://localhost:8080",
@@ -1376,3 +1391,36 @@ def test_http_client_with_access_token_preserves_headers_and_pool():
     assert parent_by_name["s2-basin"] == ("s2-basin", "my-basin-1")
     assert derived_by_name["s2-basin"] == ("s2-basin", "my-basin-1")
     assert derived_by_name["accept-encoding"] == ("accept-encoding", "zstd")
+
+
+def test_h2_connection_suppresses_hpack_secret_debug_logs_without_affecting_other_encoders(
+    caplog: pytest.LogCaptureFixture,
+):
+    import logging
+
+    import hpack
+    from hpack import NeverIndexedHeaderTuple
+
+    from s2_sdk._client import _H2Connection
+
+    caplog.set_level(logging.DEBUG)
+    conn = _H2Connection()
+    conn.initiate_connection()
+    conn.send_headers(
+        1,
+        [
+            (":method", "GET"),
+            (":path", "/v1/basins"),
+            (":scheme", "http"),
+            (":authority", "localhost:8080"),
+            NeverIndexedHeaderTuple("authorization", "Bearer top-secret-token"),
+            NeverIndexedHeaderTuple("s2-encryption-key", "top-secret-enc-key"),
+        ],
+        end_stream=True,
+    )
+    hpack_records = [r for r in caplog.records if r.name.startswith("hpack")]
+    assert hpack_records == []
+
+    # Unrelated HPACK encoders in the same process still log normally.
+    hpack.Encoder().encode([(":method", "GET"), ("x-other", "value")])
+    assert any(r.name == "hpack.hpack" for r in caplog.records)

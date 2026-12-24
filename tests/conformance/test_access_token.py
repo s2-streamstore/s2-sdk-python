@@ -417,6 +417,31 @@ async def test_inherits_encryption_key_stream_config_retry_timeout_endpoints_and
             req.respond(200, b"")
             await t_rekeyed
 
+            # Snapshot basin name even if passed as a str subclass with mutating strip() (C10/C14).
+            class _MutableBasin(str):
+                calls: int
+
+                def __new__(cls, initial: str) -> "_MutableBasin":
+                    obj = super().__new__(cls, initial)
+                    obj.calls = 0
+                    return obj
+
+                def strip(self, chars: str | None = None) -> str:
+                    self.calls += 1
+                    return "other-basin-9" if self.calls > 1 else str.__str__(self)
+
+            weird_basin = parent.basin(_MutableBasin(_BASIN)).with_access_token(
+                "basin-override-tok"
+            )
+            t_weird = asyncio.create_task(weird_basin.list_streams())
+            req = await server.next_request()
+            assert req.headers.get("authorization") == "Bearer basin-override-tok"
+            assert req.headers.get("s2-basin") == _BASIN
+            req.respond(
+                200, _EMPTY_STREAMS, headers={"content-type": "application/json"}
+            )
+            await t_weird
+
             # Retry configuration (max_attempts=3, basin_events) is inherited from parent handle.
             t_retry = asyncio.create_task(tok_stream.check_tail())
             for expected_attempt in ("1", "2"):
@@ -556,8 +581,14 @@ async def test_validation_is_eager_and_secrets_are_redacted(
             assert "base-secret-token" not in text
             assert b64_enc not in text
 
-    # Trigger debug retry logs on a derived handle and verify the token never appears.
+    # Trigger application-wide DEBUG logging across retries (unary, read session,
+    # append session) when a proxy echoes the token in an error body (L3/E2).
+    caplog.clear()
+    caplog.set_level(logging.DEBUG)
     retry_secret = "retry-log-secret-token-999"
+    echo_body = json.dumps(
+        {"code": "unavailable", "message": f"proxy echoed Bearer {retry_secret}"}
+    ).encode()
     async with MockServer() as server:
         ep = Endpoints.single(f"http://127.0.0.1:{server.port}")
         async with S2(
@@ -570,16 +601,68 @@ async def test_validation_is_eager_and_secrets_are_redacted(
             ),
         ) as parent:
             derived = parent.basin(_BASIN).stream("s").with_access_token(retry_secret)
-            task = asyncio.create_task(derived.check_tail())
-            req1 = await server.next_request()
-            req1.respond(503, b'{"code":"unavailable","message":"busy"}')
-            req2 = await server.next_request()
-            req2.respond(503, b'{"code":"unavailable","message":"still busy"}')
-            with pytest.raises(ServerError):
-                await task
 
-    assert retry_secret not in caplog.text
-    assert "initial-secret-token-000" not in caplog.text
+            # Unary retry & final error.
+            task = asyncio.create_task(derived.check_tail())
+            for _ in range(2):
+                req = await server.next_request()
+                req.respond(503, echo_body)
+            with pytest.raises(ServerError) as unary_err:
+                await task
+            assert retry_secret in unary_err.value.message
+
+            # Read session retry & final error.
+            rs = derived.read_session(start=SeqNum(0))
+            read_task = asyncio.create_task(anext(rs))
+            for _ in range(2):
+                req = await server.next_request()
+                req.respond(503, echo_body)
+            with pytest.raises(ServerError) as read_err:
+                await read_task
+            assert retry_secret in read_err.value.message
+
+            # Append session retry & final error.
+            ap = derived.append_session()
+            ticket = await ap.submit(AppendInput([AppendRecord(b"x")]))
+            for _ in range(2):
+                req = await server.next_request()
+                req.respond(503, echo_body)
+            with pytest.raises(ServerError) as append_err:
+                await ticket
+            assert retry_secret in append_err.value.message
+            with pytest.raises(ServerError):
+                await ap.close()
+
+    sdk_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name.startswith("s2_sdk")
+    )
+    hpack_logs = "\n".join(
+        r.getMessage() for r in caplog.records if r.name.startswith("hpack")
+    )
+    assert retry_secret not in sdk_logs
+    assert "initial-secret-token-000" not in sdk_logs
+    assert (
+        "retrying request: error=ServerError(status=503, code='unavailable')"
+        in sdk_logs
+    )
+    assert (
+        "retrying read session: error=ServerError(status=503, code='unavailable')"
+        in sdk_logs
+    )
+    assert (
+        "retrying append session: error=ServerError(status=503, code='unavailable')"
+        in sdk_logs
+    )
+    # Client-side HPACK encoding emits nothing; only MockServer's 6 response
+    # blocks are encoded in-process.
+    assert "Adding b':method'" not in hpack_logs
+    assert "Adding b'authorization'" not in hpack_logs
+    encoded_blocks = [
+        r
+        for r in caplog.records
+        if r.name == "hpack.hpack" and r.msg == "Encoded header block to %s"
+    ]
+    assert len(encoded_blocks) == 6
 
 
 @pytest.mark.rule("C14", "C12")
