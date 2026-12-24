@@ -13,6 +13,7 @@ import weakref
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from typing import Any, Final, NamedTuple, Never, Protocol, cast
@@ -33,6 +34,7 @@ from h2.events import (
     StreamReset,
     WindowUpdated,
 )
+from hpack import Encoder as _HpackEncoder
 from hpack import NeverIndexedHeaderTuple
 from hyperframe.frame import DataFrame
 
@@ -76,11 +78,37 @@ _NEVER_INDEXED_HEADERS = frozenset(
 )
 
 
+_SUPPRESS_HPACK_LOGS: ContextVar[bool] = ContextVar(
+    "s2_sdk_suppress_hpack_logs", default=False
+)
+
+
+def _allow_hpack_log(_record: logging.LogRecord) -> bool:
+    return not _SUPPRESS_HPACK_LOGS.get()
+
+
+class _RedactingHpackEncoder(_HpackEncoder):
+    """HPACK encoder that suppresses hpack debug header-block logs (L3)."""
+
+    def encode(self, headers: Any, huffman: bool = True) -> bytes:
+        token = _SUPPRESS_HPACK_LOGS.set(True)
+        try:
+            return super().encode(headers, huffman=huffman)
+        finally:
+            _SUPPRESS_HPACK_LOGS.reset(token)
+
+
 class _H2Connection(h2.connection.H2Connection):
     # Upstream defaults to 65,536 (~6.8 MiB/conn for long-lived unary pools).
     # 1,024 still absorbs late frames on recently-closed streams while keeping
     # steady-state memory bounded to ~100 KiB per connection.
     MAX_CLOSED_STREAMS = _MAX_CLOSED_STREAMS
+
+    def __init__(self, config: h2.config.H2Configuration | None = None) -> None:
+        super().__init__(config=config)
+        for name in ("hpack.hpack", "hpack.table"):
+            logging.getLogger(name).addFilter(_allow_hpack_log)
+        self.encoder = _RedactingHpackEncoder()
 
     def _receive_frame(self, frame: Any) -> list[h2.events.Event]:
         # Base H2Connection._receive_frame evaluates repr(frame) eagerly for
@@ -99,8 +127,8 @@ class _H2Connection(h2.connection.H2Connection):
 
 
 def _normalize_header(name: str, value: str) -> tuple[str, str]:
-    k = name.lower()
-    v = value.strip(" \t")
+    k = (name if type(name) is str else str.__str__(name)).lower()
+    v = (value if type(value) is str else str.__str__(value)).strip(" \t")
     if k in _NEVER_INDEXED_HEADERS:
         return cast(tuple[str, str], NeverIndexedHeaderTuple(k, v))
     return (k, v)
@@ -212,7 +240,6 @@ class HttpClient:
             host if origin.port == default_port else f"{host}:{origin.port}"
         )
         self._origin_key = f"{self._scheme}://{self._authority}"
-        self._headers = headers
         self._compression = compression
         static_headers: list[tuple[str, str]] = [
             (":scheme", self._scheme),
@@ -220,10 +247,25 @@ class HttpClient:
             ("user-agent", _USER_AGENT),
             ("accept-encoding", _COMPRESSION_ENCODING[self._compression]),
         ]
+        normalized_headers: dict[str, str] | None = None
         if headers:
+            normalized_headers = {}
             for k, v in headers.items():
-                static_headers.append(_normalize_header(k, v))
+                normalized = _normalize_header(k, v)
+                static_headers.append(normalized)
+                normalized_headers[normalized[0]] = normalized[1]
+        self._headers = normalized_headers
         self._static_headers = tuple(static_headers)
+
+    def _with_access_token(self, access_token: str) -> HttpClient:
+        auth_header = _normalize_header("authorization", f"Bearer {access_token}")
+        client = copy.copy(self)
+        client._headers = {**(self._headers or {}), "authorization": auth_header[1]}
+        client._static_headers = (
+            *(h for h in self._static_headers if h[0] != "authorization"),
+            auth_header,
+        )
+        return client
 
     async def unary_request(
         self,

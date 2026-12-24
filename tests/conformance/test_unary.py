@@ -669,7 +669,7 @@ async def test_endpoints_single_routes_both_and_rejects_placeholder() -> None:
             await tail
 
 
-@pytest.mark.rule("C13", "C12", "C2", "C4", "T11")
+@pytest.mark.rule("C13", "C14", "C12", "C2", "C4", "T11")
 async def test_derived_handles_share_pool_inherit_settings_and_validate_eagerly() -> (
     None
 ):

@@ -1343,3 +1343,84 @@ async def test_streaming_response_next_chunk_returns_chunk_before_flushing_ack()
     with pytest.raises(ConnectionLostError, match="broken pipe"):
         await resp._next_chunk()
     ack.assert_awaited_once_with(first_flow)
+
+
+def test_http_client_with_access_token_preserves_headers_and_pool():
+    from hpack import NeverIndexedHeaderTuple
+
+    class _MutatingHeader(str):
+        calls = 0
+
+        def strip(self, chars: str | None = None) -> str:
+            self.calls += 1
+            return "redirected-basin" if self.calls > 1 else str.__str__(self)
+
+    pool = MagicMock()
+    initial_headers = {
+        "Authorization": "Bearer old-token",
+        "s2-basin": _MutatingHeader("my-basin-1"),
+    }
+    parent = HttpClient(
+        pool=pool,
+        base_url="http://localhost:8080",
+        request_timeout=12.5,
+        headers=initial_headers,
+        compression=Compression.ZSTD,
+        basin="my-basin-1",
+    )
+    initial_headers["s2-basin"] = "mutated"
+
+    derived = parent._with_access_token("new-token")
+    assert derived._pool is pool
+    assert (
+        derived._base_url,
+        derived._request_timeout,
+        derived._compression,
+        derived._basin,
+    ) == (
+        "http://localhost:8080",
+        12.5,
+        Compression.ZSTD,
+        "my-basin-1",
+    )
+    parent_by_name = {h[0]: h for h in parent._build_headers("GET", "/v1/streams")}
+    derived_by_name = {h[0]: h for h in derived._build_headers("GET", "/v1/streams")}
+    assert parent_by_name["authorization"] == ("authorization", "Bearer old-token")
+    assert derived_by_name["authorization"] == ("authorization", "Bearer new-token")
+    assert isinstance(derived_by_name["authorization"], NeverIndexedHeaderTuple)
+    assert parent_by_name["s2-basin"] == ("s2-basin", "my-basin-1")
+    assert derived_by_name["s2-basin"] == ("s2-basin", "my-basin-1")
+    assert derived_by_name["accept-encoding"] == ("accept-encoding", "zstd")
+
+
+def test_h2_connection_suppresses_hpack_secret_debug_logs_without_affecting_other_encoders(
+    caplog: pytest.LogCaptureFixture,
+):
+    import logging
+
+    import hpack
+    from hpack import NeverIndexedHeaderTuple
+
+    from s2_sdk._client import _H2Connection
+
+    caplog.set_level(logging.DEBUG)
+    conn = _H2Connection()
+    conn.initiate_connection()
+    conn.send_headers(
+        1,
+        [
+            (":method", "GET"),
+            (":path", "/v1/basins"),
+            (":scheme", "http"),
+            (":authority", "localhost:8080"),
+            NeverIndexedHeaderTuple("authorization", "Bearer top-secret-token"),
+            NeverIndexedHeaderTuple("s2-encryption-key", "top-secret-enc-key"),
+        ],
+        end_stream=True,
+    )
+    hpack_records = [r for r in caplog.records if r.name.startswith("hpack")]
+    assert hpack_records == []
+
+    # Unrelated HPACK encoders in the same process still log normally.
+    hpack.Encoder().encode([(":method", "GET"), ("x-other", "value")])
+    assert any(r.name == "hpack.hpack" for r in caplog.records)

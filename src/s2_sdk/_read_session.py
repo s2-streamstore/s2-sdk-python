@@ -23,6 +23,7 @@ from s2_sdk._exceptions import (
     ServerError,
     SessionClosedError,
     TimeoutError,
+    format_error_for_log,
     normalize_exception,
 )
 from s2_sdk._mappers import read_batch_from_proto, read_params
@@ -764,7 +765,9 @@ class _ReadSessionBase(Generic[_T]):
         if not error.is_retryable or not (
             planned or self._unbounded or self._retries < self._retry._max_retries()
         ):
-            logger.debug("not retrying read session: error=%s", error)
+            logger.debug(
+                "not retrying read session: error=%s", format_error_for_log(error)
+            )
             self._settle(_State.FAILED, error)
             return
         if planned:
@@ -778,7 +781,11 @@ class _ReadSessionBase(Generic[_T]):
         retry_after = getattr(error, "_retry_after", None)
         if retry_after is not None:
             backoff = max(backoff, retry_after)
-        logger.debug("retrying read session: error=%s backoff=%.3fs", error, backoff)
+        logger.debug(
+            "retrying read session: error=%s backoff=%.3fs",
+            format_error_for_log(error),
+            backoff,
+        )
         if self._retry.on_retry is not None:
             notify_retry(
                 self._retry.on_retry,

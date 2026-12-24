@@ -21,6 +21,7 @@ from s2_sdk._exceptions import (
     SessionClosedError,
     TimeoutError,
     fallible,
+    format_error_for_log,
     normalize_exception,
     set_and_retrieve_future_exception,
 )
@@ -528,7 +529,10 @@ class AppendSession:
         ):
             # Nothing was in flight on a request that had been working, so
             # there is nothing to fail: the next batch opens a new request.
-            logger.debug("append session request ended while idle: error=%s", error)
+            logger.debug(
+                "append session request ended while idle: error=%s",
+                format_error_for_log(error),
+            )
             return True
 
         if sent == 0 and isinstance(error, ConnectionLostError):
@@ -551,7 +555,9 @@ class AppendSession:
             and safe
             and (planned or self._retries < self._retry._max_retries())
         ):
-            logger.debug("not retrying append session: error=%s", error)
+            logger.debug(
+                "not retrying append session: error=%s", format_error_for_log(error)
+            )
             self._fail(error)
             return False
         if planned:
@@ -567,7 +573,7 @@ class AppendSession:
             backoff = max(backoff, retry_after)
         logger.debug(
             "retrying append session: error=%s backoff=%.3fs retries_remaining=%d",
-            error,
+            format_error_for_log(error),
             backoff,
             self._retry._max_retries() - self._retries - 1,
         )

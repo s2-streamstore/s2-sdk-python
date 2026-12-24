@@ -23,13 +23,20 @@ from s2_sdk._types import (
 _BASIN_NAME_REGEX = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
 
 
-def validate_basin(name: str) -> None:
+def _plain_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return value if type(value) is str else str.__str__(value)
+
+
+def validate_basin(name: str) -> str:
+    plain = _plain_str(name)
     if (
-        isinstance(name, str)
-        and (8 <= len(name) <= 48)
-        and _BASIN_NAME_REGEX.fullmatch(name)
+        plain is not None
+        and (8 <= len(plain) <= 48)
+        and _BASIN_NAME_REGEX.fullmatch(plain)
     ):
-        return
+        return plain
     raise ValidationError(f"Invalid basin name: {name}")
 
 
@@ -39,9 +46,10 @@ def validate_location(name: str) -> None:
     raise ValidationError(f"Invalid location name: {name}")
 
 
-def validate_stream(name: str) -> None:
-    if isinstance(name, str) and 1 <= len(name.encode()) <= 512 and "\0" not in name:
-        return
+def validate_stream(name: str) -> str:
+    plain = _plain_str(name)
+    if plain is not None and 1 <= len(plain.encode()) <= 512 and "\0" not in plain:
+        return plain
     raise ValidationError(f"Invalid stream name: {name!r}")
 
 
@@ -50,10 +58,11 @@ _ACCESS_TOKEN_REGEX = re.compile(
 )
 
 
-def validate_access_token(token: str) -> None:
-    """The token must be usable as an HTTP header value."""
-    if isinstance(token, str) and _ACCESS_TOKEN_REGEX.fullmatch(token):
-        return
+def validate_access_token(token: str) -> str:
+    """Validate and snapshot an access token for use in an HTTP header."""
+    plain = _plain_str(token)
+    if plain is not None and _ACCESS_TOKEN_REGEX.fullmatch(plain):
+        return plain
     # The token itself is a secret, so it is not echoed.
     raise ValidationError(
         "Access token must be non-empty and contain only characters valid in an "

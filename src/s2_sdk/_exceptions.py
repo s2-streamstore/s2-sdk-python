@@ -47,6 +47,23 @@ def retrieve_task_exception_if_present(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
+def format_error_for_log(error: BaseException) -> str:
+    """Format an error for debug logs without verbatim server/proxy text (L3)."""
+    if isinstance(error, ServerError):
+        if error._code_info() is not None:
+            return f"{type(error).__name__}(status={error.status}, code={error.code!r})"
+        return f"{type(error).__name__}(status={error.status})"
+    if isinstance(error, IndefiniteAppendError):
+        return (
+            f"IndefiniteAppendError({format_error_for_log(error.final_attempt_error)})"
+        )
+    if isinstance(error, SessionClosedError):
+        if error.failure is not None:
+            return f"SessionClosedError({format_error_for_log(error.failure)})"
+        return "SessionClosedError"
+    return type(error).__name__
+
+
 class S2Error(Exception):
     """Base class of every error raised by the SDK."""
 
