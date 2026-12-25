@@ -34,7 +34,8 @@ jobs:
   build:
     name: Build package
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    # Still publish if release-please tagged the release, then failed updating the next PR.
+    if: ${{ !cancelled() && needs.release-please.outputs.release_created == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -64,6 +65,7 @@ jobs:
   pypi-publish:
     name: Publish to PyPI
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     environment: secure
     permissions:
