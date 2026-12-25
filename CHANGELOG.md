@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.16.0...v0.17.0) (2026-12-25)
+
+
+### Features
+
+* add access token overrides on basin and stream handles (C14) ([#188](https://github.com/s2-streamstore/s2-sdk-python/issues/188)) ([c592115](https://github.com/s2-streamstore/s2-sdk-python/commit/c592115360be32cd83d12ab83ccc764042de07e1))
+
 ## [0.16.0](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.15.1...v0.16.0) (2026-12-23)
 
 
