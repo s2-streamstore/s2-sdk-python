@@ -2,16 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from itertools import islice
-from typing import TYPE_CHECKING, NamedTuple, Self
+from typing import TYPE_CHECKING, Literal, NamedTuple, Self
 
 from google.protobuf.message import DecodeError
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
-from s2_sdk._client import HttpClient, StreamingResponse
+from s2_sdk._client import _STOP_BODY, HttpClient, StreamingResponse, _BodyChunk
 from s2_sdk._exceptions import (
     AbortedError,
     ConnectionLostError,
@@ -42,6 +43,7 @@ from s2_sdk._s2s._protocol import (
     frame_message,
     maybe_compress,
 )
+from s2_sdk._timing import AppendTimer, notify_callback
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
@@ -49,6 +51,7 @@ from s2_sdk._types import (
     AppendInput,
     AppendRetryPolicy,
     AppendSessionState,
+    AppendTimingEvent,
     Compression,
     Retry,
     _AppendStatus,
@@ -91,6 +94,7 @@ class _Batch:
         "metered_bytes",
         "num_records",
         "on_settle",
+        "timing",
     )
 
     def __init__(
@@ -100,12 +104,14 @@ class _Batch:
         metered_bytes: int,
         match_seq_num: int | None,
         on_settle: Callable[[AppendAck | S2Error], None] | None,
+        timing: AppendTimer | None = None,
     ) -> None:
         self.encoded = encoded
         self.num_records = num_records
         self.metered_bytes = metered_bytes
         self.match_seq_num = match_seq_num
         self.on_settle = on_settle
+        self.timing = timing
         self.fut: asyncio.Future[AppendAck] = asyncio.get_running_loop().create_future()
         # Sent during an attempt that ended with an indefinite error.
         self.maybe_appended = False
@@ -155,6 +161,7 @@ class AppendSession:
     __slots__ = (
         "__weakref__",
         "_attempt",
+        "_basin",
         "_capacity_used",
         "_client",
         "_compression",
@@ -166,6 +173,7 @@ class AppendSession:
         "_max_unacked_bytes",
         "_name",
         "_oldest_since",
+        "_on_append",
         "_owner",
         "_pending",
         "_read_deadline",
@@ -175,6 +183,7 @@ class AppendSession:
         "_retry",
         "_send_wake",
         "_sent",
+        "_settling",
         "_state",
         "_stream_config",
         "_stream_name",
@@ -191,15 +200,19 @@ class AppendSession:
         max_unacked_bytes: int,
         encryption_key: str | None = None,
         stream_config: str | None = None,
+        on_append: Callable[[AppendTimingEvent], object] | None = None,
     ) -> None:
+        assert client._basin is not None
         self._client = client
+        self._basin: str = client._basin
         self._stream_name = stream_name
         self._retry = retry
         self._compression = compression
         self._encryption_key = encryption_key
         self._stream_config = stream_config
+        self._on_append = on_append
         self._max_unacked_bytes = max_unacked_bytes
-        self._name = "AppendSession"
+        self._name: Literal["AppendSession", "Producer"] = "AppendSession"
         self._owner: Producer | None = None
 
         self._state = _State()
@@ -209,6 +222,8 @@ class AppendSession:
         # `_sent` of them were handed to the current attempt's request.
         self._pending: deque[_Batch] = deque()
         self._sent = 0
+        # Batch whose ack is committed and currently running on_append / settling.
+        self._settling: _Batch | None = None
         # Includes capacity granted to waiters whose submit() hasn't resumed.
         # A reservation only appears in state() once the work is accepted.
         self._capacity_used = 0
@@ -253,13 +268,20 @@ class AppendSession:
             SessionClosedError: The session is closing or closed. Nothing was
                 accepted.
         """
+        has_timing = self._on_append is not None
+        submitted_at = time.perf_counter() if has_timing else 0.0
         self._check_open()
         nbytes = validate_append_input_and_meter(inp)
         encoded = _encode_input(inp, self._compression)
         num_records = len(inp.records)
         match_seq_num = inp.match_seq_num
-        await self._reserve(nbytes)
-        batch = self._accept(encoded, num_records, nbytes, match_seq_num)
+        if self._reserve_now(nbytes):
+            accepted_at = submitted_at
+        else:
+            await self._reserve(nbytes)
+            accepted_at = time.perf_counter() if has_timing else 0.0
+        timing = AppendTimer(submitted_at, accepted_at) if has_timing else None
+        batch = self._accept(encoded, num_records, nbytes, match_seq_num, timing=timing)
         return BatchSubmitTicket(batch.fut)
 
     @fallible
@@ -278,6 +300,17 @@ class AppendSession:
             await asyncio.wait((fut,))
             if fut.exception() is None:
                 return
+        elif self._settling is not None:
+            # Capture loss state at the flush cut point so work submitted and
+            # aborted during on_append cannot fail an earlier covered flush.
+            lost_before = self._lost
+            failure_before = self._state.failure
+            fut = self._settling.fut
+            await asyncio.wait((fut,))
+            if fut.exception() is None and not lost_before:
+                return
+            if lost_before and failure_before is not None:
+                raise failure_before
         if self._lost and self._state.failure is not None:
             raise self._state.failure
 
@@ -435,9 +468,10 @@ class AppendSession:
         nbytes: int,
         match_seq_num: int | None,
         on_settle: Callable[[AppendAck | S2Error], None] | None = None,
+        timing: AppendTimer | None = None,
     ) -> _Batch:
         """Queue a batch whose capacity is already reserved."""
-        batch = _Batch(encoded, num_records, nbytes, match_seq_num, on_settle)
+        batch = _Batch(encoded, num_records, nbytes, match_seq_num, on_settle, timing)
         self._pending.append(batch)
         # Only for a producer: its batches are small, and a session caller
         # that queues several batches before one is sent gets fewer writes.
@@ -487,7 +521,8 @@ class AppendSession:
                 outcome = SessionClosedError(f"{self._name} is closed", failure)
             batch.settle(outcome)
         self._fail_waiters()
-        self._done.set()
+        if self._settling is None:
+            self._done.set()
         driver = self._driver
         if driver is not None and asyncio.current_task() not in (
             driver,
@@ -625,27 +660,34 @@ class AppendSession:
                 decoder = MessageDecoder(self._compression)
 
                 async def read_acks() -> None:
-                    while True:
-                        chunk = await response._next_chunk()
-                        if chunk is None:
-                            if decoder.has_partial:
+                    try:
+                        while True:
+                            chunk = await response._next_chunk()
+                            if chunk is None:
+                                if decoder.has_partial:
+                                    raise ConnectionLostError(
+                                        "Session ended inside a message"
+                                    )
                                 raise ConnectionLostError(
-                                    "Session ended inside a message"
+                                    "Append session response ended"
                                 )
-                            raise ConnectionLostError("Append session response ended")
-                        decoder.feed(chunk)
-                        while (message := decoder.next()) is not None:
-                            self._handle_ack(message, attempt, response)
-                            if self._state.ended or (
-                                attempt.advised and self._sent == 0
-                            ):
-                                return
-                            if not self._pending:
-                                # The idle deadline can be sooner than the timer set
-                                # for the ack deadline.
-                                self._wake_reader(
-                                    max(self._idle_since, started) + _IDLE_TIMEOUT
-                                )
+                            decoder.feed(chunk)
+                            while (message := decoder.next()) is not None:
+                                self._handle_ack(message, attempt, response)
+                                if self._state.ended or (
+                                    attempt.advised and self._sent == 0
+                                ):
+                                    return
+                                if not self._pending:
+                                    # The idle deadline can be sooner than the timer set
+                                    # for the ack deadline.
+                                    self._wake_reader(
+                                        max(self._idle_since, started) + _IDLE_TIMEOUT
+                                    )
+                    finally:
+                        attempt.ended = True
+                        self._send_wake.set()
+                        response._wake_sender()
 
                 def deadline() -> float:
                     if self._pending:
@@ -706,6 +748,7 @@ class AppendSession:
         ack = validated_append_ack(
             proto, batch.num_records, batch.match_seq_num, state.last_ack
         )
+        acked_at = time.perf_counter() if self._on_append is not None else 0.0
 
         self._pending.popleft()
         self._sent -= 1
@@ -722,7 +765,6 @@ class AppendSession:
         )
         self._retries = 0
         attempt.progress = True
-        self._oldest_since = self._idle_since = asyncio.get_running_loop().time()
         self._capacity_used -= batch.metered_bytes
         if message.reconnect_advised:
             if not attempt.retired:
@@ -734,22 +776,66 @@ class AppendSession:
             ):
                 attempt.advised = True
                 self._send_wake.set()
-        batch.settle(ack)
-        if final_ack:
-            self._close(None)
-        else:
-            self._grant()
+                response._wake_sender()
+        self._settling = batch
+        try:
+            if self._on_append is not None:
+                assert batch.timing is not None
+                event = batch.timing.build_event(
+                    operation=self._name,
+                    basin=self._basin,
+                    stream=self._stream_name,
+                    ack=ack._copy(),
+                    metered_bytes=batch.metered_bytes,
+                    num_records=batch.num_records,
+                    acked_at=acked_at,
+                )
+                notify_callback("on_append", self._on_append, event)
+        finally:
+            # Refresh after inline on_append returns so a slow observer cannot
+            # trigger a spurious T7c ack timeout on the next pipelined batch.
+            self._oldest_since = self._idle_since = asyncio.get_running_loop().time()
+            batch.settle(ack)
+            self._settling = None
+            if final_ack:
+                self._close(None)
+            elif self._state.ended:
+                self._done.set()
+            else:
+                self._grant()
 
-    async def _body(self, attempt: _Attempt) -> AsyncGenerator[bytes]:
+    async def _body(self, attempt: _Attempt) -> AsyncGenerator[_BodyChunk | object]:
         """The request body: every pending batch, oldest first, as it arrives."""
+
+        def can_continue() -> bool:
+            return not (attempt.ended or self._state.ended)
+
+        def can_send() -> bool:
+            return not attempt.advised and can_continue()
+
         while True:
-            while not (attempt.advised or attempt.ended) and self._sent < len(
-                self._pending
-            ):
+            while can_send() and self._sent < len(self._pending):
                 batch = self._pending[self._sent]
-                self._sent += 1
-                yield batch.encoded
-            if attempt.advised or attempt.ended:
+                timing = batch.timing
+
+                def on_first_data(
+                    ts: float, _timing: AppendTimer | None = timing
+                ) -> None:
+                    self._sent += 1
+                    if _timing is not None:
+                        _timing.record_send(ts)
+
+                yield _BodyChunk(
+                    batch.encoded,
+                    can_send=can_send,
+                    can_continue=can_continue,
+                    capture_send_time=timing is not None,
+                    on_first_data=on_first_data,
+                )
+            if not can_continue():
+                yield _STOP_BODY
+                return
+            if not can_send():
                 return
             self._send_wake.clear()
             await self._send_wake.wait()

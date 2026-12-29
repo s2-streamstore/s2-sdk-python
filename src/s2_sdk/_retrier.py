@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import math
 import random
@@ -20,6 +19,7 @@ from s2_sdk._exceptions import (
     format_error_for_log,
     normalize_exception,
 )
+from s2_sdk._timing import notify_callback
 from s2_sdk._types import AppendRetryPolicy, RetryEvent
 
 if TYPE_CHECKING:
@@ -184,14 +184,7 @@ def notify_retry(
         basin=scope[0],
         stream=scope[1],
     )
-    try:
-        result = on_retry(event)
-    except Exception:
-        logger.debug("on_retry raised", exc_info=True)
-        return
-    if inspect.iscoroutine(result):
-        result.close()
-        logger.debug("on_retry returned a coroutine, which was not awaited")
+    notify_callback("on_retry", on_retry, event)
 
 
 def compute_backoff(

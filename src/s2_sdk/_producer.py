@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Callable
 from typing import Self
 
 import s2_sdk._generated.s2.v1.s2_pb2 as pb
@@ -15,11 +17,13 @@ from s2_sdk._exceptions import (
     fallible_local,
     set_and_retrieve_future_exception,
 )
+from s2_sdk._timing import AppendTimer
 from s2_sdk._types import (
     _U64_MAX,
     MIN_RECORD_BYTES,
     AppendAck,
     AppendRecord,
+    AppendTimingEvent,
     Batching,
     Compression,
     ProducerState,
@@ -51,6 +55,7 @@ class Producer:
         "_lingering",
         "_lingering_bytes",
         "_lingering_futs",
+        "_lingering_timings",
         "_match_seq_num",
         "_session",
     )
@@ -67,6 +72,7 @@ class Producer:
         batching: Batching,
         encryption_key: str | None = None,
         stream_config: str | None = None,
+        on_append: Callable[[AppendTimingEvent], object] | None = None,
     ) -> None:
         self._session = AppendSession(
             client=client,
@@ -76,6 +82,7 @@ class Producer:
             max_unacked_bytes=max_unacked_bytes,
             encryption_key=encryption_key,
             stream_config=stream_config,
+            on_append=on_append,
         )
         self._session._name = "Producer"
         self._session._owner = self
@@ -88,6 +95,7 @@ class Producer:
         # The partial batch: accepted records not yet submitted to the session.
         self._lingering: list[pb.AppendRecord] = []
         self._lingering_futs: list[asyncio.Future[RecordAck]] = []
+        self._lingering_timings: list[tuple[float, float]] = []
         self._lingering_bytes = 0
         self._linger_handle: asyncio.TimerHandle | None = None
 
@@ -119,12 +127,17 @@ class Producer:
                 accepted.
         """
         session = self._session
+        has_timing = session._on_append is not None
+        submitted_at = time.perf_counter() if has_timing else 0.0
         session._check_open()
         nbytes = validate_record(record, self._batching.max_batch_bytes)
         encoded = _snapshot_as_proto(record)
         # Most records need no wait, and a coroutine for each one is costly.
-        if not session._reserve_now(nbytes):
+        if session._reserve_now(nbytes):
+            accepted_at = submitted_at
+        else:
             await session._reserve(nbytes)
+            accepted_at = time.perf_counter() if has_timing else 0.0
 
         if (
             self._match_seq_num is not None
@@ -143,6 +156,8 @@ class Producer:
         fut: asyncio.Future[RecordAck] = loop.create_future()
         self._lingering.append(encoded)
         self._lingering_futs.append(fut)
+        if has_timing:
+            self._lingering_timings.append((submitted_at, accepted_at))
         self._lingering_bytes += nbytes
         session._record_acceptance(nbytes)
         if (
@@ -211,9 +226,22 @@ class Producer:
 
     def _take_lingering(
         self,
-    ) -> tuple[list[pb.AppendRecord], list[asyncio.Future[RecordAck]], int]:
-        taken = self._lingering, self._lingering_futs, self._lingering_bytes
-        self._lingering, self._lingering_futs, self._lingering_bytes = [], [], 0
+    ) -> tuple[
+        list[pb.AppendRecord],
+        list[asyncio.Future[RecordAck]],
+        list[tuple[float, float]],
+        int,
+    ]:
+        taken = (
+            self._lingering,
+            self._lingering_futs,
+            self._lingering_timings,
+            self._lingering_bytes,
+        )
+        self._lingering = []
+        self._lingering_futs = []
+        self._lingering_timings = []
+        self._lingering_bytes = 0
         if self._linger_handle is not None:
             self._linger_handle.cancel()
             self._linger_handle = None
@@ -224,7 +252,12 @@ class Producer:
         capacity."""
         if not self._lingering:
             return
-        records, futs, nbytes = self._take_lingering()
+        records, futs, record_timings, nbytes = self._take_lingering()
+        timing: AppendTimer | None = None
+        if self._session._on_append is not None:
+            # Capture before encoding/compression so those count as pre-send delay.
+            batch_submitted_at = time.perf_counter()
+            timing = AppendTimer(batch_submitted_at, batch_submitted_at, record_timings)
         match_seq_num = self._match_seq_num
         if match_seq_num is not None:
             self._match_seq_num = match_seq_num + len(records)
@@ -253,11 +286,12 @@ class Producer:
             nbytes,
             match_seq_num,
             settle,
+            timing,
         )
 
     def _session_closed(self, failure: S2Error | None) -> bool:
         """The session closed. Returns whether lingering records were dropped."""
-        _, futs, _ = self._take_lingering()
+        _, futs, _, _ = self._take_lingering()
         for fut in futs:
             err = SessionClosedError("Producer is closed", failure)
             if failure is None:
