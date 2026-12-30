@@ -17,6 +17,13 @@ from s2_sdk._types import (
 logger = logging.getLogger(__name__)
 
 
+def _log_observer_debug(msg: str, *args: object) -> None:
+    try:
+        logger.debug(msg, *args)
+    except (Exception, asyncio.CancelledError):
+        pass
+
+
 def notify_callback(
     name: str,
     callback: Callable[[Any], object],
@@ -27,9 +34,9 @@ def notify_callback(
         result = callback(event)
         if type(result) is types.CoroutineType:
             result.close()
-            logger.debug("%s returned a coroutine, which was not awaited", name)
+            _log_observer_debug("%s returned a coroutine, which was not awaited", name)
     except (Exception, asyncio.CancelledError) as e:
-        logger.debug("%s raised %s", name, type(e).__name__)
+        _log_observer_debug("%s raised %s", name, type(e).__name__)
 
 
 class AppendTimer:

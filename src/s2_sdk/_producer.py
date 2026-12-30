@@ -95,7 +95,9 @@ class Producer:
         # The partial batch: accepted records not yet submitted to the session.
         self._lingering: list[pb.AppendRecord] = []
         self._lingering_futs: list[asyncio.Future[RecordAck]] = []
-        self._lingering_timings: list[tuple[float, float]] = []
+        self._lingering_timings: list[tuple[float, float]] | None = (
+            [] if on_append is not None else None
+        )
         self._lingering_bytes = 0
         self._linger_handle: asyncio.TimerHandle | None = None
 
@@ -156,7 +158,7 @@ class Producer:
         fut: asyncio.Future[RecordAck] = loop.create_future()
         self._lingering.append(encoded)
         self._lingering_futs.append(fut)
-        if has_timing:
+        if self._lingering_timings is not None:
             self._lingering_timings.append((submitted_at, accepted_at))
         self._lingering_bytes += nbytes
         session._record_acceptance(nbytes)
@@ -229,7 +231,7 @@ class Producer:
     ) -> tuple[
         list[pb.AppendRecord],
         list[asyncio.Future[RecordAck]],
-        list[tuple[float, float]],
+        list[tuple[float, float]] | None,
         int,
     ]:
         taken = (
@@ -240,7 +242,8 @@ class Producer:
         )
         self._lingering = []
         self._lingering_futs = []
-        self._lingering_timings = []
+        if self._lingering_timings is not None:
+            self._lingering_timings = []
         self._lingering_bytes = 0
         if self._linger_handle is not None:
             self._linger_handle.cancel()

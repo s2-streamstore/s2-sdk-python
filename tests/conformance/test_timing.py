@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import logging
 import time
 import warnings
 import weakref
@@ -339,10 +340,12 @@ async def test_disabled_or_suppressed_timing_reads_no_clock(
 
             # Producer
             async with stream.producer(batching=Batching(linger=timedelta(0))) as prod:
+                assert prod._lingering_timings is None
                 pticket = await prod.submit(AppendRecord(b"c"))
                 req = await server.next_request()
                 req.respond(200)
                 await req.inputs.get()
+                assert prod._lingering_timings is None
                 req.send_ack(_ack_step(0, 1))
                 await pticket
 
@@ -746,6 +749,57 @@ async def test_append_session_zero_window_advice_response_end_partial_frame_and_
                 await t3
 
     assert [e.send_attempts for e in events] == [1, 1, 1]
+
+    # 1c. T6a last-in-flight advised ack: when the advised ack is the ONLY in-flight
+    #     batch and the peer leaves its response open, the client must still half-close
+    #     (END_STREAM) before resetting; when the peer already sent END_STREAM, skip it.
+    for with_timing in (True, False):
+        advised_events: list[AppendTimingEvent] = []
+        async with MockServer() as server:
+            async with _client(
+                server,
+                timing=Timing(on_append=advised_events.append) if with_timing else None,
+            ) as client:
+                stream = client.basin(_BASIN).stream(_STREAM)
+                async with stream.append_session() as session:
+                    t1 = await session.submit(AppendInput([AppendRecord(b"only-1")]))
+                    req1 = await server.next_request()
+                    req1.respond(200)
+                    await asyncio.wait_for(req1.inputs.get(), 5.0)
+                    # Peer leaves response open -> client half-closes on advised ack.
+                    req1.send_ack(_ack_step(0, 1, reconnect_advised=True))
+                    await t1
+                    await asyncio.wait_for(req1.closed.wait(), 5.0)
+                    assert req1._client_ended is True
+
+                    t2 = await session.submit(AppendInput([AppendRecord(b"only-2")]))
+                    req2 = await server.next_request()
+                    req2.respond(200)
+                    await asyncio.wait_for(req2.inputs.get(), 5.0)
+                    req2.send_ack(_ack_step(1, 1))
+                    await t2
+        if with_timing:
+            assert [e.send_attempts for e in advised_events] == [1, 1]
+
+    # Peer sends advised ack + END_STREAM together -> client skips half-close.
+    async with MockServer() as server:
+        async with _client(server) as client:
+            stream = client.basin(_BASIN).stream(_STREAM)
+            async with stream.append_session() as session:
+                t1 = await session.submit(AppendInput([AppendRecord(b"peer-eof")]))
+                req1 = await server.next_request()
+                req1.respond(200)
+                await asyncio.wait_for(req1.inputs.get(), 5.0)
+                ack_msg = Message(
+                    _ack_bytes(0, 1),
+                    terminal=False,
+                    compression=Compression.NONE,
+                    reconnect_advised=True,
+                )
+                req1.send(frame_message(ack_msg), end=True)
+                await t1
+                await asyncio.wait_for(req1.closed.wait(), 5.0)
+                assert req1._client_ended is False
 
     # 2. Batch 2 partially written when batch 1 ack carries reconnect_advised:
     #    batch 2 finishes on attempt 1 (send_attempts == 1), batch 3 goes to attempt 2.
@@ -1579,58 +1633,73 @@ async def test_observer_isolation_exception_cancelled_error_coroutine_and_dead_p
         make_dead_proxy,
     ]
 
-    async with MockServer() as server:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", RuntimeWarning)
-            for fn in behaviors:
-                async with _client(
-                    server,
-                    retry=Retry(
-                        max_attempts=2,
-                        min_base_delay=timedelta(0),
-                        max_base_delay=timedelta(0),
-                        on_retry=fn,
-                    ),
-                    timing=Timing(on_append=fn, on_read=fn),
-                ) as client:
-                    stream = client.basin(_BASIN).stream(_STREAM)
+    class _ExplodingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            raise RuntimeError("logging handler boom")
 
-                    # Unary append (triggers on_retry + on_append)
-                    t_app = asyncio.create_task(
-                        stream.append(AppendInput([AppendRecord(b"x")]))
-                    )
-                    (await server.next_request()).respond(503, _BUSY_503)
-                    (await server.next_request()).respond(200, _ack_bytes(0, 1))
-                    assert (await t_app).start.seq_num == 0
+    timing_logger = logging.getLogger("s2_sdk._timing")
+    prev_level = timing_logger.level
+    exploding_handler = _ExplodingHandler()
+    timing_logger.addHandler(exploding_handler)
+    timing_logger.setLevel(logging.DEBUG)
+    try:
+        async with MockServer() as server:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                for fn in behaviors:
+                    async with _client(
+                        server,
+                        retry=Retry(
+                            max_attempts=2,
+                            min_base_delay=timedelta(0),
+                            max_base_delay=timedelta(0),
+                            on_retry=fn,
+                        ),
+                        timing=Timing(on_append=fn, on_read=fn),
+                    ) as client:
+                        stream = client.basin(_BASIN).stream(_STREAM)
 
-                    # AppendSession (triggers on_append without stranding ticket or reader)
-                    async with stream.append_session() as sess:
-                        ticket = await sess.submit(AppendInput([AppendRecord(b"y")]))
-                        req = await server.next_request()
-                        req.respond(200)
-                        await asyncio.wait_for(req.inputs.get(), 5.0)
-                        req.send_ack(_ack_step(0, 1))
-                        assert (await ticket).start.seq_num == 0
+                        # Unary append (triggers on_retry + on_append)
+                        t_app = asyncio.create_task(
+                            stream.append(AppendInput([AppendRecord(b"x")]))
+                        )
+                        (await server.next_request()).respond(503, _BUSY_503)
+                        (await server.next_request()).respond(200, _ack_bytes(0, 1))
+                        assert (await t_app).start.seq_num == 0
 
-                    # Unary read (triggers on_read)
-                    t_rd = asyncio.create_task(stream.read(start=SeqNum(0)))
-                    (await server.next_request()).respond(
-                        200, _read_batch_bytes([0], tail=1)
-                    )
-                    assert len((await t_rd).records) == 1
+                        # AppendSession (triggers on_append without stranding ticket or reader)
+                        async with stream.append_session() as sess:
+                            ticket = await sess.submit(
+                                AppendInput([AppendRecord(b"y")])
+                            )
+                            req = await server.next_request()
+                            req.respond(200)
+                            await asyncio.wait_for(req.inputs.get(), 5.0)
+                            req.send_ack(_ack_step(0, 1))
+                            assert (await ticket).start.seq_num == 0
 
-                    # ReadSession (triggers on_read)
-                    async with stream.read_session(start=SeqNum(0), count=1) as rs:
-                        p = asyncio.create_task(rs.__anext__())
-                        req_r = await server.next_request()
-                        req_r.respond(200)
-                        req_r.send(_read_frame([0], tail=1))
-                        assert (await p).seq_num == 0
+                        # Unary read (triggers on_read)
+                        t_rd = asyncio.create_task(stream.read(start=SeqNum(0)))
+                        (await server.next_request()).respond(
+                            200, _read_batch_bytes([0], tail=1)
+                        )
+                        assert len((await t_rd).records) == 1
 
-            # Primed raising-close coroutine must have run its finally across all 5 callbacks.
-            assert close_ran == 5
-            unawaited = [w for w in caught if "was never awaited" in str(w.message)]
-            assert unawaited == []
+                        # ReadSession (triggers on_read)
+                        async with stream.read_session(start=SeqNum(0), count=1) as rs:
+                            p = asyncio.create_task(rs.__anext__())
+                            req_r = await server.next_request()
+                            req_r.respond(200)
+                            req_r.send(_read_frame([0], tail=1))
+                            assert (await p).seq_num == 0
+
+                # Primed raising-close coroutine must have run its finally across all 5 callbacks.
+                assert close_ran == 5
+                unawaited = [w for w in caught if "was never awaited" in str(w.message)]
+                assert unawaited == []
+    finally:
+        timing_logger.removeHandler(exploding_handler)
+        timing_logger.setLevel(prev_level)
 
 
 @pytest.mark.rule("A10", "R11")

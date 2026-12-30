@@ -531,6 +531,10 @@ class HttpClient:
                 if not conn.is_dead:
                     await conn.ack_data(stream_id, nbytes)
 
+            def _half_close_stream() -> None:
+                if stream_id is not None and not conn.is_dead:
+                    conn._end_stream_nowait(stream_id, state)
+
             response = StreamingResponse(
                 status_code=status_code,
                 data_queue=state.data_queue,
@@ -538,6 +542,7 @@ class HttpClient:
                 stream_state=state,
                 ack=_ack_stream_data,
                 retire_connection=pc.retire,
+                half_close=_half_close_stream,
                 headers=resp_headers,
                 deadline=deadline,
                 compression=self._compression,
@@ -566,6 +571,7 @@ class HttpClient:
                     # What the response has not acknowledged is acknowledged below;
                     # an iterator finalized later must not acknowledge it again.
                     response._ack = None
+                    response._half_close_cb = None
                     response._set_signal(None)
                 # Ack remaining flow bytes to keep connection window healthy
                 if stream_id is not None:
@@ -949,6 +955,7 @@ class StreamingResponse:
         "_ack",
         "_pending_ack",
         "_retire_connection",
+        "_half_close_cb",
         "_deadline",
         "_compression",
         "headers",
@@ -962,6 +969,7 @@ class StreamingResponse:
         stream_state: Any,
         ack: Callable[[int], Any] | None = None,
         retire_connection: Callable[[], None] | None = None,
+        half_close: Callable[[], None] | None = None,
         headers: Iterable[tuple[str, str]] = (),
         deadline: float | None = None,
         compression: Compression = Compression.NONE,
@@ -977,6 +985,7 @@ class StreamingResponse:
         self._ack = ack
         self._pending_ack = 0
         self._retire_connection = retire_connection
+        self._half_close_cb = half_close
 
     def check_session_headers(self) -> None:
         """Reject HTTP Content-Encoding other than identity on a 200 OK s2s response."""
@@ -1025,6 +1034,11 @@ class StreamingResponse:
     def _wake_sender(self) -> None:
         """Wake a sender waiting on flow-control credit (e.g. on reconnect advice)."""
         self._stream_state.window_updated.set()
+
+    def _half_close(self) -> None:
+        """Send an immediate END_STREAM half-close for a planned handover."""
+        if self._half_close_cb is not None:
+            self._half_close_cb()
 
     def _stream_error(self) -> BaseException | None:
         state = self._stream_state
@@ -1567,6 +1581,26 @@ class Connection:
             state.local_ended = True
         await self._flush(force=True)
 
+    def _end_stream_nowait(self, stream_id: int, state: _StreamState) -> None:
+        """Send an empty DATA(END_STREAM) frame without awaiting drain."""
+        if (
+            self._h2 is None
+            or self._send_dead
+            or state.local_ended
+            or _has_early_response(state)
+        ):
+            return
+        try:
+            self._h2.send_data(stream_id, b"", end_stream=True)
+            state.local_ended = True
+        except Exception:
+            return
+        if self._writer is not None:
+            try:
+                self._write_pending(max_auto_reply_buffer=_MAX_AUTO_REPLY_BUFFER_BYTES)
+            except Exception:
+                pass
+
     async def ack_data(self, stream_id: int, nbytes: int) -> None:
         assert self._h2 is not None
         # A dead connection has no window to refill, and the data already
@@ -2052,7 +2086,7 @@ async def _drain_body(
         if not stopped and last_can_continue is not None:
             state = conn._streams.get(stream_id)
             if not last_can_continue() or (
-                state is not None and _has_early_response(state)
+                state is not None and (state.local_ended or _has_early_response(state))
             ):
                 stopped = True
         if not stopped:

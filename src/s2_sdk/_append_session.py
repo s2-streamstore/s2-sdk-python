@@ -674,9 +674,12 @@ class AppendSession:
                             decoder.feed(chunk)
                             while (message := decoder.next()) is not None:
                                 self._handle_ack(message, attempt, response)
-                                if self._state.ended or (
-                                    attempt.advised and self._sent == 0
-                                ):
+                                if self._state.ended:
+                                    return
+                                if attempt.advised and self._sent == 0:
+                                    # Planned T6a handover with nothing left in flight:
+                                    # half-close before ending the attempt (skips if peer ended).
+                                    response._half_close()
                                     return
                                 if not self._pending:
                                     # The idle deadline can be sooner than the timer set
