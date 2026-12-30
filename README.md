@@ -38,6 +38,25 @@ You can install the package from the [Python Package Index](https://pypi.org/pro
 pip install s2-sdk
 ```
 
+## Benchmarking a stream
+
+From a checkout, set `S2_ACCESS_TOKEN` and choose an existing basin.
+For local S2 Lite, set both `S2_ACCOUNT_ENDPOINT` and `S2_BASIN_ENDPOINT`
+to `http://127.0.0.1:8080` and use a dummy token.
+
+```sh
+uv run poe bench my-basin -b 8192 -t 1 --warmup 2s -d 10s -w 1s
+uv run poe bench --help
+```
+
+Like `s2 bench`, this writes to a temporary stream, verifies every record
+on a live read and a catch-up read using a rolling hash, then deletes the
+stream. Throughput includes warmup and drain. Latencies cover records
+submitted after warmup. Total latency starts at submission and wire latency
+at the winning send. Both end at acknowledgement or live read delivery.
+Submit-to-accept time can include an event-loop turn or a wait for capacity.
+Schedule lag measures how far the writer fell behind before submission.
+
 ## Get in touch
 
 Join our [Discord](https://discord.gg/vTCs7kMkAf) server. We would love to hear

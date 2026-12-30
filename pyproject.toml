@@ -59,6 +59,7 @@ exclude = [
 extend-select = ["I"]
 
 [tool.poe.tasks]
+bench = "python examples/bench.py"
 lint = "uv run ruff check"
 lint-fix = "uv run ruff check --fix"
 format = "uv run ruff format"
