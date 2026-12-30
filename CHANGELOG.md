@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.0](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.16.0...v0.17.0) (2026-12-30)
+
+
+### Features
+
+* add access token overrides on basin and stream handles (C14) ([#188](https://github.com/s2-streamstore/s2-sdk-python/issues/188)) ([c592115](https://github.com/s2-streamstore/s2-sdk-python/commit/c592115360be32cd83d12ab83ccc764042de07e1))
+* add monotonic timing callbacks and stream benchmark ([#191](https://github.com/s2-streamstore/s2-sdk-python/issues/191)) ([c6a63da](https://github.com/s2-streamstore/s2-sdk-python/commit/c6a63da7c8370976dd458c9ee415499a8ee2350c))
+
 ## [0.16.0](https://github.com/s2-streamstore/s2-sdk-python/compare/v0.15.1...v0.16.0) (2026-12-23)
 
 
