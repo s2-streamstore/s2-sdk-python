@@ -1,4 +1,5 @@
 import base64
+import functools
 import re
 from collections.abc import Sequence
 from inspect import iscoroutinefunction
@@ -16,6 +17,7 @@ from s2_sdk._types import (
     ReadRetryPolicy,
     Retry,
     Timeout,
+    Timing,
     _check_duration,
     _check_int,
 )
@@ -118,6 +120,22 @@ def validate_read_retry_policy(retry_policy: object) -> None:
         )
 
 
+def _validate_callback(name: str, callback: object) -> None:
+    if callback is None:
+        return
+    if not callable(callback):
+        raise ValidationError(f"{name} must be callable")
+    target: object = callback
+    while isinstance(target, functools.partial):
+        target = target.func
+    if iscoroutinefunction(target) or iscoroutinefunction(
+        getattr(target, "__call__", None)
+    ):
+        raise ValidationError(
+            f"{name} must be a plain function, not a coroutine function"
+        )
+
+
 def validate_retry(retry: Retry) -> None:
     if not isinstance(retry, Retry):
         raise ValidationError(f"retry must be a Retry, got {type(retry).__name__}")
@@ -133,16 +151,14 @@ def validate_retry(retry: Retry) -> None:
             "Retry.append_retry_policy must be an AppendRetryPolicy enum value, "
             f"got {retry.append_retry_policy!r}"
         )
-    on_retry = retry.on_retry
-    if on_retry is not None:
-        if not callable(on_retry):
-            raise ValidationError("Retry.on_retry must be callable")
-        if iscoroutinefunction(on_retry) or iscoroutinefunction(
-            getattr(on_retry, "__call__", None)
-        ):
-            raise ValidationError(
-                "Retry.on_retry must be a plain function, not a coroutine function"
-            )
+    _validate_callback("Retry.on_retry", retry.on_retry)
+
+
+def validate_timing(timing: Timing) -> None:
+    if not isinstance(timing, Timing):
+        raise ValidationError(f"timing must be a Timing, got {type(timing).__name__}")
+    _validate_callback("Timing.on_append", timing.on_append)
+    _validate_callback("Timing.on_read", timing.on_read)
 
 
 def validate_append_input_and_meter(inp: AppendInput) -> int:

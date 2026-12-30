@@ -1,4 +1,5 @@
 import os
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
@@ -52,6 +53,7 @@ from s2_sdk._retrier import (
     http_retry_on,
     is_safe_to_retry_unary,
 )
+from s2_sdk._timing import AppendTimer, notify_callback, seq_num_ranges
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
@@ -59,8 +61,10 @@ from s2_sdk._types import (
     UNSET,
     Compression,
     Endpoints,
+    ReadTimingEvent,
     Retry,
     Timeout,
+    Timing,
     _UnsetType,
 )
 from s2_sdk._validators import (
@@ -77,6 +81,7 @@ from s2_sdk._validators import (
     validate_retry,
     validate_stream,
     validate_timeout,
+    validate_timing,
 )
 
 
@@ -96,6 +101,7 @@ class S2:
             used. See :class:`Retry`.
         compression: Compression algorithm for requests and responses.
             Defaults to ``NONE``. See :class:`Compression`.
+        timing: Optional timing callback configuration. See :class:`Timing`.
 
     Tip:
         Use as an async context manager to ensure connections are closed::
@@ -116,6 +122,7 @@ class S2:
         "_pool",
         "_request_timeout",
         "_retry",
+        "_timing",
         "_retrier",
         "_definite_retrier",
     )
@@ -129,6 +136,7 @@ class S2:
         timeout: Timeout | None = None,
         retry: Retry | None = None,
         compression: Compression = Compression.NONE,
+        timing: Timing | None = None,
     ) -> None:
         if endpoints is None:
             endpoints = Endpoints.default()
@@ -136,15 +144,20 @@ class S2:
             timeout = Timeout()
         if retry is None:
             retry = Retry()
+        if timing is None:
+            timing = Timing()
         access_token = validate_access_token(access_token)
         validate_endpoints(endpoints)
         validate_timeout(timeout)
         validate_retry(retry)
         validate_compression(compression)
+        validate_timing(timing)
         retry = replace(retry)
+        timing = replace(timing)
         self._endpoints = endpoints
         self._retry = retry
         self._compression = compression
+        self._timing = timing
         self._auth_header = ("authorization", f"Bearer {access_token}")
         self._pool = ConnectionPool(
             connect_timeout=timeout.connection.total_seconds(),
@@ -183,6 +196,7 @@ class S2:
         timeout: Timeout | None = None,
         retry: Retry | None = None,
         compression: Compression = Compression.NONE,
+        timing: Timing | None = None,
     ) -> Self:
         """Construct a client from the environment.
 
@@ -200,6 +214,7 @@ class S2:
             timeout=timeout,
             retry=retry,
             compression=compression,
+            timing=timing,
         )
 
     async def __aenter__(self) -> Self:
@@ -234,6 +249,7 @@ class S2:
         auth_header: tuple[str, str],
         retry: Retry,
         compression: Compression,
+        timing: Timing,
         account_client: HttpClient | None = None,
         basin_clients: dict[str, HttpClient] | None = None,
     ) -> Self:
@@ -241,6 +257,7 @@ class S2:
         obj._endpoints = endpoints
         obj._retry = retry
         obj._compression = compression
+        obj._timing = timing
         obj._auth_header = auth_header
         obj._pool = pool
         obj._request_timeout = request_timeout
@@ -289,6 +306,7 @@ class S2:
             auth_header=("authorization", f"Bearer {access_token}"),
             retry=self._retry,
             compression=self._compression,
+            timing=self._timing,
         )
 
     @fallible
@@ -324,6 +342,42 @@ class S2:
             auth_header=self._auth_header,
             retry=retry,
             compression=self._compression,
+            timing=self._timing,
+            account_client=self._account_client,
+            basin_clients=self._basin_clients,
+        )
+
+    @fallible
+    def with_timing(
+        self,
+        *,
+        on_append: Callable[[types.AppendTimingEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+        on_read: Callable[[types.ReadTimingEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+    ) -> Self:
+        """Derive a client with overridden timing callbacks.
+
+        Callbacks left as ``UNSET`` are inherited from this client; passing a
+        function replaces any inherited callback, and passing ``None`` disables
+        it. The derived client shares this client's connection pool and
+        :meth:`close` lifecycle.
+        """
+        timing = _derive_timing(
+            self._timing,
+            on_append=on_append,
+            on_read=on_read,
+        )
+        return self._from_parts(
+            pool=self._pool,
+            endpoints=self._endpoints,
+            request_timeout=self._request_timeout,
+            auth_header=self._auth_header,
+            retry=self._retry,
+            compression=self._compression,
+            timing=timing,
             account_client=self._account_client,
             basin_clients=self._basin_clients,
         )
@@ -471,6 +525,7 @@ class S2:
             client,
             retry=self._retry,
             compression=self._compression,
+            timing=self._timing,
         )
 
     @read_only
@@ -1093,6 +1148,7 @@ class S2Basin:
         "_client",
         "_compression",
         "_retry",
+        "_timing",
         "_retrier",
     )
 
@@ -1104,13 +1160,18 @@ class S2Basin:
         *,
         retry: Retry,
         compression: Compression,
+        timing: Timing | None = None,
     ) -> None:
+        if timing is None:
+            timing = Timing()
         validate_retry(retry)
         validate_compression(compression)
+        validate_timing(timing)
         self._name = name
         self._client = client
         self._retry = retry
         self._compression = compression
+        self._timing = timing
         self._retrier = Retrier(
             should_retry_on=http_retry_on,
             max_retries=retry._max_retries(),
@@ -1148,6 +1209,7 @@ class S2Basin:
             self._client._with_access_token(token),
             retry=self._retry,
             compression=self._compression,
+            timing=self._timing,
         )
 
     @fallible
@@ -1181,6 +1243,38 @@ class S2Basin:
             self._client,
             retry=retry,
             compression=self._compression,
+            timing=self._timing,
+        )
+
+    @fallible
+    def with_timing(
+        self,
+        *,
+        on_append: Callable[[types.AppendTimingEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+        on_read: Callable[[types.ReadTimingEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+    ) -> "S2Basin":
+        """Derive a basin handle with overridden timing callbacks.
+
+        Callbacks left as ``UNSET`` are inherited from this handle; passing a
+        function replaces any inherited callback, and passing ``None`` disables
+        it. The derived handle shares the parent client's connection pool and
+        close lifecycle.
+        """
+        timing = _derive_timing(
+            self._timing,
+            on_append=on_append,
+            on_read=on_read,
+        )
+        return S2Basin(
+            self._name,
+            self._client,
+            retry=self._retry,
+            compression=self._compression,
+            timing=timing,
         )
 
     @fallible(stream_arg=(1, "name"))
@@ -1309,6 +1403,7 @@ class S2Basin:
             compression=self._compression,
             encryption_key=enc_header,
             stream_config=cfg_header,
+            timing=self._timing,
         )
 
     @read_only
@@ -1464,6 +1559,7 @@ class S2Stream:
         "_encryption_key",
         "_stream_config",
         "_retry",
+        "_timing",
         "_retrier",
         "_unbounded_retrier",
         "_append_retrier",
@@ -1478,13 +1574,17 @@ class S2Stream:
         compression: Compression,
         encryption_key: str | None = None,
         stream_config: str | None = None,
+        timing: Timing | None = None,
     ) -> None:
+        if timing is None:
+            timing = Timing()
         self._name = name
         self._client = client
         self._retry = retry
         self._compression = compression
         self._encryption_key = encryption_key
         self._stream_config = stream_config
+        self._timing = timing
         self._retrier = Retrier(
             should_retry_on=http_retry_on,
             max_retries=retry._max_retries(),
@@ -1541,6 +1641,7 @@ class S2Stream:
             compression=self._compression,
             encryption_key=self._encryption_key,
             stream_config=self._stream_config,
+            timing=self._timing,
         )
 
     @fallible
@@ -1576,6 +1677,40 @@ class S2Stream:
             compression=self._compression,
             encryption_key=self._encryption_key,
             stream_config=self._stream_config,
+            timing=self._timing,
+        )
+
+    @fallible
+    def with_timing(
+        self,
+        *,
+        on_append: Callable[[types.AppendTimingEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+        on_read: Callable[[types.ReadTimingEvent], object]
+        | None
+        | Literal[_UnsetType.UNSET] = UNSET,
+    ) -> "S2Stream":
+        """Derive a stream handle with overridden timing callbacks.
+
+        Callbacks left as ``UNSET`` are inherited from this handle; passing a
+        function replaces any inherited callback, and passing ``None`` disables
+        it. The derived handle shares the parent client's connection pool and
+        close lifecycle.
+        """
+        timing = _derive_timing(
+            self._timing,
+            on_append=on_append,
+            on_read=on_read,
+        )
+        return S2Stream(
+            self._name,
+            self._client,
+            retry=self._retry,
+            compression=self._compression,
+            encryption_key=self._encryption_key,
+            stream_config=self._stream_config,
+            timing=timing,
         )
 
     @fallible
@@ -1595,6 +1730,7 @@ class S2Stream:
             compression=self._compression,
             encryption_key=self._encryption_key,
             stream_config=header,
+            timing=self._timing,
         )
 
     @fallible
@@ -1614,6 +1750,7 @@ class S2Stream:
             compression=self._compression,
             encryption_key=header,
             stream_config=self._stream_config,
+            timing=self._timing,
         )
 
     def _request_headers(
@@ -1655,21 +1792,35 @@ class S2Stream:
         Returns:
             Acknowledgement with assigned sequence numbers and tail position.
         """
-        validate_append_input_and_meter(inp)
+        on_append = self._timing.on_append
+        submitted_at = time.perf_counter() if on_append is not None else 0.0
+        num_bytes = validate_append_input_and_meter(inp)
         num_records = len(inp.records)
         match_seq_num = inp.match_seq_num
         proto = append_input_to_proto(inp)
         body = proto.SerializeToString()
+        timer = (
+            AppendTimer(submitted_at, submitted_at) if on_append is not None else None
+        )
+        acked_at = 0.0
 
         def parse_ack(response: Response) -> types.AppendAck:
-            ack = pb.AppendAck()
+            nonlocal acked_at
+            if not response.body_sent:
+                raise ProtocolError(
+                    "Invalid ack: received response before request body was sent"
+                )
+            ack_pb = pb.AppendAck()
             try:
-                ack.ParseFromString(response.content)
+                ack_pb.ParseFromString(response.content)
             except DecodeError as e:
                 raise ProtocolError(f"Append ack could not be decoded: {e}") from e
-            return validated_append_ack(ack, num_records, match_seq_num)
+            validated = validated_append_ack(ack_pb, num_records, match_seq_num)
+            if timer is not None:
+                acked_at = time.perf_counter()
+            return validated
 
-        return await self._append_retrier(
+        ack = await self._append_retrier(
             self._client.unary_request,
             "POST",
             _stream_path(self.name, "/records"),
@@ -1680,8 +1831,22 @@ class S2Stream:
                     "accept": "application/x-protobuf",
                 },
             ),
+            on_body_send=timer.record_send if timer is not None else None,
             _parse=parse_ack,
         )
+        if on_append is not None and timer is not None:
+            assert self._client._basin is not None
+            event = timer.build_event(
+                operation="S2Stream.append",
+                basin=self._client._basin,
+                stream=self.name,
+                ack=ack._copy(),
+                metered_bytes=num_bytes,
+                num_records=num_records,
+                acked_at=acked_at,
+            )
+            notify_callback("on_append", on_append, event)
+        return ack
 
     @fallible
     def append_session(
@@ -1721,6 +1886,7 @@ class S2Stream:
             max_unacked_bytes=max_unacked_bytes,
             encryption_key=self._encryption_key,
             stream_config=self._stream_config,
+            on_append=self._timing.on_append,
         )
 
     @fallible
@@ -1781,6 +1947,7 @@ class S2Stream:
             max_unacked_bytes=max_unacked_bytes,
             batching=batching,
             stream_config=self._stream_config,
+            on_append=self._timing.on_append,
         )
 
     @read_only
@@ -1823,15 +1990,27 @@ class S2Stream:
             else self._retrier
         )
 
+        on_read = self._timing.on_read
+        received_at = 0.0
+        winning_attempt = 1
+
         def parse_read(response: Response) -> types.ReadBatch:
+            nonlocal received_at, winning_attempt
             proto_batch = pb.ReadBatch()
             try:
                 proto_batch.ParseFromString(response.content)
             except DecodeError as e:
                 raise ProtocolError(f"Read batch could not be decoded: {e}") from e
-            return read_batch_from_proto(proto_batch)
+            batch = read_batch_from_proto(proto_batch)
+            for record in batch.records:
+                if record.seq_num >= types._U64_MAX:
+                    raise ProtocolError("Invalid read batch: seq num is out of range")
+            if on_read is not None and batch.records:
+                received_at = time.perf_counter()
+                winning_attempt = response.attempt
+            return batch
 
-        return await retrier(
+        batch = await retrier(
             self._client.unary_request,
             "GET",
             _stream_path(self.name, "/records"),
@@ -1840,6 +2019,20 @@ class S2Stream:
             extra_timeout=float(wait or 0),
             _parse=parse_read,
         )
+        if on_read is not None and batch.records:
+            assert self._client._basin is not None
+            event = ReadTimingEvent(
+                operation="S2Stream.read",
+                basin=self._client._basin,
+                stream=self.name,
+                seq_num_ranges=seq_num_ranges(batch.records),
+                num_records=len(batch.records),
+                metered_bytes=types.metered_bytes(batch.records),
+                attempt=winning_attempt,
+                received_at=received_at,
+            )
+            notify_callback("on_read", on_read, event)
+        return batch
 
     @fallible
     def read_session(
@@ -1895,6 +2088,7 @@ class S2Stream:
             retry_policy=retry_policy,
             encryption_key=self._encryption_key,
             stream_config=self._stream_config,
+            on_read=self._timing.on_read,
         )
         self._client._pool.register_session(session)
         return session
@@ -1932,6 +2126,7 @@ class S2Stream:
             retry_policy=retry_policy,
             encryption_key=self._encryption_key,
             stream_config=self._stream_config,
+            on_read=self._timing.on_read,
         )
         self._client._pool.register_session(session)
         return session
@@ -1964,6 +2159,24 @@ def _derive_retry(
         on_retry=base.on_retry if on_retry is UNSET else on_retry,
     )
     validate_retry(derived)
+    return derived
+
+
+def _derive_timing(
+    base: Timing,
+    *,
+    on_append: Callable[[types.AppendTimingEvent], object]
+    | None
+    | Literal[_UnsetType.UNSET] = UNSET,
+    on_read: Callable[[types.ReadTimingEvent], object]
+    | None
+    | Literal[_UnsetType.UNSET] = UNSET,
+) -> Timing:
+    derived = Timing(
+        on_append=base.on_append if on_append is UNSET else on_append,
+        on_read=base.on_read if on_read is UNSET else on_read,
+    )
+    validate_timing(derived)
     return derived
 
 

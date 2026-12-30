@@ -427,6 +427,164 @@ class Retry:
         return max(self.max_attempts - 1, 0)
 
 
+AppendTimingOperation: TypeAlias = Literal[
+    "S2Stream.append", "AppendSession", "Producer"
+]
+ReadTimingOperation: TypeAlias = Literal[
+    "S2Stream.read", "ReadSession", "ReadBatchSession"
+]
+
+
+@dataclass(frozen=True, slots=True)
+class RecordTiming:
+    """Monotonic timestamps for a single record in a :class:`Producer` batch.
+
+    Instants are seconds from :func:`time.perf_counter`, shared process-wide
+    with :class:`AppendTimingEvent` and :class:`ReadTimingEvent`.
+    """
+
+    seq_num: int
+    """Sequence number assigned to this record."""
+
+    submitted_at: float
+    """Monotonic instant when :meth:`Producer.submit` took effect, before
+    waiting for backpressure capacity."""
+
+    accepted_at: float
+    """Monotonic instant when the record was accepted after capacity was
+    granted. May be later than ``submitted_at`` when waiting on
+    ``max_unacked_bytes`` or an event-loop turn."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AppendTimingEvent:
+    """Monotonic lifecycle timing for an acknowledged batch.
+
+    Passed to :attr:`Timing.on_append`. Instants are seconds from
+    :func:`time.perf_counter` and satisfy
+    ``submitted_at <= accepted_at <= first_sent_at <= sent_at <= acked_at``.
+    """
+
+    operation: AppendTimingOperation
+    """Operation that appended the batch: ``"S2Stream.append"``,
+    ``"AppendSession"``, or ``"Producer"``."""
+
+    basin: str
+    """Name of the basin."""
+
+    stream: str
+    """Name of the stream."""
+
+    ack: AppendAck
+    """Validated acknowledgement for the batch."""
+
+    metered_bytes: int
+    """Total metered bytes of the batch."""
+
+    num_records: int
+    """Number of records in the batch."""
+
+    submitted_at: float
+    """Monotonic instant when the batch was submitted: when
+    :meth:`S2Stream.append` or :meth:`AppendSession.submit` took effect, or
+    when a :class:`Producer` sealed the batch and handed it to its append
+    session."""
+
+    accepted_at: float
+    """Monotonic instant when the batch was accepted after capacity was
+    granted. Equal to ``submitted_at`` for :meth:`S2Stream.append`,
+    :class:`Producer` batches, and uncontended :meth:`AppendSession.submit`
+    calls."""
+
+    first_sent_at: float
+    """Monotonic instant immediately before the batch's bytes were first
+    handed to the transport on any attempt."""
+
+    sent_at: float
+    """Monotonic instant immediately before the batch's bytes were handed to
+    the transport on the winning attempt whose acknowledgement settled it."""
+
+    acked_at: float
+    """Monotonic instant when the valid acknowledgement was received and
+    validated."""
+
+    send_attempts: int
+    """Number of attempts on which the batch was handed to the transport
+    (at least 1)."""
+
+    records: tuple[RecordTiming, ...] | None = None
+    """Per-record timings in batch order for :class:`Producer` batches, or
+    ``None`` for :meth:`S2Stream.append` and :class:`AppendSession`."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReadTimingEvent:
+    """Monotonic delivery timing for a decoded non-empty read batch.
+
+    Passed to :attr:`Timing.on_read`. ``received_at`` is in seconds from
+    :func:`time.perf_counter`, shared process-wide with
+    :class:`AppendTimingEvent`.
+    """
+
+    operation: ReadTimingOperation
+    """Operation that delivered the batch: ``"S2Stream.read"``,
+    ``"ReadSession"``, or ``"ReadBatchSession"``."""
+
+    basin: str
+    """Name of the basin."""
+
+    stream: str
+    """Name of the stream."""
+
+    seq_num_ranges: tuple[range, ...]
+    """Ordered, maximal contiguous half-open ``range(start, stop)`` intervals
+    covering the batch's delivered sequence numbers (normally a single range)."""
+
+    num_records: int
+    """Number of records in the batch (at least 1)."""
+
+    metered_bytes: int
+    """Total metered bytes of the batch."""
+
+    attempt: int
+    """1-based attempt number that delivered the batch, captured before a
+    session resets its retry budget."""
+
+    received_at: float
+    """Monotonic instant when the batch finished decoding (and passed session
+    validation)."""
+
+
+@dataclass(slots=True)
+class Timing:
+    """Timing callback configuration."""
+
+    on_append: Callable[[AppendTimingEvent], object] | None = None
+    """Called inline each time a logical batch is durably acknowledged by
+    :meth:`S2Stream.append`, :class:`AppendSession`, or :class:`Producer`.
+
+    Within a session, callbacks run serially in acknowledgement order after
+    session state is updated and before affected tickets, ``flush()``, or
+    ``close()`` settle. On :class:`Producer`, the callback runs once per
+    logical batch (never a second time for the owned append session).
+
+    It is a plain function, not a coroutine function, and runs inline on the
+    event loop, so it must not block. Its return value is ignored and an
+    exception it raises is logged at debug level and otherwise ignored."""
+
+    on_read: Callable[[ReadTimingEvent], object] | None = None
+    """Called inline each time a non-empty batch is decoded by
+    :meth:`S2Stream.read`, :class:`ReadSession`, or :class:`ReadBatchSession`.
+
+    On a session, the callback runs once per batch after the session's state is
+    updated for that batch (or its first record) and before the item is
+    delivered to iteration. Heartbeats do not invoke it.
+
+    It is a plain function, not a coroutine function, and runs inline on the
+    event loop, so it must not block. Its return value is ignored and an
+    exception it raises is logged at debug level and otherwise ignored."""
+
+
 @dataclass(slots=True)
 class AppendRecord:
     """A record to append."""

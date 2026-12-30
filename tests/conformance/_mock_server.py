@@ -127,8 +127,16 @@ def error_body(step: dict[str, Any]) -> bytes:
 
 
 class _Connection(asyncio.Protocol):
-    def __init__(self, server: MockServer) -> None:
+    def __init__(
+        self,
+        server: MockServer,
+        *,
+        initial_window_size: int | None = None,
+        auto_ack_flow: bool = True,
+    ) -> None:
         self.server = server
+        self._initial_window_size = initial_window_size
+        self._auto_ack_flow = auto_ack_flow
         self.h2 = h2.connection.H2Connection(
             h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
         )
@@ -139,6 +147,16 @@ class _Connection(asyncio.Protocol):
         self.transport = cast(asyncio.Transport, transport)
         self.server.connections.append(self)
         self.h2.initiate_connection()
+        if self._initial_window_size is not None:
+            self.h2.update_settings(
+                {
+                    h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: self._initial_window_size
+                }
+            )
+        self.flush()
+
+    def open_window(self, increment: int, stream_id: int | None = None) -> None:
+        self.h2.increment_flow_control_window(increment, stream_id=stream_id)
         self.flush()
 
     def flush(self) -> None:
@@ -165,9 +183,10 @@ class _Connection(asyncio.Protocol):
                 self.server.requests.put_nowait(request)
             elif isinstance(event, h2.events.DataReceived):
                 assert event.stream_id is not None and event.data is not None
-                self.h2.acknowledge_received_data(
-                    event.flow_controlled_length or 0, event.stream_id
-                )
+                if self._auto_ack_flow:
+                    self.h2.acknowledge_received_data(
+                        event.flow_controlled_length or 0, event.stream_id
+                    )
                 self.requests[event.stream_id]._data(event.data)
             elif isinstance(event, h2.events.StreamEnded):
                 assert event.stream_id is not None
@@ -179,16 +198,28 @@ class _Connection(asyncio.Protocol):
 
 
 class MockServer:
-    def __init__(self, *, ssl_context: ssl.SSLContext | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        initial_window_size: int | None = None,
+        auto_ack_flow: bool = True,
+    ) -> None:
         self.requests: asyncio.Queue[MockRequest] = asyncio.Queue()
         self.connections: list[_Connection] = []
         self._ssl_context = ssl_context
+        self._initial_window_size = initial_window_size
+        self._auto_ack_flow = auto_ack_flow
         self._server: asyncio.Server | None = None
         self.port = 0
 
     async def __aenter__(self) -> MockServer:
         self._server = await asyncio.get_running_loop().create_server(
-            lambda: _Connection(self),
+            lambda: _Connection(
+                self,
+                initial_window_size=self._initial_window_size,
+                auto_ack_flow=self._auto_ack_flow,
+            ),
             "127.0.0.1",
             0,
             ssl=self._ssl_context,

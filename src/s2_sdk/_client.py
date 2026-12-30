@@ -278,6 +278,7 @@ class HttpClient:
         content: bytes | None = None,
         attempt: int = 1,
         extra_timeout: float = 0.0,
+        on_body_send: Callable[[float], None] | None = None,
     ) -> Response:
         pc, state = await self._pool.checkout(self._origin_key)
         conn = pc._conn
@@ -320,6 +321,7 @@ class HttpClient:
             pending_ack = 0
             wire_bytes = 0
             body_too_large = False
+            body_sent = False
             ok = False
             encodings: list[Compression] | None = None
             cancelled = False
@@ -331,15 +333,33 @@ class HttpClient:
                     )
                 else:
                     stream_id, remaining = await conn.send_headers_with_body(
-                        state, h2_headers, body
+                        state,
+                        h2_headers,
+                        body,
+                        capture_send_time=on_body_send is not None,
+                        on_first_data=on_body_send,
                     )
+                    body_sent = len(remaining) < len(body)
                     if remaining:
+
+                        def _on_first_remaining_data(ts: float) -> None:
+                            nonlocal body_sent
+                            body_sent = True
+                            if on_body_send is not None:
+                                on_body_send(ts)
+
                         try:
                             await conn.send_data(
                                 stream_id,
                                 remaining,
                                 end_stream=True,
                                 stop_on_response=True,
+                                capture_send_time=(
+                                    not body_sent and on_body_send is not None
+                                ),
+                                on_first_data=(
+                                    None if body_sent else _on_first_remaining_data
+                                ),
                             )
                         except ConnectionLostError:
                             if not _has_early_response(state):
@@ -407,7 +427,13 @@ class HttpClient:
                     "Response body has an unexpected content-encoding, does not "
                     "decode, or is too large"
                 )
-            response = Response(status_code, decoded, resp_headers)
+            response = Response(
+                status_code,
+                decoded,
+                resp_headers,
+                attempt=attempt,
+                body_sent=body_sent,
+            )
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -505,6 +531,10 @@ class HttpClient:
                 if not conn.is_dead:
                     await conn.ack_data(stream_id, nbytes)
 
+            def _half_close_stream() -> None:
+                if stream_id is not None and not conn.is_dead:
+                    conn._end_stream_nowait(stream_id, state)
+
             response = StreamingResponse(
                 status_code=status_code,
                 data_queue=state.data_queue,
@@ -512,6 +542,7 @@ class HttpClient:
                 stream_state=state,
                 ack=_ack_stream_data,
                 retire_connection=pc.retire,
+                half_close=_half_close_stream,
                 headers=resp_headers,
                 deadline=deadline,
                 compression=self._compression,
@@ -540,6 +571,7 @@ class HttpClient:
                     # What the response has not acknowledged is acknowledged below;
                     # an iterator finalized later must not acknowledge it again.
                     response._ack = None
+                    response._half_close_cb = None
                     response._set_signal(None)
                 # Ack remaining flow bytes to keep connection window healthy
                 if stream_id is not None:
@@ -885,17 +917,22 @@ def _on_reaper_done(task: asyncio.Task[None]) -> None:
 
 
 class Response:
-    __slots__ = ("status_code", "content", "headers")
+    __slots__ = ("status_code", "content", "headers", "attempt", "body_sent")
 
     def __init__(
         self,
         status_code: int,
         content: bytes,
         headers: Iterable[tuple[str, str]] = (),
+        *,
+        attempt: int = 1,
+        body_sent: bool = True,
     ) -> None:
         self.status_code = status_code
         self.content = content
         self.headers = tuple(headers)
+        self.attempt = attempt
+        self.body_sent = body_sent
 
     @property
     def text(self) -> str:
@@ -918,6 +955,7 @@ class StreamingResponse:
         "_ack",
         "_pending_ack",
         "_retire_connection",
+        "_half_close_cb",
         "_deadline",
         "_compression",
         "headers",
@@ -931,6 +969,7 @@ class StreamingResponse:
         stream_state: Any,
         ack: Callable[[int], Any] | None = None,
         retire_connection: Callable[[], None] | None = None,
+        half_close: Callable[[], None] | None = None,
         headers: Iterable[tuple[str, str]] = (),
         deadline: float | None = None,
         compression: Compression = Compression.NONE,
@@ -946,6 +985,7 @@ class StreamingResponse:
         self._ack = ack
         self._pending_ack = 0
         self._retire_connection = retire_connection
+        self._half_close_cb = half_close
 
     def check_session_headers(self) -> None:
         """Reject HTTP Content-Encoding other than identity on a 200 OK s2s response."""
@@ -990,6 +1030,15 @@ class StreamingResponse:
 
     def _set_signal(self, signal: asyncio.Event | None) -> None:
         self._stream_state.on_readable = signal
+
+    def _wake_sender(self) -> None:
+        """Wake a sender waiting on flow-control credit (e.g. on reconnect advice)."""
+        self._stream_state.window_updated.set()
+
+    def _half_close(self) -> None:
+        """Send an immediate END_STREAM half-close for a planned handover."""
+        if self._half_close_cb is not None:
+            self._half_close_cb()
 
     def _stream_error(self) -> BaseException | None:
         state = self._stream_state
@@ -1392,6 +1441,9 @@ class Connection:
         state: _StreamState,
         headers: list[tuple[str, str]],
         body: bytes,
+        *,
+        capture_send_time: bool = False,
+        on_first_data: Callable[[float], None] | None = None,
     ) -> tuple[int, bytes]:
         """Send HEADERS and as much of ``body`` as fits in the initial flow-control
         window in a single transport write. Returns ``(stream_id, remaining)``."""
@@ -1422,7 +1474,12 @@ class Connection:
                     if offset == 0 and is_last
                     else body[offset : offset + chunk_size]
                 )
+                sent_at = (
+                    time.perf_counter() if offset == 0 and capture_send_time else 0.0
+                )
                 self._h2.send_data(stream_id, chunk, end_stream=is_last)
+                if offset == 0 and on_first_data is not None:
+                    on_first_data(sent_at)
                 if is_last:
                     state.local_ended = True
                 offset += chunk_size
@@ -1439,16 +1496,26 @@ class Connection:
         end_stream: bool = False,
         on_write: Callable[[], None] | None = None,
         stop_on_response: bool = False,
-    ) -> None:
+        *,
+        can_send: Callable[[], bool] | None = None,
+        can_continue: Callable[[], bool] | None = None,
+        capture_send_time: bool = False,
+        on_first_data: Callable[[float], None] | None = None,
+    ) -> bool:
         assert self._h2 is not None
         offset = 0
         data_len = len(data)
+        sent_any = False
         while offset < data_len:
             state = self._streams.get(stream_id)
             if stop_on_response and state is not None and _has_early_response(state):
-                return
+                return sent_any
             if state and state.error:
                 raise state.error
+            if can_continue is not None and not can_continue():
+                return sent_any
+            if not sent_any and can_send is not None and not can_send():
+                return False
 
             window = self._h2.local_flow_control_window(stream_id)
             if window > 0:
@@ -1464,11 +1531,20 @@ class Connection:
                         else data[offset : offset + chunk_size]
                     )
                     last_end = end_stream and is_last_chunk
+                    sent_at = (
+                        time.perf_counter()
+                        if not sent_any and capture_send_time
+                        else 0.0
+                    )
                     self._h2.send_data(
                         stream_id,
                         chunk,
                         end_stream=last_end,
                     )
+                    if not sent_any:
+                        sent_any = True
+                        if on_first_data is not None:
+                            on_first_data(sent_at)
                     if last_end and state is not None:
                         state.local_ended = True
                     offset += chunk_size
@@ -1495,6 +1571,7 @@ class Connection:
             if on_write:
                 on_write()
             await self._flush(force=True)
+        return sent_any
 
     async def end_stream(self, stream_id: int) -> None:
         assert self._h2 is not None
@@ -1503,6 +1580,26 @@ class Connection:
         if state is not None:
             state.local_ended = True
         await self._flush(force=True)
+
+    def _end_stream_nowait(self, stream_id: int, state: _StreamState) -> None:
+        """Send an empty DATA(END_STREAM) frame without awaiting drain."""
+        if (
+            self._h2 is None
+            or self._send_dead
+            or state.local_ended
+            or _has_early_response(state)
+        ):
+            return
+        try:
+            self._h2.send_data(stream_id, b"", end_stream=True)
+            state.local_ended = True
+        except Exception:
+            return
+        if self._writer is not None:
+            try:
+                self._write_pending(max_auto_reply_buffer=_MAX_AUTO_REPLY_BUFFER_BYTES)
+            except Exception:
+                pass
 
     async def ack_data(self, stream_id: int, nbytes: int) -> None:
         assert self._h2 is not None
@@ -1939,6 +2036,19 @@ class Connection:
             self._fail_stream(state, copy.copy(e))
 
 
+_STOP_BODY: Final = object()
+
+
+class _BodyChunk(NamedTuple):
+    """Streaming body chunk with first-DATA handoff and stop hooks."""
+
+    data: bytes
+    can_send: Callable[[], bool] | None = None
+    can_continue: Callable[[], bool] | None = None
+    capture_send_time: bool = False
+    on_first_data: Callable[[float], None] | None = None
+
+
 async def _drain_body(
     conn: Connection,
     stream_id: int,
@@ -1946,9 +2056,41 @@ async def _drain_body(
     on_write: Any | None,
 ) -> None:
     try:
+        stopped = False
+        last_can_continue: Callable[[], bool] | None = None
         async for chunk in content:
-            await conn.send_data(stream_id, chunk, on_write=on_write)
-        await conn.end_stream(stream_id)
+            if chunk is _STOP_BODY:
+                stopped = True
+                break
+            if isinstance(chunk, _BodyChunk):
+                last_can_continue = chunk.can_continue
+                await conn.send_data(
+                    stream_id,
+                    chunk.data,
+                    on_write=on_write,
+                    stop_on_response=True,
+                    can_send=chunk.can_send,
+                    can_continue=chunk.can_continue,
+                    capture_send_time=chunk.capture_send_time,
+                    on_first_data=chunk.on_first_data,
+                )
+                if chunk.can_continue is not None and not chunk.can_continue():
+                    stopped = True
+                    break
+                state = conn._streams.get(stream_id)
+                if state is not None and _has_early_response(state):
+                    stopped = True
+                    break
+            else:
+                await conn.send_data(stream_id, chunk, on_write=on_write)
+        if not stopped and last_can_continue is not None:
+            state = conn._streams.get(stream_id)
+            if not last_can_continue() or (
+                state is not None and (state.local_ended or _has_early_response(state))
+            ):
+                stopped = True
+        if not stopped:
+            await conn.end_stream(stream_id)
     except (asyncio.CancelledError, Exception):
         await conn.reset_stream(stream_id)
         raise

@@ -4,12 +4,13 @@ import asyncio
 import builtins
 import logging
 import math
+import time
 import weakref
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from enum import Enum, auto
-from typing import Any, Generic, Self, TypeVar
+from typing import Any, Generic, Literal, Self, TypeVar
 
 from google.protobuf.message import DecodeError
 
@@ -35,6 +36,7 @@ from s2_sdk._retrier import (
 )
 from s2_sdk._s2s import _stream_records_path
 from s2_sdk._s2s._protocol import Message, MessageDecoder
+from s2_sdk._timing import notify_callback, seq_num_ranges
 from s2_sdk._types import (
     _S2_ENCRYPTION_KEY_HEADER,
     _S2_STREAM_CONFIG_HEADER,
@@ -45,6 +47,7 @@ from s2_sdk._types import (
     ReadBatchEvent,
     ReadEvent,
     ReadRetryPolicy,
+    ReadTimingEvent,
     RecordEvent,
     Retry,
     SeqNum,
@@ -182,12 +185,13 @@ class _ReadSessionBase(Generic[_T]):
     """What a session that yields records and one that yields batches share:
     everything except the unit handed to the caller."""
 
-    _name = "ReadSession"
+    _name: Literal["ReadSession", "ReadBatchSession"] = "ReadSession"
 
     __slots__ = (
         "__weakref__",
         "_attempt",
         "_attempt_box",
+        "_basin",
         "_batch_tail",
         "_buffer",
         "_caught_up",
@@ -200,7 +204,9 @@ class _ReadSessionBase(Generic[_T]):
         "_idle_since",
         "_last_tail",
         "_next_seq_num",
+        "_on_read",
         "_pending_batch",
+        "_pending_timing",
         "_reconnect_limiter",
         "_remaining_bytes",
         "_remaining_count",
@@ -232,12 +238,16 @@ class _ReadSessionBase(Generic[_T]):
         retry_policy: ReadRetryPolicy,
         encryption_key: str | None = None,
         stream_config: str | None = None,
+        on_read: Callable[[ReadTimingEvent], object] | None = None,
     ) -> None:
         # Reject invalid options here rather than when the session first connects.
         validate_read_retry_policy(retry_policy)
         read_params(start, count, bytes, until, clamp, wait)
+        assert client._basin is not None
         self._client = client
+        self._basin: str = client._basin
         self._stream_name = stream_name
+        self._on_read = on_read
         self._start = None if start is None else replace(start)
         self._until = until
         self._clamp = clamp
@@ -267,6 +277,7 @@ class _ReadSessionBase(Generic[_T]):
         # Fetched records not delivered yet, and the tail their batch carried.
         self._buffer: deque[SequencedRecord] = deque()
         self._pending_batch: ReadBatch | None = None
+        self._pending_timing: ReadTimingEvent | None = None
         self._batch_tail: StreamPosition | None = None
         self._remaining_count = count
         self._remaining_bytes = bytes
@@ -369,6 +380,7 @@ class _ReadSessionBase(Generic[_T]):
 
     def _clear_buffer(self) -> None:
         self._buffer.clear()
+        self._pending_timing = None
 
     def _store_batch(self, batch: ReadBatch) -> None:
         self._buffer.extend(batch.records)
@@ -379,12 +391,16 @@ class _ReadSessionBase(Generic[_T]):
         raise NotImplementedError
 
     def _delivered(self, last: SequencedRecord) -> None:
+        event = self._pending_timing
+        self._pending_timing = None
         self._next_seq_num = last.seq_num + 1
         self._resolved = True
         tail = self._batch_tail
         self._caught_up = tail is not None and tail.seq_num == self._next_seq_num
         if not self._has_buffered() and self._exhausted:
             self._settle(_State.FINISHED)
+        if event is not None and self._on_read is not None:
+            notify_callback("on_read", self._on_read, event)
 
     @property
     def _error_scope(self) -> tuple[str | None, str | None]:
@@ -629,6 +645,13 @@ class _ReadSessionBase(Generic[_T]):
         batch = read_batch_from_proto(proto)
         self._validate(batch)
 
+        # Capture attempt number before T5a resets the retry budget (R11).
+        delivery_attempt = self._retries + 1
+        on_read = self._on_read
+        received_at = (
+            time.perf_counter() if batch.records and on_read is not None else 0.0
+        )
+
         attempt.progress = True
         self._retries = 0
         now = loop.time()
@@ -645,9 +668,23 @@ class _ReadSessionBase(Generic[_T]):
                 self._remaining_count = max(
                     0, self._remaining_count - len(batch.records)
                 )
+            batch_bytes = (
+                metered_bytes(batch.records)
+                if self._remaining_bytes is not None or on_read is not None
+                else 0
+            )
             if self._remaining_bytes is not None:
-                self._remaining_bytes = max(
-                    0, self._remaining_bytes - metered_bytes(batch.records)
+                self._remaining_bytes = max(0, self._remaining_bytes - batch_bytes)
+            if on_read is not None:
+                self._pending_timing = ReadTimingEvent(
+                    operation=self._name,
+                    basin=self._basin,
+                    stream=self._stream_name,
+                    seq_num_ranges=seq_num_ranges(batch.records),
+                    num_records=len(batch.records),
+                    metered_bytes=batch_bytes,
+                    attempt=delivery_attempt,
+                    received_at=received_at,
                 )
             if self._remaining_count == 0 or self._remaining_bytes == 0:
                 self._exhausted = True
@@ -917,6 +954,7 @@ class ReadBatchSession(_ReadSessionBase[ReadBatch], AsyncIterator[ReadBatch]):
 
     def _clear_buffer(self) -> None:
         self._pending_batch = None
+        self._pending_timing = None
 
     def _store_batch(self, batch: ReadBatch) -> None:
         self._pending_batch = batch
